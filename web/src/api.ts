@@ -1,0 +1,239 @@
+export interface Rate {
+  num: number;
+  den: number;
+}
+
+export interface Asset {
+  id: string;
+  name: string;
+  width: number;
+  height: number;
+  frames: number;
+  has_audio: boolean;
+  cuts: number[];
+}
+
+export interface Clip {
+  id: string;
+  asset_id: string;
+  in_frame: number;
+  out_frame: number;
+  start_frame: number;
+}
+
+export interface Revision {
+  id: string;
+  number: number;
+  parent: string | null;
+  turn_id: string;
+  frames: number;
+  focus_frame: number;
+  width: number;
+  height: number;
+  rate: Rate;
+  clips: Clip[];
+  mix: Mix;
+}
+
+export interface Mix {
+  source_gain_db: number;
+  duck_music: boolean;
+  cues: SoundCue[];
+}
+
+export interface SoundCue {
+  sound_id: string;
+  role: "music" | "effect" | "ambience";
+  at_ms: number;
+  in_ms: number;
+  sync_ms: number;
+  duration_ms: number;
+  gain_db: number;
+  fade_in_ms: number;
+  fade_out_ms: number;
+}
+
+export interface Credit {
+  id: string;
+  creator: string;
+  page: string;
+  license: string;
+  version: string;
+  license_url: string;
+  source: string;
+}
+
+export interface Sound {
+  id: string;
+  name: string;
+  turn_id: string | null;
+  credit: Credit | null;
+  synth: object | null;
+  analysis: {
+    duration_ms: number;
+    lufs: number | null;
+    true_peak_db: number | null;
+    strongest_ms: number;
+    rms_db: number[];
+  };
+}
+
+export type Background = { kind: "source" | "timeline"; id: string; frame: number } | { kind: "image"; id: string };
+export interface Design {
+  background: Background;
+  ratio: "16:9" | "9:16" | "3:4" | "1:1";
+  title: string;
+  subtitle: string;
+  font: "sans" | "serif";
+  color: "white" | "cream" | "black";
+  position: number;
+  size: number;
+  zoom: number;
+  focus_x: number;
+  focus_y: number;
+}
+
+export interface Cover {
+  id: string;
+  number: number;
+  turn_id: string | null;
+  design: Design;
+}
+
+export type LibraryTab = "video" | "audio" | "cover";
+export type UpdateProject = (path: string, data: object, signal?: AbortSignal) => Promise<Project | null>;
+
+export type Selection = {
+  start_frame: number;
+  end_frame: number;
+} & ({ revision_id: string; clip_id: string | null } | { asset_id: string });
+
+export type EditAction = "append" | "remove_range" | "keep_range";
+
+export interface TimelinePreview {
+  frames: number[];
+  thumbnails: string[];
+  peaks: number[];
+}
+
+type RunStatus = "running" | "done" | "failed" | "stopped";
+
+export interface Turn {
+  id: string;
+  user: string;
+  model: string | null;
+  reply: string;
+  selection: Selection | null;
+  cover?: Design;
+  mix_draft?: { revision_id: string; mix: Mix };
+  status: RunStatus;
+  steps: { id: string; tool: string; status: RunStatus; summary: string; detail?: string }[];
+  revision: string | null;
+  notice: string | null;
+}
+
+interface ProjectIdentity {
+  id: string;
+  name: string;
+  created_at: number;
+}
+
+export interface Entry extends ProjectIdentity {
+  cover_id: string | null;
+  cover_asset: string | null;
+  asset_count: number;
+  version_count: number;
+}
+
+export function projectEntry(project: Project): Entry {
+  return {
+    id: project.id, name: project.name, created_at: project.created_at,
+    cover_id: project.covers.at(-1)?.id ?? null,
+    cover_asset: project.assets[0]?.id ?? null,
+    asset_count: project.assets.length + project.artwork.length + project.sounds.length,
+    version_count: project.revisions.length,
+  };
+}
+
+export interface Project extends ProjectIdentity {
+  rate: Rate | null;
+  assets: Asset[];
+  revisions: Revision[];
+  current: string | null;
+  turns: Turn[];
+  covers: Cover[];
+  artwork: { id: string; name: string; model: string | null; width: number; height: number }[];
+  sounds: Sound[];
+}
+
+export interface Health {
+  runtime?: "pi" | "responses";
+  model: string;
+  pi_provider?: string;
+  thinking_level?: string;
+  model_ready: boolean;
+  model_origin: string;
+  image_model: string;
+  engines: { filmcraft: boolean; ffmpeg: boolean; ffprobe: boolean };
+}
+
+export interface PiModel {
+  id: string;
+  name: string;
+  provider: string;
+  reasoning: boolean;
+  input: string[];
+  thinking_levels: string[];
+}
+
+export interface ModelCatalog {
+  runtime: "pi" | "responses";
+  provider: string | null;
+  model: string;
+  thinking_level: string | null;
+  thinking_levels: string[];
+  models: PiModel[];
+}
+
+export async function requestResponse(path: string, body?: object, signal?: AbortSignal): Promise<Response> {
+  const headers: Record<string, string> = {};
+  const init: RequestInit = { headers, signal };
+  if (body !== undefined) {
+    init.method = "POST";
+    headers["X-Cutline-Client"] = "local";
+    if (body instanceof FormData) {
+      init.body = body;
+    } else {
+      headers["Content-Type"] = "application/json";
+      init.body = JSON.stringify(body);
+    }
+  }
+  const response = await fetch(path, init);
+  if (!response.ok) {
+    const details = await response.json().catch(() => null);
+    throw new Error(details?.error || `请求失败（${response.status}）`);
+  }
+  return response;
+}
+
+export async function request<T>(path: string, body?: object, signal?: AbortSignal): Promise<T> {
+  const text = await (await requestResponse(path, body, signal)).text();
+  return text ? JSON.parse(text) as T : undefined as T;
+}
+
+export const projectPath = (id: string) => `/api/projects/${id}`;
+export const moviePath = (project: string, version: string) => `${projectPath(project)}/versions/${version}/video`;
+export const posterPath = (project: string, version: string) => `${projectPath(project)}/versions/${version}/poster`;
+export const assetPath = (project: string, asset: string) => `${projectPath(project)}/assets/${asset}`;
+export const coverPath = (project: string, cover: string) => `${projectPath(project)}/covers/${cover}`;
+
+export function clipEnd(clip: Clip) {
+  return clip.start_frame + clip.out_frame - clip.in_frame;
+}
+
+export function stamp(frames: number, rate: Rate, precise = false) {
+  const ms = Math.floor(frames * rate.den * 1000 / rate.num);
+  const seconds = String(Math.floor(ms / 1000) % 60).padStart(2, "0");
+  const minutes = String(Math.floor(ms / 60_000)).padStart(2, "0");
+  return `${minutes}:${seconds}${precise ? `.${String(ms % 1000).padStart(3, "0")}` : ""}`;
+}

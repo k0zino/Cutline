@@ -1,0 +1,199 @@
+import { useEffect, useRef, useState } from "react";
+import Markdown from "react-markdown";
+import { assetPath, coverPath, moviePath, posterPath, stamp, type Design, type LibraryTab, type Mix, type Project, type Revision, type Selection, type Turn } from "./api";
+import { Icon, IconButton, Mark } from "./Icon";
+
+interface Props {
+  project: Project | null;
+  opening: boolean;
+  canImport: boolean;
+  onImport: () => void;
+  onPlay: (revision: Revision, frame?: number) => void;
+  onSelection: (selection: Selection) => void;
+  onAssets: (tab: LibraryTab, draft?: Design | Mix) => void;
+}
+
+export function Conversation({ project, opening, canImport, onImport, onPlay, onSelection, onAssets }: Props) {
+  const log = useRef<HTMLDivElement>(null);
+  const pinned = useRef(true);
+  const [away, setAway] = useState(false);
+  const last = project?.turns.at(-1);
+  function jumpToLast() {
+    if (log.current) log.current.scrollTop = log.current.scrollHeight;
+  }
+  useEffect(() => {
+    if (pinned.current) jumpToLast();
+  }, [project?.turns.length, project?.covers.length, project?.sounds.length, last?.reply, last?.steps.length, last?.revision, last?.status]);
+  useEffect(() => {
+    const observer = new ResizeObserver(() => { if (pinned.current) jumpToLast(); });
+    if (log.current) observer.observe(log.current);
+    return () => observer.disconnect();
+  }, []);
+
+  return <><div className="conversation" ref={log} onScroll={(event) => {
+    const view = event.currentTarget;
+    pinned.current = view.scrollHeight - view.clientHeight - view.scrollTop < 80;
+    setAway(!pinned.current);
+  }}>
+    {project?.turns.length ? <div className="reading-column" aria-label="消息">
+      {project.turns.map((turn) => <Message key={turn.id} project={project} turn={turn} onPlay={onPlay}
+        onSelection={onSelection} onAssets={onAssets} />)}
+    </div> : <div className="reading-column start">
+      <Mark size={38} />
+      <h2>{opening ? "正在打开…" : project?.assets.length ? "想怎么剪？" : "开始一段新剪辑"}</h2>
+      {!opening && (project?.assets.length ? <button className="ready-assets" type="button" onClick={() => onAssets("video")}>
+        <span>{project.assets.slice(0, 3).map((asset) => <img key={asset.id} src={`${assetPath(project.id, asset.id)}/poster`} alt="" />)}</span>
+        {project.assets.length} 个素材<Icon name="right" size={14} />
+      </button> : <p><button className="import-link" type="button" disabled={!canImport} onClick={onImport}>
+        <Icon name="upload" size={16} />导入素材
+      </button>或将视频、声音、图片拖到这里</p>)}
+    </div>}
+  </div>
+    {away && <div className="jump"><IconButton icon="latest" label="回到最新消息" onClick={jumpToLast} /></div>}
+  </>;
+}
+
+const tools: Record<string, string> = {
+  inspect_project: "读取时间线", look_at_frames: "查看样帧", apply_edit: "剪辑并生成试看", unknown: "工具调用",
+  preview_cover: "检查封面排版", create_cover: "制作封面", generate_background: "生成底图", search_audio: "搜索音乐和音效",
+  collect_audio: "添加声音", synthesize_audio: "合成声音", analyze_audio: "分析声音", audition_mix: "试混与测量",
+  import_media: "导入生成素材", bash: "执行命令", read: "读取文件", write: "写入文件", edit: "编辑文件",
+  grep: "搜索内容", find: "查找文件", ls: "查看目录",
+};
+function toolLabel(name: string) {
+  return tools[name] ?? name;
+}
+const markdownElements = ["p", "strong", "em", "ul", "ol", "li", "code", "pre", "blockquote", "hr", "br", "h1", "h2", "h3"];
+
+function Message({ project, turn, onPlay, onSelection, onAssets }: {
+  project: Project;
+  turn: Turn;
+  onPlay: Props["onPlay"];
+  onAssets: Props["onAssets"];
+  onSelection: (selection: Selection) => void;
+}) {
+  const reference = turn.selection;
+  const revision = project.revisions.find((entry) => entry.id === turn.revision);
+  const result = revision && <VersionResult project={project} revision={revision} onPlay={onPlay} />;
+  if (turn.model === null) {
+    return <article className="manual-turn">
+      <div className="manual-title"><Icon name={turn.user === "调整混音" ? "audio" : "cut"} size={17} /><strong>{turn.user}</strong>
+        {reference && <button type="button" onClick={() => onSelection(reference)}>
+          {selectionLabel(project, reference)}
+        </button>}
+      </div>
+      {result}
+      {!revision && turn.status === "running" && <span className="thinking" role="status"><span className="status-dot working" />正在生成试看…</span>}
+      {turn.notice && <p className="turn-notice">{turn.notice}</p>}
+    </article>;
+  }
+  const step = turn.steps.at(-1);
+  const sounds = project.sounds.filter(s => s.turn_id === turn.id);
+  const progress = step?.status === "running"
+    ? `${toolLabel(step.tool)}${step.summary ? ` · ${step.summary}` : ""}`
+    : "等待模型回复";
+  const author = <span className="speaker"><Mark size={20} />Cutline</span>;
+  return <article className="turn">
+    <div className="user-message" aria-label="你">
+      {reference && <button type="button" className="reference" onClick={() => onSelection(reference)}>
+        <Icon name="range" size={16} />{selectionLabel(project, reference)}
+      </button>}
+      {turn.cover && <button type="button" className="reference" onClick={() => onAssets("cover", turn.cover)}>
+        <Icon name="cover" size={16} />封面 · {turn.cover.ratio}
+      </button>}
+      {turn.mix_draft && <button type="button" className="reference" disabled={project.current !== turn.mix_draft.revision_id}
+        onClick={() => onAssets("audio", turn.mix_draft?.mix)}>
+        <Icon name="audio" size={16} />混音草稿 · {turn.mix_draft.mix.cues.length} 段声音
+      </button>}
+      <p>{turn.user}</p>
+    </div>
+    <div className="assistant">
+      <div className="assistant-head">
+        {turn.steps.length > 0 ? <details className="tool-group">
+          <summary>{author}{turn.steps.length} 项操作<Icon name="right" size={13} /></summary>
+          <ul>{turn.steps.map((step) => <li key={step.id}>
+            <span className={`step-dot ${step.status}`} />
+            <strong>{toolLabel(step.tool)}</strong><span>{step.summary || "执行中…"}</span>
+            {step.detail && <pre className="step-detail">{step.detail}</pre>}
+          </li>)}</ul>
+        </details> : author}
+      </div>
+      {turn.reply && <div className="reply">
+        <Markdown skipHtml unwrapDisallowed allowedElements={markdownElements}>{turn.reply}</Markdown>
+      </div>}
+      {turn.notice && <p className="turn-notice">{turn.notice}</p>}
+      {turn.status === "running" && <p className="thinking" role="status"><span className="status-dot working" />{progress}…</p>}
+      {result}
+      {sounds.length > 0 && <button type="button" className="plain sound-attachment" onClick={() => onAssets("audio")}>
+        <Icon name="audio" size={17} />{sounds.length} 条声音素材<Icon name="right" size={13} />
+      </button>}
+      {project.covers.filter(c => c.turn_id === turn.id).map(c =>
+        <button className="render-row cover-attachment" key={c.id} type="button" onClick={() => onAssets("cover", c.design)}>
+          <span className="render-cover"><img src={coverPath(project.id, c.id)} alt="" loading={c.number > project.covers.length - 3 ? "eager" : "lazy"} /></span>
+          <span className="render-title"><strong>封面 {c.number}</strong><small>{c.design.ratio} · JPG</small></span>
+          <Icon name="open" size={17} />
+        </button>)}
+    </div>
+  </article>;
+}
+
+function VersionResult({ project, revision, onPlay }: {
+  project: Project; revision: Revision; onPlay: Props["onPlay"];
+}) {
+  const parent = project.revisions.find((item) => item.id === revision.parent);
+  const diff = parent ? revision.frames - parent.frames : 0;
+  const [skim, setSkim] = useState<number | null>(null);
+  const start = useRef(0);
+  const video = useRef<HTMLVideoElement>(null);
+  function showFrame() {
+    if (skim !== null && video.current?.readyState) {
+      video.current.currentTime = (skim + .01) * revision.rate.den / revision.rate.num;
+    }
+  }
+  useEffect(showFrame, [skim]);
+
+  return <button type="button" className="render-row" aria-label={`播放第 ${revision.number} 版`}
+    title={skim !== null ? undefined : parent ? "从改动处回看" : "从头播放"}
+    onClick={() => {
+      onPlay(revision, skim ?? undefined);
+      setSkim(null);
+    }}>
+    <span className="render-cover"
+      onPointerEnter={(event) => { start.current = event.clientX; }}
+      onPointerMove={(event) => {
+        if (event.pointerType !== "mouse" || (skim === null && Math.abs(start.current - event.clientX) < 6)) return;
+        const rect = event.currentTarget.getBoundingClientRect();
+        if (rect.width < 180) return;
+        const frame = Math.floor((event.clientX - rect.left) * revision.frames / rect.width);
+        setSkim(Math.min(revision.frames - 1, Math.max(0, frame)));
+      }}
+      onPointerLeave={() => setSkim(null)}>
+      <img src={posterPath(project.id, revision.id)} alt="" loading={revision.number > project.revisions.length - 6 ? "eager" : "lazy"} />
+      {skim === null ? <span className="play-overlay"><Icon name="play" size={14} weight="fill" /></span> : <>
+        <video ref={video} muted playsInline preload="metadata" aria-hidden="true"
+          src={moviePath(project.id, revision.id)} onLoadedMetadata={showFrame} />
+        <span className="skim-time time">{stamp(skim, revision.rate, true)}</span>
+        <span className="skim-position" style={{ width: `${100 * skim / revision.frames}%` }} />
+      </>}
+    </span>
+    <span className="render-title">
+      <strong>第 {revision.number} 版{revision.id === project.current && <span className="current-label">当前</span>}</strong>
+      <small><span className="time">{stamp(revision.frames, revision.rate, true)}</span><span className="separator">·</span>
+        {diff ? `${diff < 0 ? "缩短" : "增加"} ${Math.abs(diff)} 帧` : revision.mix.cues.length
+          ? `${revision.mix.cues.length} 段混音` : `${revision.clips.length} 个片段`}</small>
+    </span>
+    <Icon name="open" size={17} />
+  </button>;
+}
+
+export function selectionLabel(project: Project, selection: Selection) {
+  if ("asset_id" in selection) {
+    const name = project.assets.find((item) => item.id === selection.asset_id)?.name ?? "原始素材";
+    if (!project.rate) return name;
+    return `${name} · ${stamp(selection.start_frame, project.rate, true)}–${stamp(selection.end_frame, project.rate, true)}`;
+  }
+  const revision = project.revisions.find((entry) => entry.id === selection.revision_id);
+  if (!revision) return "时间线选区";
+  const index = revision.clips.findIndex((clip) => clip.id === selection.clip_id);
+  return `第 ${revision.number} 版${index >= 0 ? ` · 片段 ${index + 1}` : ""} · ${stamp(selection.start_frame, revision.rate, true)}–${stamp(selection.end_frame, revision.rate, true)}`;
+}

@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=Cutline
+GenericName=Video Editor
+GenericName[zh_CN]=视频剪辑
+Comment=Edit video through conversation and a frame-accurate timeline
+Comment[zh_CN]=通过对话和时间线剪辑视频
+Exec="@EXEC@"
+Icon=local.cutline.Cutline
+StartupWMClass=local.cutline.Cutline
+Terminal=false
+StartupNotify=true
+Categories=AudioVideo;Video;AudioVideoEditing;
+Keywords=Video;Edit;Timeline;AI;
+Keywords[zh_CN]=视频;剪辑;对话;时间线;AI;
