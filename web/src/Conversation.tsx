@@ -57,7 +57,7 @@ const tools: Record<string, string> = {
   inspect_project: "读取时间线", look_at_frames: "查看样帧", apply_edit: "剪辑并生成试看", unknown: "工具调用",
   preview_cover: "检查封面排版", create_cover: "制作封面", generate_background: "生成底图", search_audio: "搜索音乐和音效",
   collect_audio: "添加声音", synthesize_audio: "合成声音", analyze_audio: "分析声音", audition_mix: "试混与测量",
-  import_media: "导入生成素材", bash: "执行命令", read: "读取文件", write: "写入文件", edit: "编辑文件",
+  import_media: "导入生成素材", bash: "执行命令", powershell: "执行命令", read: "读取文件", write: "写入文件", edit: "编辑文件",
   grep: "搜索内容", find: "查找文件", ls: "查看目录",
 };
 function toolLabel(name: string) {

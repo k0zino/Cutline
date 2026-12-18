@@ -8,7 +8,7 @@ description: Practical workflows for inspecting video/audio footage with bash + 
 ## 1. Speech / Dialogue Editing (口播与对白剪辑)
 When the user asks to cut by spoken content (remove stumbles/retakes/pauses, keep a topic, or align B-roll to spoken lines):
 1. Get the media file path and `frame_rate` (`num`/`den`) from the current project state or `inspect_project`.
-2. Check available ASR tools in `bash` (e.g. `command -v whisper whisper-cli faster-whisper python3`).
+2. Check available ASR tools in the shell (`bash` on macOS/Linux: `command -v whisper whisper-cli faster-whisper python3`; `powershell` on Windows: `Get-Command whisper, whisper-cli, faster-whisper, python -ErrorAction SilentlyContinue`).
 3. Extract a 16 kHz mono WAV into `work/` if needed and run transcription with word- or segment-level timestamps saved to `work/transcript.json`.
 4. Convert timestamps (seconds) to exact project frames:
    - `frame = round(seconds * rate.num / rate.den)`

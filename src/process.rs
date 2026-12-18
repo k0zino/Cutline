@@ -12,8 +12,7 @@ pub async fn run(
     let name = program.file_name().unwrap_or_default().to_string_lossy();
     let mut command = Command::new(program);
     command.args(args).stdin(Stdio::null()).kill_on_drop(true).env_remove("OPENAI_API_KEY");
-    #[cfg(windows)]
-    command.creation_flags(0x0800_0000);
+    crate::platform::configure_background_command(&mut command);
     let output = match tokio::time::timeout(limit, command.output()).await {
         Ok(Ok(output)) => output,
         Ok(Err(error)) => {

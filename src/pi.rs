@@ -133,25 +133,7 @@ fn write_if_changed(path: &Path, content: &str) -> anyhow::Result<()> {
 }
 
 pub fn find_binary() -> Option<PathBuf> {
-    if let Some(explicit) = env::var_os("CUTLINE_PI").filter(|v| !v.is_empty()) {
-        let path = PathBuf::from(explicit);
-        if path.is_file() {
-            return Some(path);
-        }
-    }
-    let paths = env::var_os("PATH").unwrap_or_default();
-    for name in ["pi", "pi.cmd", "pi.exe"] {
-        if let Some(found) = env::split_paths(&paths).map(|dir| dir.join(name)).find(|p| p.is_file()) {
-            return Some(found);
-        }
-    }
-    if let Some(home) = env::var_os("HOME") {
-        let fallback = PathBuf::from(home).join(".pi/agent/bin/pi");
-        if fallback.is_file() {
-            return Some(fallback);
-        }
-    }
-    None
+    crate::platform::find_executable("CUTLINE_PI", &["pi", "pi.cmd", "pi.exe"])
 }
 
 pub fn should_use_pi() -> Option<PathBuf> {
@@ -386,6 +368,10 @@ async fn probe_pi(bin: &Path) -> anyhow::Result<PiConfig> {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
+    if let Some(path) = crate::platform::augmented_path() {
+        cmd.env("PATH", path);
+    }
+    crate::platform::configure_background_command(&mut cmd);
     let mut child = cmd.spawn().context("无法启动 Pi 进程")?;
     let mut stdin = child.stdin.take().context("缺少 Pi stdin")?;
     let stdout = child.stdout.take().context("缺少 Pi stdout")?;
@@ -533,6 +519,10 @@ impl PiSession {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if let Some(path) = crate::platform::augmented_path() {
+            cmd.env("PATH", path);
+        }
+        crate::platform::configure_background_command(&mut cmd);
 
         let mut child = cmd.spawn().context("无法启动 Pi RPC 子进程")?;
         let stdin = Arc::new(Mutex::new(child.stdin.take()));
@@ -835,7 +825,7 @@ impl PiSession {
                     if let Some(active) = active_steps.get(call_id) {
                         let partial = collect_text_blocks(&event["partialResult"]["content"]);
                         if !partial.is_empty() {
-                            let detail = if active.tool == "bash" && !active.command_label.is_empty() {
+                            let detail = if is_shell_tool(&active.tool) && !active.command_label.is_empty() {
                                 format!("$ {}\n{}", active.command_label, tail_chars(&partial, 2400))
                             } else {
                                 tail_chars(&partial, 2400)
@@ -929,9 +919,13 @@ fn tail_chars(s: &str, max_chars: usize) -> String {
     format!("…{tail}")
 }
 
+fn is_shell_tool(tool: &str) -> bool {
+    matches!(tool, "bash" | "powershell")
+}
+
 fn format_tool_start(tool: &str, args: &Value) -> (String, String, Option<String>) {
     match tool {
-        "bash" => {
+        "bash" | "powershell" => {
             let cmd = args["command"].as_str().unwrap_or_default().trim();
             let short = one_line(cmd, 80);
             let detail = (!cmd.is_empty()).then(|| format!("$ {}", one_line(cmd, 400)));
@@ -971,7 +965,7 @@ fn format_tool_end(
         .map(|ms| format!(" · {:.1}s", ms as f64 / 1000.0))
         .unwrap_or_default();
     match tool {
-        "bash" => {
+        "bash" | "powershell" => {
             let short_cmd = one_line(command_label, 70);
             let summary = if is_error {
                 format!("失败：{short_cmd}{dur}")

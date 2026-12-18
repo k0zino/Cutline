@@ -10,10 +10,12 @@
 
 [![Rust 1.89+](https://img.shields.io/badge/Rust-1.89%2B-orange?logo=rust)](https://www.rust-lang.org/)
 [![Node.js 22.12+](https://img.shields.io/badge/Node.js-22.12%2B-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
+[![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Linux-0078D4)](#跨平台桌面端tauri-v2)
+[![CI](https://github.com/k0zino/Cutline/actions/workflows/ci.yml/badge.svg)](https://github.com/k0zino/Cutline/actions/workflows/ci.yml)
 [![Powered by Pi](https://img.shields.io/badge/Agent-Pi%20RPC%20%2B%20Extension-18181a)](https://github.com/earendil-works/pi)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-[快速开始](#快速开始) · [架构设计](#架构设计) · [核心能力](#核心能力) · [工具清单](#agent-工具清单) · [桌面端安装](#安装到-gnome-应用网格) · [验收测试](#测试与验收)
+[快速开始](#快速开始) · [架构设计](#架构设计) · [核心能力](#核心能力) · [工具清单](#agent-工具清单) · [跨平台桌面端](#跨平台桌面端tauri-v2) · [验收测试](#测试与验收)
 
 </div>
 
@@ -34,16 +36,17 @@
 
 ```mermaid
 flowchart LR
-  UI["Web UI / GNOME 桌面窗口<br/>React 19 + TypeScript"] <-->|"HTTP + SSE 实时流"| API["Cutline Rust 服务<br/>Axum · 本地 127.0.0.1"]
+  UI["Web UI / Tauri v2 三端桌面窗口<br/>macOS · Windows · Linux"] <-->|"HTTP + SSE 实时流"| API["Cutline Rust 服务<br/>Axum · 本地 127.0.0.1"]
   API <-->|"JSONL 双向 RPC"| Pi["Pi 子进程（每项目独立会话）<br/>pi --mode rpc"]
-  Pi --> General["通用工具<br/>bash · read · write · edit"]
+  Pi --> General["通用工具<br/>bash / powershell · read · write · edit"]
   Pi --> Ext["Cutline Pi 扩展<br/>12 个剪辑专用工具 + Skill"]
   General --> Work["项目 work/ 与本机生态<br/>whisper · ffmpeg · python ..."]
   Ext -->|"内部校验回调"| API
   API --> Engine["精确帧时钟 → FilmCraft 渲染<br/>FFmpeg 混音/校验 → 版本发布"]
 ```
 
-- **默认运行时（Pi）**：自动探测本机 `pi`（`CUTLINE_PI` → `PATH` → `~/.pi/agent/bin/pi`），直接复用你在 Pi 中已登录的 15+ 家模型厂商、思考强度设置与扩展生态，界面「模型设置」可一键按厂商切换模型。
+- **全平台原生体验**：核心 Rust 服务、Pi 集成、封面中文字体探测和外部引擎查找均原生支持 **macOS / Windows / Linux**；桌面端基于 **Tauri v2** 将 Rust 后端进程内嵌进原生窗口（WKWebView / WebView2 / WebKitGTK），同时支持直接浏览器打开（`--open`）。
+- **默认运行时（Pi）**：自动探测本机 `pi`（`CUTLINE_PI` → `PATH` → Homebrew / npm / `~/.pi/agent/bin`），直接复用你在 Pi 中已登录的 15+ 家模型厂商、思考强度设置与扩展生态，界面「模型设置」可一键按厂商切换模型。
 - **直连回退（Responses API）**：未安装 Pi，或显式设置 `CUTLINE_RUNTIME=responses` / `CUTLINE_RESPONSES_URL` 时，自动切换为直连 OpenAI Responses API 模式（兼容无外网离线验收）。
 
 ---
@@ -67,7 +70,7 @@ flowchart LR
 
 ### 3. 可编辑中文封面工作室
 - **灵活底图来源**：从原片任意帧、历史成片帧、本地图片（JPG/PNG）或按需调用 Images API 生成无字底图，支持缩放与自由拖拽取景。
-- **原生中文字体排版**：基于 Fontconfig + `ab_glyph` 渲染 Noto Sans / Serif CJK SC，支持双行标题、副标题、九宫格对齐、白/奶油/黑三色字墨、智能局部渐变压暗对比以及 `16:9`、`3:4`、`1:1`、`9:16` 四种画幅。
+- **原生中文字体排版**：基于 `ab_glyph` 跨平台自动加载系统 CJK 字体（macOS 优先苹方/冬青黑/宋体，Windows 优先微软雅黑/等线/宋体，Linux 通过 Fontconfig 加载 Noto CJK SC，亦支持 `CUTLINE_FONT_SANS` / `CUTLINE_FONT_SERIF` / `CUTLINE_FONT_MEDIUM` 手动指定），支持双行标题、副标题、九宫格对齐、白/奶油/黑三色字墨、智能局部渐变压暗对比以及 `16:9`、`3:4`、`1:1`、`9:16` 四种画幅。
 - **非破坏式保存**：保存的封面独立记录底图引用与排版参数（不压平像素），可随时回溯改字或切换画幅，最新封面自动作为项目缩略图。
 
 ---
@@ -78,7 +81,7 @@ flowchart LR
 
 | 类别 | 工具名 | 作用 |
 |---|---|---|
-| **通用能力（Pi 内置）** | `bash` / `read` / `write` / `edit` | 终端命令执行与文件读写（如 `whisper` 语音转写、`ffmpeg` 故事板扫片、Python 脚本处理） |
+| **通用能力（Pi 内置）** | `bash` / `powershell` / `read` / `write` / `edit` | 跨平台终端命令执行与文件读写（如 `whisper` 语音转写、`ffmpeg` 故事板扫片、Python 脚本处理） |
 | **工程与素材** | `inspect_project` | 获取时间线、片段 ID、素材/版本/声音及本地真实文件路径 |
 | | `look_at_frames` | 按工程帧时钟一次提取最多 8 张精确帧 JPEG 直接传入模型视觉 |
 | | `import_media` | 将 `bash` 在 `work/` 中生成的视频、音频或图片校验并导入工程 |
@@ -106,7 +109,7 @@ flowchart LR
 | FFmpeg / FFprobe | 任意现代版本 | 视频探测、取帧、波形、混音与解码校验 |
 | [FilmCraft CLI](https://github.com/storytold/filmcraft/releases) | `filmcraft-cli` / `filmcraft.cli` | 帧级时间线组装与 H.264 渲染 |
 | [Pi](https://github.com/earendil-works/pi)（推荐） | `1.5+` | 默认 Agent 运行时（可选；未安装时可回退 Responses API） |
-| Fontconfig + Noto CJK | `fonts-noto-cjk` / `fonts-noto-cjk-extra` | 中文封面黑体/宋体排版 |
+| 中文字体 | 系统自带或 Noto CJK | macOS/Windows 开箱使用系统字体；Linux 安装 `fontconfig` + `fonts-noto-cjk` |
 
 ### 本地构建与启动
 
@@ -115,8 +118,8 @@ flowchart LR
 npm --prefix web ci
 npm --prefix web run build
 
-# 2. 启动本机服务（默认监听 http://127.0.0.1:8793）
-cargo run --locked
+# 2. 启动本机服务（--open 会自动打开系统默认浏览器，默认监听 http://127.0.0.1:8793）
+cargo run --locked -- --open
 ```
 
 在浏览器打开 **<http://127.0.0.1:8793>** 即可开始使用：
@@ -138,12 +141,33 @@ cargo run --locked
 | `OPENAI_API_KEY` | 无 | 直连 Responses API / 封面 AI 生图密钥 |
 | `CUTLINE_IMAGE_MODEL` | `gpt-image-2.5-flare` | 封面 AI 底图生成模型 |
 | `FFMPEG` / `FFPROBE` | `ffmpeg` / `ffprobe` | 自定义 FFmpeg / FFprobe 路径 |
+| `CUTLINE_FONT_SANS` / `SERIF` / `MEDIUM` | 自动探测 | 自定义封面字体文件路径（`.ttc` 可附 `#索引`） |
 
 ---
 
-## 安装到 GNOME 应用网格
+## 跨平台桌面端（Tauri v2）
 
-Linux 桌面壳基于系统 Python 3、PyGObject、GTK 4、libadwaita 和 WebKitGTK 6.0（Ubuntu 另需 GStreamer 的 H.264 / AAC / FLAC 解码器）。窗口自动拉起并托管本地服务生命周期，外观跟随系统或界面切换。
+Cutline 在 [src-tauri/](src-tauri/) 提供统一的 **Tauri v2** 桌面应用，将 Rust 后端直接内嵌在单进程内，自动使用各平台系统原生 WebView（macOS WKWebView / Windows WebView2 / Linux WebKitGTK）和标准数据目录：
+
+- **macOS**：`~/Library/Application Support/Cutline`（产出 `.dmg` / `.app`）
+- **Windows**：`%LOCALAPPDATA%\Cutline`（产出 `.msi` / `.exe` NSIS 安装包）
+- **Linux**：`~/.local/share/cutline`（产出 `.deb` / `.AppImage`）
+
+### 本地打包桌面端
+
+```sh
+npm --prefix web ci
+npm --prefix web run build
+npx --yes @tauri-apps/cli@^2 build
+```
+
+> [!TIP]
+> Linux 编译 Tauri 桌面端需要先安装 `libwebkit2gtk-4.1-dev`、`libappindicator3-dev`、`librsvg2-dev`、`patchelf`、`libssl-dev`、`libxdo-dev`。也可直接从 [GitHub Actions](https://github.com/k0zino/Cutline/actions/workflows/ci.yml) 下载三端自动构建产物。
+
+<details>
+<summary>备选：Linux 轻量 GNOME 桌面壳（GTK 4 + WebKitGTK 6.0）</summary>
+
+如果不想安装 Tauri 构建依赖，Linux / GNOME 用户仍可使用原有的轻量 Python/GTK4 壳：
 
 ```sh
 npm --prefix web run build
@@ -152,7 +176,7 @@ cargo build --release --locked
 gtk-launch local.cutline.Cutline
 ```
 
-安装位置为 `~/.local/opt/Cutline`，工程数据默认保存在 `~/.local/share/cutline/projects`。
+</details>
 
 ---
 
@@ -176,7 +200,9 @@ gtk-launch local.cutline.Cutline
 ```text
 Cutline/
 ├── src/
-│   ├── main.rs            # 启动入口、端口绑定、优雅退出
+│   ├── lib.rs             # 可复用服务启动库（供 CLI 与 Tauri 桌面端共用）
+│   ├── main.rs            # CLI 启动入口（支持 --open / --desktop）
+│   ├── platform.rs        # Linux / macOS / Windows 路径、二进制与字体目录适配
 │   ├── api.rs             # Axum 路由、安全中间件、SSE 事件流、内部工具桥接
 │   ├── pi.rs              # Pi RPC 进程管理、JSONL 协议解析、模型探测与中止控制
 │   ├── agent.rs           # 剪辑工具实现（含 import_media）与直连 Responses 回退
@@ -185,15 +211,17 @@ Cutline/
 │   ├── media.rs           # FFprobe 探测、镜头切点、样帧/缩略图与导出校验
 │   ├── filmcraft.rs       # FilmCraft 原生工程组装、回读验证与 H.264 导出
 │   ├── audio.rs & audio/  # Openverse 检索、LUFS/峰值分析、程序化合成、干声重混
-│   ├── cover.rs & cover/  # 底图缓存、构图裁切与中文字体排版渲染
+│   ├── cover.rs & cover/  # 底图缓存、构图裁切与跨平台中文字体排版渲染
 │   ├── time.rs            # 整帧 / tick 精确时间换算
 │   └── process.rs         # 有界子进程执行
+├── src-tauri/             # Tauri v2 跨平台桌面端（macOS / Windows / Linux 单进程内嵌后端）
 ├── extensions/
 │   ├── cutline.ts         # 内嵌 Pi 扩展（注册 12 个 Cutline 专用工具）
 │   ├── prompt.md          # 追加到 Pi 的剪辑工作区规则与约定
 │   └── SKILL.md           # 对白转写剪辑、故事板扫片与素材预处理工作流
 ├── web/                   # React 19 + TypeScript + Vite 前端（内嵌进 Rust 二进制）
-├── desktop/linux/         # GTK 4 + libadwaita + WebKitGTK 6.0 桌面窗口壳
+├── desktop/linux/         # 可选的轻量 Linux GNOME (GTK 4 + WebKitGTK 6.0) 桌面壳
+├── .github/workflows/     # GitHub Actions 三端自动测试与 Tauri 桌面打包流水线
 └── scripts/
     ├── install_linux.py   # GNOME 应用网格安装脚本
     ├── verify.py          # 离线端到端验收（直连 Responses + 真实 FilmCraft/FFmpeg）

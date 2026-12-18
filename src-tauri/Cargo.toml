@@ -1,0 +1,17 @@
+[workspace]
+
+[package]
+name = "cutline-desktop"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+description = "Cross-platform Tauri v2 desktop shell for Cutline"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+cutline = { path = ".." }
+tauri = { version = "2", features = [] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }

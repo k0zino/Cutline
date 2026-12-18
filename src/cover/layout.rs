@@ -1,4 +1,6 @@
-use std::{fs, process::Command, sync::OnceLock};
+use std::{env, fs, path::Path, process::Command, sync::OnceLock};
+#[cfg(any(target_os = "macos", windows))]
+use std::path::PathBuf;
 
 use ab_glyph::{Font, FontVec, GlyphId, OutlinedGlyph, point};
 use anyhow::Context;
@@ -9,10 +11,10 @@ use super::{Design, Face, Ink};
 pub fn compose(source: &RgbImage, design: &Design, w: u32, h: u32) -> anyhow::Result<RgbImage> {
     let (sw, sh) = source.dimensions();
     let scale = (sw as f64 / w as f64).min(sh as f64 / h as f64) * 100.0 / design.zoom as f64;
-    let cw = (w as f64 * scale).round().max(1.0) as u32;
-    let ch = (h as f64 * scale).round().max(1.0) as u32;
-    let x = (sw - cw) * u32::from(design.focus_x) / 100;
-    let y = (sh - ch) * u32::from(design.focus_y) / 100;
+    let cw = (w as f64 * scale).round().max(1.0).min(sw as f64) as u32;
+    let ch = (h as f64 * scale).round().max(1.0).min(sh as f64) as u32;
+    let x = sw.saturating_sub(cw) * u32::from(design.focus_x) / 100;
+    let y = sh.saturating_sub(ch) * u32::from(design.focus_y) / 100;
     let crop = imageops::crop_imm(source, x, y, cw, ch);
     let mut canvas = imageops::resize(&*crop, w, h, FilterType::Triangle);
     if design.title.trim().is_empty() && design.subtitle.trim().is_empty() {
@@ -22,8 +24,8 @@ pub fn compose(source: &RgbImage, design: &Design, w: u32, h: u32) -> anyhow::Re
     let (w, h) = (w as f32, h as f32);
     let max_width = w * 0.86;
     let (font, tracking) = match design.font {
-        Face::Sans => (load(&SANS, "Noto Sans CJK SC:weight=black")?, 0.006),
-        Face::Serif => (load(&SERIF, "Noto Serif CJK SC:weight=bold")?, 0.06),
+        Face::Sans => (load_face(FontSlot::Sans)?, 0.006),
+        Face::Serif => (load_face(FontSlot::Serif)?, 0.06),
     };
     let em = (w * 0.164).min(h * 0.207) * design.size as f32 / 100.0;
     let title = design.title.trim();
@@ -36,9 +38,10 @@ pub fn compose(source: &RgbImage, design: &Design, w: u32, h: u32) -> anyhow::Re
     }
     let subtitle = design.subtitle.trim();
     if !subtitle.is_empty() {
-        let font = load(&MEDIUM, "Noto Sans CJK SC:weight=medium")?;
+        let font = load_face(FontSlot::Medium)?;
         let tracking = if subtitle.is_ascii() { 0.18 } else { 0.10 };
-        let size = (w.min(h) * 0.048).min(max_width / measure(font, subtitle, tracking));
+        let measured = measure(font, subtitle, tracking).max(0.1);
+        let size = (w.min(h) * 0.048).min(max_width / measured);
         rows.push(Row::new(font, subtitle, size, tracking, size * 0.68)?);
     }
 
@@ -68,19 +71,199 @@ pub fn compose(source: &RgbImage, design: &Design, w: u32, h: u32) -> anyhow::Re
     Ok(canvas)
 }
 
+#[derive(Clone, Copy)]
+enum FontSlot {
+    Sans,
+    Serif,
+    Medium,
+}
+
 type Typeface = OnceLock<Option<FontVec>>;
 static SANS: Typeface = OnceLock::new();
 static SERIF: Typeface = OnceLock::new();
 static MEDIUM: Typeface = OnceLock::new();
 
-fn load(slot: &'static Typeface, family: &str) -> anyhow::Result<&'static FontVec> {
-    slot.get_or_init(|| {
-        // Fontconfig also supplies the face index in multilingual .ttc files.
-        let output = Command::new("fc-match").args(["-f", "%{file}\n%{index}", family])
-            .env_remove("OPENAI_API_KEY").output().ok()?;
-        let (path, index) = std::str::from_utf8(&output.stdout).ok()?.split_once('\n')?;
-        FontVec::try_from_vec_and_index(fs::read(path).ok()?, index.parse().ok()?).ok()
-    }).as_ref().context("找不到封面字体，请安装 Fontconfig 和 Noto CJK 字体")
+fn load_face(slot: FontSlot) -> anyhow::Result<&'static FontVec> {
+    let cell = match slot {
+        FontSlot::Sans => &SANS,
+        FontSlot::Serif => &SERIF,
+        FontSlot::Medium => &MEDIUM,
+    };
+    cell.get_or_init(|| resolve_font(slot))
+        .as_ref()
+        .context("找不到封面中文字体；Linux 请安装 Fontconfig 与 Noto CJK 字体，或通过 CUTLINE_FONT_SANS / CUTLINE_FONT_SERIF 指定字体文件")
+}
+
+fn resolve_font(slot: FontSlot) -> Option<FontVec> {
+    let env_key = match slot {
+        FontSlot::Sans => "CUTLINE_FONT_SANS",
+        FontSlot::Serif => "CUTLINE_FONT_SERIF",
+        FontSlot::Medium => "CUTLINE_FONT_MEDIUM",
+    };
+    if let Ok(spec) = env::var(env_key) {
+        let spec = spec.trim();
+        if !spec.is_empty() {
+            let (path, idx) = spec
+                .rsplit_once('#')
+                .and_then(|(p, i)| Some((p, i.parse::<u32>().ok()?)))
+                .unwrap_or((spec, 0));
+            if let Some(font) = load_from_file(Path::new(path), &[idx, 0]) {
+                return Some(font);
+            }
+        }
+    }
+
+    // Try OS-native system font files on macOS and Windows first, and fc-match on Linux (or Homebrew macOS).
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(font) = load_macos_font(slot) {
+            return Some(font);
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(font) = load_windows_font(slot) {
+            return Some(font);
+        }
+    }
+
+    let queries: &[&str] = match slot {
+        FontSlot::Sans => &["Noto Sans CJK SC:weight=black", "Noto Sans CJK SC:weight=bold", "WenQuanYi Micro Hei", "sans-serif"],
+        FontSlot::Serif => &["Noto Serif CJK SC:weight=bold", "Noto Serif CJK SC", "Noto Sans CJK SC:weight=bold", "serif"],
+        FontSlot::Medium => &["Noto Sans CJK SC:weight=medium", "Noto Sans CJK SC", "WenQuanYi Micro Hei", "sans-serif"],
+    };
+    for query in queries {
+        if let Some(font) = load_via_fontconfig(query) {
+            return Some(font);
+        }
+    }
+    None
+}
+
+fn load_via_fontconfig(family: &str) -> Option<FontVec> {
+    let output = Command::new("fc-match")
+        .args(["-f", "%{file}\n%{index}", family])
+        .env_remove("OPENAI_API_KEY")
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let (path, index) = std::str::from_utf8(&output.stdout).ok()?.split_once('\n')?;
+    let index = index.trim().parse::<u32>().ok()?;
+    let bytes = fs::read(path.trim()).ok()?;
+    FontVec::try_from_vec_and_index(bytes, index).ok()
+}
+
+fn load_from_file(path: &Path, preferred_indices: &[u32]) -> Option<FontVec> {
+    if !path.is_file() {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    for &idx in preferred_indices {
+        if let Ok(font) = FontVec::try_from_vec_and_index(bytes.clone(), idx)
+            && font.glyph_id('中').0 != 0
+        {
+            return Some(font);
+        }
+    }
+    for idx in 0..8 {
+        if let Ok(font) = FontVec::try_from_vec_and_index(bytes.clone(), idx)
+            && font.glyph_id('中').0 != 0
+        {
+            return Some(font);
+        }
+    }
+    FontVec::try_from_vec_and_index(bytes, 0).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn load_macos_font(slot: FontSlot) -> Option<FontVec> {
+    let mut dirs = vec![
+        PathBuf::from("/System/Library/Fonts"),
+        PathBuf::from("/System/Library/Fonts/Supplemental"),
+        PathBuf::from("/Library/Fonts"),
+    ];
+    if let Some(home) = crate::platform::home_dir() {
+        dirs.insert(0, home.join("Library/Fonts"));
+    }
+    let candidates: &[(&str, &[u32])] = match slot {
+        FontSlot::Sans => &[
+            ("NotoSansCJKsc-Black.otf", &[0]),
+            ("NotoSansCJKsc-Bold.otf", &[0]),
+            ("PingFang.ttc", &[4, 2, 0]),
+            ("Hiragino Sans GB.ttc", &[2, 0]),
+            ("STHeiti Medium.ttc", &[0]),
+            ("Arial Unicode.ttf", &[0]),
+        ],
+        FontSlot::Serif => &[
+            ("NotoSerifCJKsc-Bold.otf", &[0]),
+            ("NotoSerifCJKsc-SemiBold.otf", &[0]),
+            ("Songti.ttc", &[1, 0, 2]),
+            ("STSong.ttf", &[0]),
+            ("PingFang.ttc", &[4, 2, 0]),
+        ],
+        FontSlot::Medium => &[
+            ("NotoSansCJKsc-Medium.otf", &[0]),
+            ("PingFang.ttc", &[2, 0]),
+            ("Hiragino Sans GB.ttc", &[0]),
+            ("STHeiti Light.ttc", &[0]),
+            ("Arial Unicode.ttf", &[0]),
+        ],
+    };
+    for (file, indices) in candidates {
+        for dir in &dirs {
+            if let Some(font) = load_from_file(&dir.join(file), indices) {
+                return Some(font);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn load_windows_font(slot: FontSlot) -> Option<FontVec> {
+    let mut dirs = Vec::new();
+    if let Some(local) = env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+        dirs.push(PathBuf::from(local).join("Microsoft").join("Windows").join("Fonts"));
+    }
+    let windir = env::var_os("WINDIR")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    dirs.push(windir.join("Fonts"));
+
+    let candidates: &[(&str, &[u32])] = match slot {
+        FontSlot::Sans => &[
+            ("NotoSansCJKsc-Black.otf", &[0]),
+            ("NotoSansCJKsc-Bold.otf", &[0]),
+            ("msyhbd.ttc", &[0]),
+            ("Dengb.ttf", &[0]),
+            ("simhei.ttf", &[0]),
+            ("msyh.ttc", &[0]),
+        ],
+        FontSlot::Serif => &[
+            ("NotoSerifCJKsc-Bold.otf", &[0]),
+            ("simsunb.ttf", &[0]),
+            ("simsun.ttc", &[0]),
+            ("STSONG.TTF", &[0]),
+            ("msyhbd.ttc", &[0]),
+        ],
+        FontSlot::Medium => &[
+            ("NotoSansCJKsc-Medium.otf", &[0]),
+            ("msyh.ttc", &[0]),
+            ("Deng.ttf", &[0]),
+            ("simhei.ttf", &[0]),
+        ],
+    };
+    for (file, indices) in candidates {
+        for dir in &dirs {
+            if let Some(font) = load_from_file(&dir.join(file), indices) {
+                return Some(font);
+            }
+        }
+    }
+    None
 }
 
 fn advance(font: &FontVec, id: GlyphId) -> f32 {
@@ -114,15 +297,15 @@ struct Row {
 }
 
 impl Row {
-    fn new(font: &FontVec, text: &str, em: f32, tracking: f32, gap: f32) -> anyhow::Result<Self> {
-        let scale = em * font.height_unscaled() / font.units_per_em().unwrap_or(1000.0);
+    fn new(font: &'static FontVec, text: &str, em: f32, tracking: f32, gap: f32) -> anyhow::Result<Self> {
         let mut cursor = 0.0;
         let mut glyphs = Vec::new();
         let (mut left, mut top, mut right, mut bottom) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
         for c in text.chars() {
-            let id = font.glyph_id(c);
-            anyhow::ensure!(id.0 != 0, "当前字体不含「{c}」，请更换文字或安装相应字体");
-            if let Some(glyph) = font.outline_glyph(id.with_scale_and_position(scale, point(cursor, 0.0))) {
+            let (chosen, id) = pick_glyph(font, c)
+                .with_context(|| format!("当前字体不含「{c}」，请更换文字或安装相应字体"))?;
+            let scale = em * chosen.height_unscaled() / chosen.units_per_em().unwrap_or(1000.0);
+            if let Some(glyph) = chosen.outline_glyph(id.with_scale_and_position(scale, point(cursor, 0.0))) {
                 let bounds = glyph.px_bounds();
                 left = left.min(bounds.min.x);
                 top = top.min(bounds.min.y);
@@ -130,7 +313,7 @@ impl Row {
                 bottom = bottom.max(bounds.max.y);
                 glyphs.push(glyph);
             }
-            cursor += em * (advance(font, id) + tracking);
+            cursor += em * (advance(chosen, id) + tracking);
         }
         anyhow::ensure!(!glyphs.is_empty(), "无法绘制这行文字");
         Ok(Self { glyphs, left, top, width: right - left, height: bottom - top, gap })
@@ -139,15 +322,35 @@ impl Row {
     fn draw(&self, image: &mut RgbImage, x: f32, y: f32, color: [u8; 3]) {
         for glyph in &self.glyphs {
             let origin = glyph.px_bounds().min;
-            let x = (x + origin.x - self.left).round() as u32;
-            let y = (y + origin.y - self.top).round() as u32;
+            let gx = (x + origin.x - self.left).round() as i32;
+            let gy = (y + origin.y - self.top).round() as i32;
             glyph.draw(|dx, dy, alpha| {
-                if let Some(pixel) = image.get_pixel_mut_checked(x + dx, y + dy) {
+                let px = gx + dx as i32;
+                let py = gy + dy as i32;
+                if px >= 0 && py >= 0
+                    && let Some(pixel) = image.get_pixel_mut_checked(px as u32, py as u32)
+                {
                     blend(pixel, color, alpha);
                 }
             });
         }
     }
+}
+
+fn pick_glyph(primary: &'static FontVec, c: char) -> Option<(&'static FontVec, GlyphId)> {
+    let id = primary.glyph_id(c);
+    if id.0 != 0 {
+        return Some((primary, id));
+    }
+    for slot in [FontSlot::Sans, FontSlot::Medium, FontSlot::Serif] {
+        if let Ok(fallback) = load_face(slot) {
+            let fid = fallback.glyph_id(c);
+            if fid.0 != 0 {
+                return Some((fallback, fid));
+            }
+        }
+    }
+    None
 }
 
 fn blend(pixel: &mut Rgb<u8>, color: [u8; 3], alpha: f32) {

@@ -1,6 +1,6 @@
 //! Source probing, scene sampling, and media verification adapted from CutBot's
 //! `src/adapters/rough_cut_media.rs` and `src/adapters/media.rs`.
-use std::{env, path::{Path, PathBuf}, time::Duration};
+use std::{path::{Path, PathBuf}, time::Duration};
 
 use anyhow::Context;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -27,17 +27,19 @@ pub struct EngineStatus {
 
 impl Engines {
     pub fn from_env() -> Self {
-        let filmcraft = env::var_os("FILMCRAFT_CLI").map(PathBuf::from).unwrap_or_else(|| {
-            let paths = env::var_os("PATH").unwrap_or_default();
-            ["filmcraft-cli", "filmcraft.cli", "filmcraft-cli.exe"]
-                .iter()
-                .find_map(|name| env::split_paths(&paths).map(|path| path.join(name)).find(|path| path.is_file()))
-                .unwrap_or_else(|| PathBuf::from("filmcraft-cli"))
-        });
+        let filmcraft = crate::platform::find_executable(
+            "FILMCRAFT_CLI",
+            &["filmcraft-cli", "filmcraft.cli", "filmcraft-cli.exe", "filmcraft.cli.exe"],
+        )
+        .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "filmcraft-cli.exe" } else { "filmcraft-cli" }));
+        let ffmpeg = crate::platform::find_executable("FFMPEG", &["ffmpeg", "ffmpeg.exe"])
+            .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "ffmpeg.exe" } else { "ffmpeg" }));
+        let ffprobe = crate::platform::find_executable("FFPROBE", &["ffprobe", "ffprobe.exe"])
+            .unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" }));
         Self {
             filmcraft,
-            ffmpeg: env::var_os("FFMPEG").unwrap_or_else(|| "ffmpeg".into()).into(),
-            ffprobe: env::var_os("FFPROBE").unwrap_or_else(|| "ffprobe".into()).into(),
+            ffmpeg,
+            ffprobe,
             cover_cache: Default::default(),
         }
     }
@@ -185,7 +187,8 @@ async fn extract_jpegs(
         clock(rate)
     );
     let dir = tempfile::Builder::new().prefix(".frames-").tempdir_in(scratch)?;
-    let pattern = format!("{}/frame-%03d.jpg", path_arg(dir.path())?.replace('%', "%%"));
+    let pattern_dir = crate::platform::ffmpeg_pattern_dir(dir.path()).context("编辑引擎需要可读的 Unicode 文件路径")?;
+    let pattern = format!("{pattern_dir}/frame-%03d.jpg");
     process::run(&engines.ffmpeg, [
         "-hide_banner", "-v", "error", "-nostdin", "-protocol_whitelist", "file",
         "-format_whitelist", "mov", "-threads", "2", "-i", path_arg(path)?,

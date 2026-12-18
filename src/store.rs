@@ -121,6 +121,7 @@ impl Store {
         persist(dir.path(), &project)?;
         let destination = self.root.join(id.to_string());
         fs::rename(dir.path(), &destination)?;
+        let _ = dir.keep();
         projects.insert(id, Arc::new(Workspace::new(destination, project.clone())));
         Ok(project)
     }
@@ -316,7 +317,7 @@ impl Workspace {
     pub async fn publish(&self, revision: Revision, staged: tempfile::TempDir) -> anyhow::Result<()> {
         let destination = self.revision_dir(revision.id);
         let mut installed = false;
-        self.update(|project| {
+        let result = self.update(|project| {
             anyhow::ensure!(project.current == revision.parent, "版本已变化");
             project.turn_mut(revision.turn_id)?.revision = Some(revision.id);
             fs::rename(staged.path(), &destination).context("无法保存剪辑文件")?;
@@ -328,7 +329,11 @@ impl Workspace {
             if installed {
                 let _ = fs::remove_dir_all(&destination);
             }
-        })
+        });
+        if installed {
+            let _ = staged.keep();
+        }
+        result
     }
 }
 

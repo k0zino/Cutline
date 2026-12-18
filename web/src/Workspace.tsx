@@ -197,7 +197,7 @@ export function WorkspaceDialog({ panel, health, project, onHealth, onRename, on
           <label>Images API 密钥<input type="password" name="key" autoComplete="off" maxLength={4096}
             placeholder="仅使用「AI 底图」时需要，留空沿用" /></label>
         </details>
-        <p>由本机 Pi 驱动，复用 Pi 已配置的模型、登录态与通用工具（read / write / edit / bash）。</p>
+        <p>由本机 Pi 驱动，复用 Pi 已配置的模型、登录态与通用工具（read / write / edit / shell）。</p>
       </> : <>
         <p className="model-origin">Responses API <span className="time">{health.model_origin}</span></p>
         <label>模型 ID<input name="model" autoComplete="off" spellCheck={false} maxLength={128} defaultValue={health.model} required /></label>
