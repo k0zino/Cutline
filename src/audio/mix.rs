@@ -213,9 +213,10 @@ pub async fn remix(
 ) -> anyhow::Result<tempfile::TempDir> {
     let staged = tempfile::Builder::new().prefix(".remix-").tempdir_in(ws.dir.join("revisions"))?;
     let dir = ws.revision_dir(parent.id);
-    for name in ["timeline.fcproj", "poster.jpg"] {
-        fs::copy(dir.join(name), staged.path().join(name)).await?;
+    if dir.join("timeline.fcproj").is_file() {
+        fs::copy(dir.join("timeline.fcproj"), staged.path().join("timeline.fcproj")).await?;
     }
+    fs::copy(dir.join("poster.jpg"), staged.path().join("poster.jpg")).await?;
     let dry = original(&dir, project, parent);
     mux(engines, ws, video, &dir.join("preview.mp4"), dry.as_deref(), staged.path()).await?;
     media::verify_export(engines, &staged.path().join("preview.mp4"), video,
@@ -273,14 +274,17 @@ mod tests {
     #[test]
     fn sync_point_follows_its_own_shot_even_when_the_swell_starts_in_another() {
         let rate = Rate::parse("30").unwrap();
-        let first = Clip { id: Uuid::new_v4(), asset_id: Uuid::new_v4(), start_frame: 0, in_frame: 0, out_frame: 150 };
-        let repeated = Clip { id: Uuid::new_v4(), start_frame: 150, ..first };
+        let first = Clip {
+            id: Uuid::new_v4(), asset_id: Uuid::new_v4(), start_frame: 0, in_frame: 0, out_frame: 150,
+            scale: 1.0, focus_x: 50, focus_y: 50, speed: 1.0, transition_in: None,
+        };
+        let repeated = Clip { id: Uuid::new_v4(), start_frame: 150, ..first.clone() };
         let mix = Mix { cues: vec![Cue {
             sound_id: Uuid::new_v4(), role: Role::Effect, at_ms: 4370, in_ms: 0, sync_ms: 630,
             duration_ms: 1750, gain_db: -7.0, fade_in_ms: 120, fade_out_ms: 460,
         }], ..Mix::default() };
         let original = [first.clone(), repeated.clone()];
-        let kept = mix.follow_cut(&original, &[Clip { start_frame: 0, ..repeated }], None, rate, 150);
+        let kept = mix.follow_cut(&original, &[Clip { start_frame: 0, ..repeated.clone() }], None, rate, 150);
         let cue = &kept.cues[0];
         assert_eq!((cue.at_ms, cue.in_ms, cue.sync_ms, cue.duration_ms), (0, 630, 0, 1120));
         let replacement = Clip { id: Uuid::new_v4(), ..first };

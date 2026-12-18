@@ -1,5 +1,5 @@
 import { memo, useEffect, useMemo, useRef, useState, type PointerEvent } from "react";
-import { clipEnd, projectPath, request, stamp, type Asset, type EditAction, type Rate, type Revision, type Selection, type TimelinePreview } from "./api";
+import { clipEnd, projectPath, request, stamp, type Asset, type Canvas, type Clip, type EditAction, type Rate, type Revision, type Selection, type Sound, type TimelinePreview } from "./api";
 import { Icon, IconButton } from "./Icon";
 
 export function previewKey(event: KeyboardEvent) {
@@ -12,6 +12,7 @@ export function previewKey(event: KeyboardEvent) {
 interface Props {
   projectId: string;
   assets: Asset[];
+  sounds?: Sound[];
   media: Revision | Asset;
   rate: Rate;
   playhead: number;
@@ -22,6 +23,7 @@ interface Props {
   onPlay: (selection: Selection) => void;
   onSelect: (selection: Selection | null) => void;
   onEdit: (action: EditAction, selection: Selection) => void;
+  onManualEdit?: (payload: Record<string, unknown>) => void;
   onCompose: () => void;
 }
 
@@ -30,6 +32,7 @@ interface Segment {
   end: number;
   title: string;
   id: string | null;
+  clip?: Clip;
 }
 
 type Span = [number, number];
@@ -53,7 +56,7 @@ function edgeFrame([start, end]: Span, edge: Edge) {
 function segmentsOf(media: Revision | Asset, assets: Asset[]): Segment[] {
   if ("clips" in media) {
     return media.clips.map((clip) => ({
-      start: clip.start_frame, end: clipEnd(clip), id: clip.id,
+      start: clip.start_frame, end: clipEnd(clip), id: clip.id, clip,
       title: assets.find((asset) => asset.id === clip.asset_id)?.name ?? "片段",
     }));
   }
@@ -62,12 +65,35 @@ function segmentsOf(media: Revision | Asset, assets: Asset[]): Segment[] {
   }));
 }
 
-export function Timeline({ projectId, assets, media, rate, playhead, selection, history, disabled,
-  onSeek, onPlay, onSelect, onEdit, onCompose }: Props) {
+function canvasOf(width: number, height: number): Canvas {
+  if (width * 9 === height * 16) return "16:9";
+  if (width * 16 === height * 9) return "9:16";
+  if (width === height) return "1:1";
+  if (width * 4 === height * 3) return "3:4";
+  if (width * 3 === height * 4) return "4:3";
+  return "native";
+}
+
+const transitionLabel: Record<string, string> = {
+  fade: "黑场淡入", dissolve: "叠化", wipe_left: "左划", wipe_right: "右划", slide_up: "上推",
+};
+const overlayModeLabel: Record<string, string> = {
+  full: "全屏", pip: "画中画", split_left: "左分屏", split_right: "右分屏", split_top: "上分屏",
+};
+
+export function Timeline({ projectId, assets, sounds = [], media, rate, playhead, selection, history, disabled,
+  onSeek, onPlay, onSelect, onEdit, onManualEdit, onCompose }: Props) {
   const total = media.frames;
   const source = !("clips" in media);
+  const revision = source ? null : media;
   const segments = useMemo(() => segmentsOf(media, assets), [media, assets]);
   const kind = source ? "镜头" : "片段";
+  const canSplit = !!revision && !history && revision.clips.some(c => c.start_frame < playhead && playhead < clipEnd(c));
+  const overlays = revision?.overlays ?? [];
+  const captions = revision?.captions ?? [];
+  const cues = revision?.mix.cues ?? [];
+  const totalMs = Math.max(1, Math.round(total * 1000 * rate.den / rate.num));
+  const currentCanvas = canvasOf(media.width, media.height);
   const gesture = useRef<Gesture | null>(null);
   const [drag, setDrag] = useState<Span | null>(null);
   const [hover, setHover] = useState<number | null>(null);
@@ -154,6 +180,16 @@ export function Timeline({ projectId, assets, media, rate, playhead, selection, 
     <div className="timeline-header">
       <h2>{source ? "素材选区" : "时间线"}</h2>
       <span className="timeline-info">{segments.length} 个{kind}<span className="separator">·</span>{total} 帧</span>
+      {revision && !history && onManualEdit && <select className="canvas-select" aria-label="画幅比例"
+        disabled={disabled} value={currentCanvas}
+        onChange={(e) => onManualEdit({ action: "canvas", canvas: e.target.value })}>
+        {currentCanvas === "native" && <option value="native">原始画幅</option>}
+        <option value="16:9">16:9 横屏</option>
+        <option value="9:16">9:16 竖屏</option>
+        <option value="1:1">1:1 方形</option>
+        <option value="3:4">3:4 竖版</option>
+        <option value="4:3">4:3 传统</option>
+      </select>}
       <button className="plain list-toggle" type="button" aria-expanded={expanded} aria-label={`${expanded ? "收起" : "展开"}${kind}`}
         onClick={() => {
           setShowList(!expanded);
@@ -241,6 +277,56 @@ export function Timeline({ projectId, assets, media, rate, playhead, selection, 
         </span>
       </>}
     </div>
+    {revision && (overlays.length > 0 || captions.length > 0 || cues.length > 0) && <div className="subtracks" aria-label="多轨轨道">
+      {overlays.length > 0 && <div className="subtrack-row">
+        <span className="subtrack-label">V2</span>
+        <div className="subtrack-lane">
+          {overlays.map((ov, idx) => {
+            const label = overlayModeLabel[ov.mode ?? "full"] ?? "叠画";
+            return <button key={ov.id ?? idx} type="button" className="subtrack-item overlay"
+              title={`${label} · ${stamp(ov.start_frame, rate, true)} – ${stamp(ov.end_frame, rate, true)}`}
+              style={{ left: pct(ov.start_frame), width: `max(4px, ${pct(ov.end_frame - ov.start_frame)})` }}
+              onClick={() => select(ov.start_frame, ov.end_frame, ov.start_frame)}>
+              <span>{label}</span>
+            </button>;
+          })}
+          <div className="subtrack-head" style={{ left: pct(playhead) }} />
+        </div>
+      </div>}
+      {captions.length > 0 && <div className="subtrack-row">
+        <span className="subtrack-label">字幕</span>
+        <div className="subtrack-lane">
+          {captions.map((cap, idx) => <button key={cap.id ?? idx} type="button" className="subtrack-item caption"
+            title={`${cap.text} · ${stamp(cap.start_frame, rate, true)} – ${stamp(cap.end_frame, rate, true)}`}
+            style={{ left: pct(cap.start_frame), width: `max(4px, ${pct(cap.end_frame - cap.start_frame)})` }}
+            onClick={() => select(cap.start_frame, cap.end_frame, cap.start_frame)}>
+            <span>{cap.text}</span>
+          </button>)}
+          <div className="subtrack-head" style={{ left: pct(playhead) }} />
+        </div>
+      </div>}
+      {cues.length > 0 && <div className="subtrack-row">
+        <span className="subtrack-label">声音</span>
+        <div className="subtrack-lane">
+          {cues.map((cue, idx) => {
+            const sound = sounds.find(s => s.id === cue.sound_id);
+            const leftPct = `${Math.min(100, cue.at_ms * 100 / totalMs)}%`;
+            const widthPct = `max(4px, ${Math.min(100, cue.duration_ms * 100 / totalMs)}%)`;
+            const startFrame = Math.min(total - 1, Math.max(0, Math.round(cue.at_ms * rate.num / (1000 * rate.den))));
+            return <button key={`${cue.sound_id}-${idx}`} type="button" className={`subtrack-item audio ${cue.role}`}
+              title={`${sound?.name ?? "声音"} · ${(cue.at_ms / 1000).toFixed(2)}s`}
+              style={{ left: leftPct, width: widthPct }}
+              onClick={() => onSeek(startFrame)}>
+              <span>{sound?.name ?? cue.role}</span>
+              {cue.role === "effect" && cue.sync_ms > 0 && cue.duration_ms > 0 && (
+                <i className="sync-tick" style={{ left: `${Math.min(100, cue.sync_ms * 100 / cue.duration_ms)}%` }} />
+              )}
+            </button>;
+          })}
+          <div className="subtrack-head" style={{ left: pct(playhead) }} />
+        </div>
+      </div>}
+    </div>}
     <div className="marks">
       <button type="button" className="plain" onClick={() => mark(true)}>入点<kbd>I</kbd></button>
       <button type="button" className="plain" onClick={() => mark(false)}>出点<kbd>O</kbd></button>
@@ -253,6 +339,11 @@ export function Timeline({ projectId, assets, media, rate, playhead, selection, 
     <div className="range-actions">
       {selection && <IconButton label="播放选区" icon="play" weight="fill" size={16} onClick={() => onPlay(selection)} />}
       {selection && <button type="button" onClick={onCompose}><Icon name="chat" size={17} />对话</button>}
+      {revision && !history && onManualEdit && <button type="button" disabled={disabled || !canSplit}
+        title={canSplit ? "在播放头处分割片段" : "将播放头移至片段内部即可分割"}
+        onClick={() => onManualEdit({ action: "split", frame: playhead })}>
+        <Icon name="split" size={16} />分割
+      </button>}
       {source && <button type="button" className="add-range" disabled={disabled}
         onClick={() => onEdit("append", selection ?? { asset_id: media.id, start_frame: 0, end_frame: total })}>
         <Icon name="plus" size={17} />{selection ? "添加选区到时间线" : "添加到时间线"}
@@ -268,14 +359,47 @@ export function Timeline({ projectId, assets, media, rate, playhead, selection, 
       {history && selection && <span>选择「以此版继续」后可剪辑</span>}
     </div>
     {expanded && <div className="clip-list">
-      <div className="clip-heading"><span>{kind}</span><span>起止时间</span><span>长度</span></div>
-      {segments.map((segment, index) => <button type="button" className="clip-row" key={segment.start}
-        aria-pressed={!!selection && segment.start <= selection.start_frame && selection.end_frame <= segment.end}
-        onClick={() => select(segment.start, segment.end, segment.start)}>
-        <span className="clip-title"><span className="clip-num time">{String(index + 1).padStart(2, "0")}</span>{segment.title}</span>
-        <span className="time">{stamp(segment.start, rate, true)} – {stamp(segment.end, rate, true)}</span>
-        <span className="clip-duration">{segment.end - segment.start} 帧</span>
-      </button>)}
+      <div className={`clip-heading${revision && !history && onManualEdit ? " with-ops" : ""}`}>
+        <span>{kind}</span><span>起止时间</span><span>长度</span>
+        {revision && !history && onManualEdit && <span className="clip-ops-head">操作</span>}
+      </div>
+      {segments.map((segment, index) => {
+        const clip = segment.clip;
+        const badges: string[] = [];
+        if (clip?.scale && Math.abs(clip.scale - 1) > 1e-3) badges.push(`${clip.scale.toFixed(2).replace(/\.?0+$/, "")}×`);
+        if (clip?.speed && Math.abs(clip.speed - 1) > 1e-3) badges.push(`${clip.speed.toFixed(2).replace(/\.?0+$/, "")}x`);
+        if (clip?.transition_in) badges.push(transitionLabel[clip.transition_in.kind] ?? clip.transition_in.kind);
+        const editable = !!revision && !history && !!onManualEdit && !!clip;
+        return <div className={`clip-row${editable ? " with-ops" : ""}`} key={segment.id ?? segment.start}
+          role="button" tabIndex={0}
+          aria-pressed={!!selection && segment.start <= selection.start_frame && selection.end_frame <= segment.end}
+          onClick={() => select(segment.start, segment.end, segment.start)}
+          onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); select(segment.start, segment.end, segment.start); } }}>
+          <span className="clip-title">
+            <span className="clip-num time">{String(index + 1).padStart(2, "0")}</span>
+            <span className="clip-name">{segment.title}</span>
+            {badges.map(b => <span key={b} className="clip-badge">{b}</span>)}
+          </span>
+          <span className="time">{stamp(segment.start, rate, true)} – {stamp(segment.end, rate, true)}</span>
+          <span className="clip-duration">{segment.end - segment.start} 帧</span>
+          {editable && <span className="clip-ops" onClick={(e) => e.stopPropagation()}>
+            <IconButton label="上移片段" icon="up" size={14} disabled={disabled || index === 0}
+              onClick={() => onManualEdit({
+                action: "move",
+                clip_id: clip.id,
+                after_clip_id: index >= 2 ? revision.clips[index - 2].id : null,
+              })} />
+            <IconButton label="下移片段" icon="down" size={14} disabled={disabled || index === revision.clips.length - 1}
+              onClick={() => onManualEdit({
+                action: "move",
+                clip_id: clip.id,
+                after_clip_id: revision.clips[index + 1].id,
+              })} />
+            <IconButton label="删除片段" icon="trash" size={14} disabled={disabled || revision.clips.length <= 1}
+              onClick={() => onManualEdit({ action: "remove", clip_id: clip.id })} />
+          </span>}
+        </div>;
+      })}
     </div>}
   </section>;
 }

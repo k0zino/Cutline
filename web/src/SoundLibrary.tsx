@@ -28,12 +28,16 @@ export function SoundLibrary({ project, disabled, mix: draft, onMix, update, pla
   const [query, setQuery] = useState("");
   const [searching, setSearching] = useState(false);
   const [results, setResults] = useState<Hit[] | null>(null);
+  const [page, setPage] = useState(1);
+  const [hasMore, setHasMore] = useState(false);
   const [notice, setNotice] = useState("");
   const [collecting, setCollecting] = useState("");
   const [includeBy, setIncludeBy] = useState(false);
   const player = useRef<HTMLAudioElement>(null);
   const searchRequest = useRef<AbortController | null>(null);
   const sounds = project.sounds;
+  const hasOriginalAudio = !!video && video.clips.some(c => project.assets.find(a => a.id === c.asset_id)?.has_audio);
+  const cueLimitReached = !!mix && mix.cues.length >= 64;
   const hasCredits = video?.mix.cues.some(cue => sounds.find(s => s.id === cue.sound_id)?.credit);
   const dirty = mix && JSON.stringify(mix) !== JSON.stringify(video?.mix);
   const changed = (patch: Partial<Mix>) => {
@@ -101,7 +105,7 @@ export function SoundLibrary({ project, disabled, mix: draft, onMix, update, pla
     }} />;
 
   function add(sound: Sound) {
-    if (!video || !mix) return;
+    if (!video || !mix || mix.cues.length >= 64) return;
     const effect = sound.analysis.duration_ms < 8500;
     const head = Math.round((playheads.get(video.id) ?? 0) * 1000 * video.rate.den / video.rate.num);
     const peak = effect ? Math.min(sound.analysis.strongest_ms, sound.analysis.duration_ms - 1) : 0;
@@ -122,17 +126,23 @@ export function SoundLibrary({ project, disabled, mix: draft, onMix, update, pla
     requestAnimationFrame(() => document.querySelector(".cue-editor")?.scrollIntoView({ block: "nearest" }));
   }
 
-  async function search() {
+  async function search(nextPage = 1) {
     if (searching || !query.trim()) return;
     const controller = new AbortController();
     searchRequest.current = controller;
-    setPlaying(null);
+    if (nextPage === 1) {
+      setPlaying(null);
+      setResults(null);
+    }
     setSearching(true);
     setNotice("");
-    setResults(null);
     try {
-      const hits = await request<Hit[]>("/api/sounds/search", { query, include_by: includeBy }, controller.signal);
-      if (!controller.signal.aborted) setResults(hits);
+      const hits = await request<Hit[]>("/api/sounds/search", { query, include_by: includeBy, page: nextPage }, controller.signal);
+      if (!controller.signal.aborted) {
+        setPage(nextPage);
+        setHasMore(hits.length >= 8);
+        setResults(prev => nextPage === 1 ? hits : [...(prev ?? []), ...hits.filter(h => !(prev ?? []).some(p => p.credit.id === h.credit.id))]);
+      }
     } catch (e) {
       if (!controller.signal.aborted) setNotice(e instanceof Error ? e.message : "搜索失败");
     } finally { if (!controller.signal.aborted) setSearching(false); }
@@ -141,6 +151,8 @@ export function SoundLibrary({ project, disabled, mix: draft, onMix, update, pla
     searchRequest.current?.abort();
     setSearching(false);
     setResults(null);
+    setPage(1);
+    setHasMore(false);
     setQuery(value);
     setNotice("");
     if (results) setPlaying(null);
@@ -157,7 +169,7 @@ export function SoundLibrary({ project, disabled, mix: draft, onMix, update, pla
       const audio = e.currentTarget;
       if (audio.duration > 0) setProgress(audio.currentTime / audio.duration);
     }} />
-    <form className="sound-search" onSubmit={e => { e.preventDefault(); void search(); }}>
+    <form className="sound-search" onSubmit={e => { e.preventDefault(); void search(1); }}>
       <Icon name="search" size={17} />
       <input value={query} aria-label="搜索音乐或音效" placeholder="在 Openverse 搜索音乐或音效…"
         onChange={e => resetSearch(e.target.value)} />
@@ -183,6 +195,11 @@ export function SoundLibrary({ project, disabled, mix: draft, onMix, update, pla
             onClick={() => void collect(hit.credit.id)}>{sound ? "已添加" : collecting === hit.credit.id ? "读取中…" : "添加"}</button>
         </div>;
       })}
+      {hasMore && <div className="studio-line">
+        <button type="button" className="plain" disabled={searching} onClick={() => void search(page + 1)}>
+          {searching ? "加载中…" : "加载更多结果"}
+        </button>
+      </div>}
     </> : <>
       {video && mix && <section className="mix-editor">
         <div className="studio-line">
@@ -199,14 +216,14 @@ export function SoundLibrary({ project, disabled, mix: draft, onMix, update, pla
             <Icon name="download" size={15} />来源与署名</a>}
         </div>
         {playing === "trial" && <div className="trial-progress">{seek}</div>}
-        <div className="studio-line original-level">
+        {hasOriginalAudio && <div className="studio-line original-level">
           <label>原声<input type="range" min={-96} max={18} value={mix.source_gain_db}
             onChange={e => changed({ source_gain_db: e.target.valueAsNumber })} /></label>
           <span className="time">{db(mix.source_gain_db)}</span>
           {mix.cues.some(c => c.role === "music") && <label className="push-end">
             <input type="checkbox" checked={mix.duck_music} onChange={e => changed({ duck_music: e.target.checked })} />配乐避让原声
           </label>}
-        </div>
+        </div>}
         {mix.cues.map((cue, i) => {
           const sound = sounds.find(s => s.id === cue.sound_id)!;
           return <div className="mix-cue" key={i}>
@@ -236,7 +253,7 @@ export function SoundLibrary({ project, disabled, mix: draft, onMix, update, pla
         <div className="sound-wave" aria-hidden>{sound.analysis.rms_db.map((n, i) =>
           <i key={i} style={{ height: `${Math.max(4, 100 + n * 1.8)}%` }} />)}</div>
         <span className="time">{seconds(sound.analysis.duration_ms)} s</span>
-        {video && <IconButton label={`加入混音 ${sound.name}`} icon="plus" size={17} disabled={disabled} onClick={() => add(sound)} />}
+        {video && <IconButton label={cueLimitReached ? "混音最多 64 段声音" : `加入混音 ${sound.name}`} icon="plus" size={17} disabled={disabled || cueLimitReached} onClick={() => add(sound)} />}
       </div>) : <p className="studio-note">搜索可用声音，或从本地添加音乐和音效。默认只搜 CC0。</p>}
       {!!sounds.length && !video && <p className="studio-note">将视频加入时间线后，即可添加配乐和音效。</p>}
     </>}
@@ -250,12 +267,16 @@ function CueEditor({ cue, sound, total, onChange }: {
   function change(patch: Partial<SoundCue>) {
     const next = { ...cue, ...patch };
     next.duration_ms = Math.min(next.duration_ms, max - next.in_ms, total - next.at_ms);
-    next.sync_ms = Math.min(next.duration_ms - 1, Math.max(0, cue.sync_ms + cue.in_ms - next.in_ms));
+    if (patch.sync_ms === undefined) {
+      next.sync_ms = Math.min(next.duration_ms - 1, Math.max(0, cue.sync_ms + cue.in_ms - next.in_ms));
+    } else {
+      next.sync_ms = Math.min(next.duration_ms - 1, Math.max(0, patch.sync_ms));
+    }
     next.fade_out_ms = Math.min(next.fade_out_ms, next.duration_ms);
     next.fade_in_ms = Math.min(next.fade_in_ms, next.duration_ms - next.fade_out_ms);
     onChange(next);
   }
-  const field = (label: string, key: "at_ms" | "in_ms" | "duration_ms" | "fade_in_ms" | "fade_out_ms", limit: number) =>
+  const field = (label: string, key: "at_ms" | "in_ms" | "sync_ms" | "duration_ms" | "fade_in_ms" | "fade_out_ms", limit: number) =>
     <label>{label} (s)<input type="number" min={key === "duration_ms" ? .001 : 0} max={seconds(limit)} step="0.001"
       key={cue[key]} defaultValue={seconds(cue[key])} onKeyDown={e => { if (e.key === "Enter") e.currentTarget.blur(); }}
       onBlur={e => {
@@ -270,6 +291,7 @@ function CueEditor({ cue, sound, total, onChange }: {
     {field("成片位置", "at_ms", total - 1)}
     {field("素材起点", "in_ms", max - 1)}
     {field("时长", "duration_ms", Math.min(max - cue.in_ms, total - cue.at_ms))}
+    {cue.role === "effect" && field("同步点", "sync_ms", Math.max(0, cue.duration_ms - 1))}
     {field("淡入", "fade_in_ms", cue.duration_ms - cue.fade_out_ms)}
     {field("淡出", "fade_out_ms", cue.duration_ms - cue.fade_in_ms)}
     <label className="cue-level">增益<input type="range" min={-96} max={18} value={cue.gain_db}

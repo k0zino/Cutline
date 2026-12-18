@@ -1,12 +1,12 @@
 import {
   ArrowDownIcon, ArrowUpIcon, ArrowUpRightIcon, ArrowUDownLeftIcon, ArrowUDownRightIcon,
-  BracketsSquareIcon, CaretDownIcon, CaretRightIcon, ChatCircleIcon, CheckIcon,
+  ArticleIcon, BracketsSquareIcon, CaretDownIcon, CaretRightIcon, CaretUpIcon, ChatCircleIcon, CheckIcon,
   ClockCounterClockwiseIcon, CornersOutIcon, ExportIcon, FilmSlateIcon, FilmStripIcon,
   FolderSimpleIcon, GearSixIcon, ImagesSquareIcon, KeyboardIcon, ListBulletsIcon,
   ImageSquareIcon, MagnifyingGlassIcon, MonitorPlayIcon, PauseIcon, PencilSimpleIcon, PencilSimpleLineIcon, WaveformIcon,
   PlayIcon, PlusIcon, PlusCircleIcon, ScissorsIcon, SelectionIcon, SidebarSimpleIcon,
-  SkipBackIcon, SkipForwardIcon, SpeakerHighIcon, SpeakerSlashIcon, StopIcon,
-  UploadSimpleIcon, XIcon, type IconWeight,
+  SkipBackIcon, SkipForwardIcon, SpeakerHighIcon, SpeakerSlashIcon, SplitHorizontalIcon, StopIcon,
+  SubtitlesIcon, TrashIcon, UploadSimpleIcon, XIcon, type IconWeight,
 } from "@phosphor-icons/react";
 import * as Tooltip from "@radix-ui/react-tooltip";
 import type { ButtonHTMLAttributes } from "react";
@@ -22,6 +22,8 @@ const icons = {
   search: MagnifyingGlassIcon, compose: PencilSimpleLineIcon, add: PlusCircleIcon, open: ArrowUpRightIcon,
   preview: MonitorPlayIcon, media: ImagesSquareIcon, versions: ClockCounterClockwiseIcon,
   latest: ArrowDownIcon, cover: ImageSquareIcon, audio: WaveformIcon,
+  transcript: ArticleIcon, captions: SubtitlesIcon, split: SplitHorizontalIcon,
+  up: CaretUpIcon, trash: TrashIcon,
 };
 
 type Name = keyof typeof icons;

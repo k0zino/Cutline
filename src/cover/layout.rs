@@ -4,7 +4,16 @@ use std::path::PathBuf;
 
 use ab_glyph::{Font, FontVec, GlyphId, OutlinedGlyph, point};
 use anyhow::Context;
-use image::{Rgb, RgbImage, imageops::{self, FilterType}};
+use image::{
+    ImageEncoder, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage,
+    codecs::{jpeg::JpegEncoder, png::PngEncoder},
+    imageops::{self, FilterType},
+};
+
+use crate::{
+    project::{Caption, CaptionColor, CaptionPosition, CaptionStyle},
+    time::Rate,
+};
 
 use super::{Design, Face, Ink};
 
@@ -356,5 +365,322 @@ fn pick_glyph(primary: &'static FontVec, c: char) -> Option<(&'static FontVec, G
 fn blend(pixel: &mut Rgb<u8>, color: [u8; 3], alpha: f32) {
     for (channel, target) in pixel.0.iter_mut().zip(color) {
         *channel = (*channel as f32 + (target as f32 - *channel as f32) * alpha) as u8;
+    }
+}
+
+fn blend_rgba(pixel: &mut Rgba<u8>, color: [u8; 3], alpha: f32) {
+    let a = alpha.clamp(0.0, 1.0);
+    if a <= 0.0 {
+        return;
+    }
+    let dst_a = pixel.0[3] as f32 / 255.0;
+    let out_a = a + dst_a * (1.0 - a);
+    if out_a <= 0.0 {
+        return;
+    }
+    for i in 0..3 {
+        let src_c = color[i] as f32;
+        let dst_c = pixel.0[i] as f32;
+        pixel.0[i] = ((src_c * a + dst_c * dst_a * (1.0 - a)) / out_a).round().clamp(0.0, 255.0) as u8;
+    }
+    pixel.0[3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+}
+
+pub struct RenderedCaption {
+    pub png: Vec<u8>,
+    pub x: u32,
+    pub y: u32,
+}
+
+/// Render a single timed caption into a tight transparent RGBA PNG and canvas `(x, y)` position.
+pub fn render_caption_png(caption: &Caption, canvas_w: u32, canvas_h: u32) -> anyhow::Result<RenderedCaption> {
+    let slot = match caption.style {
+        CaptionStyle::Title => FontSlot::Sans,
+        CaptionStyle::Subtitle | CaptionStyle::Callout => FontSlot::Medium,
+    };
+    let font = load_face(slot).or_else(|_| load_face(FontSlot::Sans))?;
+    let short_side = canvas_w.min(canvas_h) as f32;
+    let max_width = canvas_w as f32 * 0.86;
+    let base_em = match caption.style {
+        CaptionStyle::Subtitle => short_side * 0.044,
+        CaptionStyle::Title => short_side * 0.078,
+        CaptionStyle::Callout => short_side * 0.046,
+    } * (caption.size as f32 / 100.0);
+    let tracking = 0.025;
+    let wrap_limit = (max_width / base_em.max(12.0)).max(6.0);
+    let lines = wrap_caption_lines(font, caption.text.trim(), tracking, wrap_limit);
+    let longest = lines.iter().map(|s| measure(font, s, tracking)).fold(0.0f32, f32::max);
+    let em = base_em.min((max_width * 0.94) / longest.max(1.0)).max(14.0);
+
+    let highlight = caption.highlight.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let (primary_ink, highlight_ink, pill_bg): ([u8; 3], [u8; 3], Option<([u8; 3], f32)>) = match (caption.style, caption.color) {
+        (CaptionStyle::Callout, _) => ([20, 20, 22], [180, 36, 24], Some(([255, 214, 79], 0.94))),
+        (CaptionStyle::Subtitle, CaptionColor::White) => ([255, 255, 255], [255, 216, 77], Some(([14, 14, 18], 0.72))),
+        (CaptionStyle::Subtitle, CaptionColor::Yellow) => ([255, 224, 96], [255, 255, 255], Some(([14, 14, 18], 0.76))),
+        (CaptionStyle::Subtitle, CaptionColor::Cream) => ([255, 232, 178], [255, 255, 255], Some(([14, 14, 18], 0.72))),
+        (CaptionStyle::Subtitle, CaptionColor::Black) => ([20, 20, 22], [190, 40, 30], Some(([250, 249, 245], 0.88))),
+        (CaptionStyle::Title, CaptionColor::White) => ([255, 255, 255], [255, 216, 77], Some(([12, 12, 16], 0.50))),
+        (CaptionStyle::Title, CaptionColor::Yellow) => ([255, 224, 96], [255, 255, 255], Some(([12, 12, 16], 0.52))),
+        (CaptionStyle::Title, CaptionColor::Cream) => ([255, 232, 178], [255, 255, 255], Some(([12, 12, 16], 0.50))),
+        (CaptionStyle::Title, CaptionColor::Black) => ([20, 20, 22], [190, 40, 30], Some(([250, 249, 245], 0.80))),
+    };
+
+    let mut rows = Vec::new();
+    for line in &lines {
+        rows.push(CaptionRow::new(font, line, em, tracking, highlight)?);
+    }
+    anyhow::ensure!(!rows.is_empty(), "字幕内容为空");
+
+    let line_gap = em * 0.28;
+    let content_w = rows.iter().map(|r| r.width).fold(0.0f32, f32::max);
+    let content_h: f32 = rows.iter().map(|r| r.height).sum::<f32>() + line_gap * (rows.len().saturating_sub(1) as f32);
+    let pad_x = (em * 0.62).round();
+    let pad_y = (em * 0.38).round();
+    let box_w = ((content_w + pad_x * 2.0).ceil() as u32).clamp(4, canvas_w);
+    let box_h = ((content_h + pad_y * 2.0).ceil() as u32).clamp(4, canvas_h);
+    let mut img = RgbaImage::from_pixel(box_w, box_h, Rgba([0, 0, 0, 0]));
+
+    if let Some((bg_color, bg_alpha)) = pill_bg {
+        let radius = (em * 0.34).min(box_h as f32 * 0.45);
+        fill_rounded_rect(&mut img, bg_color, bg_alpha, radius);
+    }
+
+    let mut y = pad_y;
+    for (idx, row) in rows.iter().enumerate() {
+        if idx > 0 {
+            y += line_gap;
+        }
+        let x = ((box_w as f32 - row.width) * 0.5).max(0.0);
+        // Subtle 2px dark shadow for legibility on bright frames.
+        if caption.color != CaptionColor::Black && caption.style != CaptionStyle::Callout {
+            row.draw_rgba(&mut img, x + 1.5, y + 2.0, [0, 0, 0], [0, 0, 0], 0.55);
+        }
+        row.draw_rgba(&mut img, x, y, primary_ink, highlight_ink, 1.0);
+        y += row.height;
+    }
+
+    let x = canvas_w.saturating_sub(box_w) / 2;
+    let margin_y = ((canvas_h as f32 * 0.075).round() as u32).min(canvas_h.saturating_sub(box_h));
+    let y = match caption.position {
+        CaptionPosition::Top => margin_y,
+        CaptionPosition::Center => canvas_h.saturating_sub(box_h) / 2,
+        CaptionPosition::Bottom => canvas_h.saturating_sub(box_h).saturating_sub(margin_y),
+    };
+
+    let mut png = Vec::new();
+    PngEncoder::new(&mut png).write_image(&img, box_w, box_h, image::ExtendedColorType::Rgba8)?;
+    Ok(RenderedCaption { png, x, y })
+}
+
+struct CaptionRow {
+    glyphs: Vec<(OutlinedGlyph, bool)>,
+    left: f32,
+    top: f32,
+    width: f32,
+    height: f32,
+}
+
+impl CaptionRow {
+    fn new(font: &'static FontVec, text: &str, em: f32, tracking: f32, highlight: Option<&str>) -> anyhow::Result<Self> {
+        let mut cursor = 0.0;
+        let mut glyphs = Vec::new();
+        let (mut left, mut top, mut right, mut bottom) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        let hl_mask = highlight_char_mask(text, highlight);
+        for (idx, c) in text.chars().enumerate() {
+            let (chosen, id) = pick_glyph(font, c)
+                .with_context(|| format!("当前字体不含「{c}」，请更换字幕文字或安装对应字体"))?;
+            let scale = em * chosen.height_unscaled() / chosen.units_per_em().unwrap_or(1000.0);
+            if let Some(glyph) = chosen.outline_glyph(id.with_scale_and_position(scale, point(cursor, 0.0))) {
+                let bounds = glyph.px_bounds();
+                left = left.min(bounds.min.x);
+                top = top.min(bounds.min.y);
+                right = right.max(bounds.max.x);
+                bottom = bottom.max(bounds.max.y);
+                glyphs.push((glyph, hl_mask.get(idx).copied().unwrap_or(false)));
+            }
+            cursor += em * (advance(chosen, id) + tracking);
+        }
+        anyhow::ensure!(!glyphs.is_empty(), "无法绘制这行字幕");
+        Ok(Self { glyphs, left, top, width: right - left, height: bottom - top })
+    }
+
+    fn draw_rgba(&self, image: &mut RgbaImage, x: f32, y: f32, color: [u8; 3], hl_color: [u8; 3], opacity: f32) {
+        for (glyph, is_hl) in &self.glyphs {
+            let origin = glyph.px_bounds().min;
+            let gx = (x + origin.x - self.left).round() as i32;
+            let gy = (y + origin.y - self.top).round() as i32;
+            let ink = if *is_hl { hl_color } else { color };
+            glyph.draw(|dx, dy, alpha| {
+                let px = gx + dx as i32;
+                let py = gy + dy as i32;
+                if px >= 0 && py >= 0
+                    && let Some(pixel) = image.get_pixel_mut_checked(px as u32, py as u32)
+                {
+                    blend_rgba(pixel, ink, alpha * opacity);
+                }
+            });
+        }
+    }
+}
+
+fn highlight_char_mask(text: &str, highlight: Option<&str>) -> Vec<bool> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut mask = vec![false; chars.len()];
+    let Some(needle) = highlight else { return mask };
+    let needle_chars: Vec<char> = needle.chars().collect();
+    if needle_chars.is_empty() || needle_chars.len() > chars.len() {
+        return mask;
+    }
+    for i in 0..=chars.len() - needle_chars.len() {
+        if chars[i..i + needle_chars.len()]
+            .iter()
+            .zip(&needle_chars)
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        {
+            for slot in &mut mask[i..i + needle_chars.len()] {
+                *slot = true;
+            }
+        }
+    }
+    mask
+}
+
+fn wrap_caption_lines(font: &FontVec, text: &str, tracking: f32, max_units: f32) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw_line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        if measure(font, raw_line, tracking) <= max_units || out.len() >= 2 {
+            out.push(raw_line.to_owned());
+            continue;
+        }
+        let mut current = String::new();
+        for ch in raw_line.chars() {
+            let mut next = current.clone();
+            next.push(ch);
+            if !current.is_empty() && measure(font, &next, tracking) > max_units && out.len() < 2 {
+                out.push(current.trim().to_owned());
+                current = ch.to_string();
+            } else {
+                current.push(ch);
+            }
+        }
+        if !current.trim().is_empty() {
+            out.push(current.trim().to_owned());
+        }
+    }
+    out.truncate(3);
+    out
+}
+
+fn fill_rounded_rect(img: &mut RgbaImage, color: [u8; 3], alpha: f32, radius: f32) {
+    let (w, h) = img.dimensions();
+    let (wf, hf) = (w as f32, h as f32);
+    for (x, y, p) in img.enumerate_pixels_mut() {
+        let xf = x as f32 + 0.5;
+        let yf = y as f32 + 0.5;
+        let dx = (radius - xf).max(0.0).max(xf - (wf - radius));
+        let dy = (radius - yf).max(0.0).max(yf - (hf - radius));
+        let dist = (dx * dx + dy * dy).sqrt();
+        let coverage = (radius + 0.5 - dist).clamp(0.0, 1.0);
+        if coverage > 0.0 {
+            blend_rgba(p, color, alpha * coverage);
+        }
+    }
+}
+
+/// Compose a grid contact sheet JPEG from `(frame_index, jpeg_bytes)` tiles, burning exact
+/// `f{frame} MM:SS.s` labels onto each tile using a built-in zero-dependency bitmap font.
+pub fn compose_storyboard(tiles: &[(i64, Vec<u8>)], rate: Rate, cols: usize) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(!tiles.is_empty(), "没有可用于拼图的视频帧");
+    let decoded: Vec<(i64, RgbImage)> = tiles
+        .iter()
+        .map(|(frame, bytes)| {
+            let img = image::load_from_memory_with_format(bytes, ImageFormat::Jpeg)
+                .context("无法解码样帧")?
+                .into_rgb8();
+            Ok((*frame, img))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+
+    let tile_w = decoded[0].1.width().max(64);
+    let tile_h = decoded[0].1.height().max(48);
+    let cols = cols.clamp(1, decoded.len());
+    let rows = decoded.len().div_ceil(cols);
+    let gap = 4u32;
+    let canvas_w = cols as u32 * tile_w + (cols.saturating_sub(1) as u32) * gap;
+    let canvas_h = rows as u32 * tile_h + (rows.saturating_sub(1) as u32) * gap;
+    let mut sheet = RgbImage::from_pixel(canvas_w, canvas_h, Rgb([18, 18, 20]));
+
+    for (idx, (frame, img)) in decoded.iter().enumerate() {
+        let col = (idx % cols) as u32;
+        let row = (idx / cols) as u32;
+        let ox = col * (tile_w + gap);
+        let oy = row * (tile_h + gap);
+        let fitted = if img.width() == tile_w && img.height() == tile_h {
+            img.clone()
+        } else {
+            imageops::resize(img, tile_w, tile_h, FilterType::Triangle)
+        };
+        imageops::replace(&mut sheet, &fitted, i64::from(ox), i64::from(oy));
+        let ms = (*frame * 1000 * i64::from(rate.den)) / i64::from(rate.num);
+        let label = format!("f{frame} {:02}:{:02}.{}", ms / 60_000, (ms / 1000) % 60, (ms % 1000) / 100);
+        draw_tile_badge(&mut sheet, ox + 6, oy + tile_h.saturating_sub(22), &label);
+    }
+
+    let mut out = Vec::new();
+    JpegEncoder::new_with_quality(&mut out, 85).encode_image(&sheet)?;
+    Ok(out)
+}
+
+fn draw_tile_badge(img: &mut RgbImage, x: u32, y: u32, text: &str) {
+    let scale = 2u32;
+    let char_w = 6 * scale;
+    let pad_x = 5u32;
+    let pad_y = 3u32;
+    let bw = (text.len() as u32) * char_w + pad_x * 2;
+    let bh = 7 * scale + pad_y * 2;
+    for dy in 0..bh {
+        for dx in 0..bw {
+            if let Some(p) = img.get_pixel_mut_checked(x + dx, y + dy) {
+                blend(p, [10, 10, 14], 0.78);
+            }
+        }
+    }
+    let mut cx = x + pad_x;
+    for ch in text.chars() {
+        let rows = bitmap_5x7(ch);
+        for (ry, bits) in rows.iter().enumerate() {
+            for rx in 0..5u32 {
+                if (bits >> (4 - rx)) & 1 == 1 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            if let Some(p) = img.get_pixel_mut_checked(cx + rx * scale + sx, y + pad_y + (ry as u32) * scale + sy) {
+                                *p = Rgb([255, 255, 255]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        cx += char_w;
+    }
+}
+
+fn bitmap_5x7(ch: char) -> [u8; 7] {
+    match ch {
+        '0' => [0x0E, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0E],
+        '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+        '2' => [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F],
+        '3' => [0x1F, 0x02, 0x04, 0x02, 0x01, 0x11, 0x0E],
+        '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+        '5' => [0x1F, 0x10, 0x1E, 0x01, 0x01, 0x11, 0x0E],
+        '6' => [0x06, 0x08, 0x10, 0x1E, 0x11, 0x11, 0x0E],
+        '7' => [0x1F, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
+        '8' => [0x0E, 0x11, 0x11, 0x0E, 0x11, 0x11, 0x0E],
+        '9' => [0x0E, 0x11, 0x11, 0x0F, 0x01, 0x02, 0x0C],
+        'f' | 'F' => [0x06, 0x08, 0x1E, 0x08, 0x08, 0x08, 0x08],
+        ':' => [0x00, 0x04, 0x04, 0x00, 0x04, 0x04, 0x00],
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+        '-' => [0x00, 0x00, 0x00, 0x1F, 0x00, 0x00, 0x00],
+        _ => [0; 7],
     }
 }

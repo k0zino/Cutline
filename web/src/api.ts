@@ -13,12 +13,86 @@ export interface Asset {
   cuts: number[];
 }
 
+export type TransitionKind = "fade" | "dissolve" | "wipe_left" | "wipe_right" | "slide_up";
+
+export interface Transition {
+  kind: TransitionKind;
+  duration_frames: number;
+}
+
 export interface Clip {
   id: string;
   asset_id: string;
   in_frame: number;
   out_frame: number;
   start_frame: number;
+  scale?: number;
+  focus_x?: number;
+  focus_y?: number;
+  speed?: number;
+  transition_in?: Transition | null;
+}
+
+export type OverlaySource =
+  | { kind: "asset"; id: string; in_frame?: number }
+  | { kind: "image"; id: string };
+
+export type OverlayMode = "full" | "pip" | "split_left" | "split_right" | "split_top";
+
+export interface Overlay {
+  id?: string;
+  source: OverlaySource;
+  start_frame: number;
+  end_frame: number;
+  mode?: OverlayMode;
+  x?: number;
+  y?: number;
+  width_pct?: number;
+  opacity?: number;
+  fade_frames?: number;
+}
+
+export type CaptionStyle = "subtitle" | "title" | "callout";
+export type CaptionPosition = "top" | "center" | "bottom";
+export type CaptionColor = "white" | "yellow" | "cream" | "black";
+
+export interface Caption {
+  id?: string;
+  start_frame: number;
+  end_frame: number;
+  text: string;
+  style?: CaptionStyle;
+  position?: CaptionPosition;
+  color?: CaptionColor;
+  size?: number;
+  highlight?: string | null;
+}
+
+export type Canvas = "native" | "16:9" | "9:16" | "1:1" | "3:4" | "4:3";
+
+export interface TranscriptWord {
+  word: string;
+  start_ms: number;
+  end_ms: number;
+  start_frame: number;
+  end_frame: number;
+}
+
+export interface TranscriptSegment {
+  id: number;
+  start_ms: number;
+  end_ms: number;
+  start_frame: number;
+  end_frame: number;
+  text: string;
+  words?: TranscriptWord[];
+}
+
+export interface Transcript {
+  engine: string;
+  language?: string | null;
+  duration_ms: number;
+  segments: TranscriptSegment[];
 }
 
 export interface Revision {
@@ -33,6 +107,8 @@ export interface Revision {
   rate: Rate;
   clips: Clip[];
   mix: Mix;
+  overlays?: Overlay[];
+  captions?: Caption[];
 }
 
 export interface Mix {
@@ -223,12 +299,20 @@ export async function request<T>(path: string, body?: object, signal?: AbortSign
 
 export const projectPath = (id: string) => `/api/projects/${id}`;
 export const moviePath = (project: string, version: string) => `${projectPath(project)}/versions/${version}/video`;
+export const fcpxmlPath = (project: string, version: string) => `${projectPath(project)}/versions/${version}/fcpxml`;
 export const posterPath = (project: string, version: string) => `${projectPath(project)}/versions/${version}/poster`;
 export const assetPath = (project: string, asset: string) => `${projectPath(project)}/assets/${asset}`;
+export const transcriptPath = (project: string, asset: string) => `${assetPath(project, asset)}/transcript`;
 export const coverPath = (project: string, cover: string) => `${projectPath(project)}/covers/${cover}`;
 
+export function clipDuration(clip: Clip) {
+  const src = clip.out_frame - clip.in_frame;
+  const speed = clip.speed ?? 1;
+  return Math.abs(speed - 1) < 1e-4 ? src : Math.max(1, Math.round(src / speed));
+}
+
 export function clipEnd(clip: Clip) {
-  return clip.start_frame + clip.out_frame - clip.in_frame;
+  return clip.start_frame + clipDuration(clip);
 }
 
 export function stamp(frames: number, rate: Rate, precise = false) {

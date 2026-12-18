@@ -8,8 +8,10 @@ pub mod pi;
 pub mod platform;
 pub mod process;
 pub mod project;
+pub mod render;
 pub mod store;
 pub mod time;
+pub mod transcribe;
 
 use std::{future::Future, net::Ipv4Addr, path::PathBuf, sync::Arc};
 

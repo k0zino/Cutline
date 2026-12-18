@@ -43,6 +43,14 @@ jobs:
           cargo test --locked
           cargo build --release --locked
 
+      - name: Run native multi-track & Pi RPC E2E verification
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-noto-cjk
+          CUTLINE_BIN=target/release/cutline python3 scripts/verify_studio.py
+          CUTLINE_BIN=target/release/cutline python3 scripts/verify_pi.py
+
       - name: Upload core binary
         uses: actions/upload-artifact@v4
         with:

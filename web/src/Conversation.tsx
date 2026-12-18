@@ -54,7 +54,8 @@ export function Conversation({ project, opening, canImport, onImport, onPlay, on
 }
 
 const tools: Record<string, string> = {
-  inspect_project: "读取时间线", look_at_frames: "查看样帧", apply_edit: "剪辑并生成试看", unknown: "工具调用",
+  inspect_project: "读取时间线", look_at_frames: "查看样帧", view_storyboard: "浏览故事板",
+  transcribe_audio: "转写语音对白", apply_edit: "剪辑并生成试看", unknown: "工具调用",
   preview_cover: "检查封面排版", create_cover: "制作封面", generate_background: "生成底图", search_audio: "搜索音乐和音效",
   collect_audio: "添加声音", synthesize_audio: "合成声音", analyze_audio: "分析声音", audition_mix: "试混与测量",
   import_media: "导入生成素材", bash: "执行命令", powershell: "执行命令", read: "读取文件", write: "写入文件", edit: "编辑文件",
@@ -180,7 +181,9 @@ function VersionResult({ project, revision, onPlay }: {
       <strong>第 {revision.number} 版{revision.id === project.current && <span className="current-label">当前</span>}</strong>
       <small><span className="time">{stamp(revision.frames, revision.rate, true)}</span><span className="separator">·</span>
         {diff ? `${diff < 0 ? "缩短" : "增加"} ${Math.abs(diff)} 帧` : revision.mix.cues.length
-          ? `${revision.mix.cues.length} 段混音` : `${revision.clips.length} 个片段`}</small>
+          ? `${revision.mix.cues.length} 段混音` : `${revision.clips.length} 个片段`}
+        {(revision.overlays?.length ?? 0) > 0 && <><span className="separator">·</span>{revision.overlays!.length} 叠画</>}
+        {(revision.captions?.length ?? 0) > 0 && <><span className="separator">·</span>{revision.captions!.length} 字幕</>}</small>
     </span>
     <Icon name="open" size={17} />
   </button>;

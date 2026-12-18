@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type DragEvent, type FormEvent } from "react";
 import { createRoot } from "react-dom/client";
 import * as Tooltip from "@radix-ui/react-tooltip";
-import { moviePath, projectEntry, projectPath, request, type Design, type EditAction, type Entry, type Health, type LibraryTab, type Mix, type Project, type Revision, type Selection, type UpdateProject } from "./api";
+import { fcpxmlPath, moviePath, projectEntry, projectPath, request, type Design, type EditAction, type Entry, type Health, type LibraryTab, type Mix, type Project, type Revision, type Selection, type UpdateProject } from "./api";
 import { newDesign } from "./CoverEditor";
 import { Conversation, selectionLabel } from "./Conversation";
 import { Icon, IconButton } from "./Icon";
@@ -321,6 +321,10 @@ function App() {
     void update("edits", { action, selection: reference, expected_revision: project?.current });
   }
 
+  function manualEdit(payload: Record<string, unknown>) {
+    void update("edits", { expected_revision: project?.current, ...payload });
+  }
+
   async function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const user = draft.trim();
@@ -380,7 +384,6 @@ function App() {
   }
 
   const missingEngines = health ? [
-    !health.engines.filmcraft && "FilmCraft",
     !health.engines.ffmpeg && "FFmpeg",
     !health.engines.ffprobe && "FFprobe",
   ].filter(Boolean) : [];
@@ -428,9 +431,14 @@ function App() {
       <IconButton label="重做版本" icon="redo" shortcut="Ctrl Shift Z" disabled={disabled || busy || !nextRedo}
         onClick={() => nextRedo && void activate(nextRedo.id, "redo")} />
     </div> : null}
-    {exportVersion && project && <a className="button export" aria-label="导出 MP4"
-      href={`${moviePath(project.id, exportVersion.id)}?download=true`}
-      title={`下载第 ${exportVersion.number} 版 · MP4`}><Icon name="download" size={17} /><span>导出</span></a>}
+    {exportVersion && project && <>
+      <a className="button plain fcpxml-export" aria-label="导出 FCPXML 工程"
+        href={fcpxmlPath(project.id, exportVersion.id)}
+        title={`导出第 ${exportVersion.number} 版 FCPXML（DaVinci Resolve / Final Cut Pro / Premiere）`}>FCPXML</a>
+      <a className="button export" aria-label="导出 MP4"
+        href={`${moviePath(project.id, exportVersion.id)}?download=true`}
+        title={`下载第 ${exportVersion.number} 版 · MP4`}><Icon name="download" size={17} /><span>导出</span></a>
+    </>}
   </div>;
 
   return <Tooltip.Provider delayDuration={400} skipDelayDuration={150}>
@@ -508,7 +516,7 @@ function App() {
                       disabled={!draft.trim() || !project || disabled} />}
               </div>
             </form>
-            <input className="visually-hidden" ref={filePicker} type="file" accept=".mp4,.mov,.mp3,.m4a,.aac,.wav,.flac,.ogg,.jpg,.jpeg,.png,video/mp4,video/quicktime" multiple
+            <input className="visually-hidden" ref={filePicker} type="file" accept=".mp4,.mov,.mkv,.webm,.mp3,.m4a,.aac,.wav,.flac,.ogg,.jpg,.jpeg,.png,video/mp4,video/quicktime,video/x-matroska,video/webm" multiple
               aria-label="上传素材" tabIndex={-1} onChange={(event) => {
                 const files = Array.from(event.currentTarget.files ?? []);
                 event.currentTarget.value = "";
@@ -525,6 +533,7 @@ function App() {
           tab={previewTab} onTab={setPreviewTab} playheads={playheads.current} onCueHandled={() => setCue(null)} actions={editActions}
           onProjects={!desktop && !sidebarOpen ? toggleSidebar : undefined}
           selection={selection} disabled={disabled || busy} onEdit={(action, range) => void edit(action, range)}
+          onManualEdit={manualEdit}
           onTarget={openTarget} onSelect={setSelection} onImport={chooseFiles} onCompose={focusComposer}
           onActivate={(id) => void activate(id)} />
         <ResizeHandle side="dock" />

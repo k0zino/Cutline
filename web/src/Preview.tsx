@@ -4,12 +4,13 @@ import * as Tabs from "@radix-ui/react-tabs";
 import { assetPath, moviePath, posterPath, stamp, type Asset, type Design, type EditAction, type LibraryTab, type Mix, type Project, type Rate, type Revision, type Selection, type UpdateProject } from "./api";
 import { CoverActions, CoverEditor } from "./CoverEditor";
 import { SoundLibrary } from "./SoundLibrary";
+import { TranscriptPanel } from "./TranscriptPanel";
 import { Icon, IconButton } from "./Icon";
 import { Timeline, previewKey } from "./Timeline";
 
 export type Target = { kind: "version" | "asset"; id: string };
 export type Cue = { id: string; frame: number; play: boolean };
-export type PreviewTab = "monitor" | "assets" | "versions";
+export type PreviewTab = "monitor" | "transcript" | "assets" | "versions";
 
 interface Props {
   library: {
@@ -33,9 +34,10 @@ interface Props {
   selection: Selection | null;
   disabled: boolean;
   actions: ReactNode;
-  onTarget: (target: Target, frame?: number) => void;
+  onTarget: (target: Target, frame?: number, play?: boolean) => void;
   onSelect: (selection: Selection | null) => void;
   onEdit: (action: EditAction, selection: Selection) => void;
+  onManualEdit: (payload: Record<string, unknown>) => void;
   onCompose: () => void;
   onImport: () => void;
   onActivate: (id: string) => void;
@@ -55,6 +57,7 @@ export function Preview(props: Props) {
         {props.onProjects && <IconButton icon="left" label="切换项目侧栏" size={21} onClick={props.onProjects} />}
         <Tabs.List className="dock-tabs" aria-label="剪辑面板">
           <Tabs.Trigger value="monitor"><Icon name="preview" />预览</Tabs.Trigger>
+          <Tabs.Trigger value="transcript"><Icon name="transcript" />台词</Tabs.Trigger>
           <Tabs.Trigger value="assets"><Icon name="media" />素材</Tabs.Trigger>
           <Tabs.Trigger value="versions"><Icon name="versions" />版本</Tabs.Trigger>
         </Tabs.List>
@@ -71,6 +74,11 @@ export function Preview(props: Props) {
             <button type="button" onClick={onImport} disabled={disabled}>导入素材</button>
           </div>
         )}
+      </Tabs.Content>
+      <Tabs.Content className="dock-body transcript" value="transcript">
+        <TranscriptPanel project={project} source={source} version={version} disabled={disabled}
+          onTarget={onTarget} onSelect={props.onSelect} onCompose={props.onCompose}
+          onEdit={props.onEdit} onManualEdit={props.onManualEdit} onTab={(next) => onTab(next)} />
       </Tabs.Content>
       <Tabs.Content className="dock-body assets" value="assets">
         <div className="library-header">
@@ -127,7 +135,7 @@ export function Preview(props: Props) {
 }
 
 function Monitor({ project, version, source, media, rate, cue, playheads, onCueHandled, selection, disabled, muted,
-  onMute, onTarget, onSelect, onEdit, onCompose, onActivate }: Props & {
+  onMute, onTarget, onSelect, onEdit, onManualEdit, onCompose, onActivate }: Props & {
     media: Asset | Revision; rate: Rate; muted: boolean; onMute: () => void;
   }) {
   const player = useRef<HTMLVideoElement>(null);
@@ -255,9 +263,9 @@ function Monitor({ project, version, source, media, rate, cue, playheads, onCueH
         </div>
       </div>
     </div>
-    <Timeline media={media} assets={project.assets} projectId={project.id} rate={rate} playhead={frame}
+    <Timeline media={media} assets={project.assets} sounds={project.sounds} projectId={project.id} rate={rate} playhead={frame}
       selection={selectedId === id ? selection : null} disabled={disabled} history={history}
-      onSeek={seek} onSelect={onSelect} onEdit={onEdit} onCompose={onCompose}
+      onSeek={seek} onSelect={onSelect} onEdit={onEdit} onManualEdit={onManualEdit} onCompose={onCompose}
       onPlay={(range) => seek(range.start_frame, true, range.end_frame)} />
   </>;
 }

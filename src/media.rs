@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::{process, project::Revision, time::{Rate, TICKS_PER_SECOND}};
 
-pub const MAX_SOURCE_SECONDS: i64 = 300;
+pub const MAX_SOURCE_SECONDS: i64 = 3600;
 
 pub struct Engines {
     pub filmcraft: PathBuf,
@@ -95,8 +95,105 @@ pub async fn probe(engines: &Engines, path: &Path) -> anyhow::Result<MediaInfo> 
         .filter(|rate| picture["r_frame_rate"].as_str().and_then(Rate::parse).as_ref() == Some(rate))
         .context("素材帧率无法识别，请使用常见的固定帧率")?;
     let ticks = duration_ticks(picture).context("素材没有可读的精确时长")?;
-    anyhow::ensure!(ticks <= MAX_SOURCE_SECONDS * TICKS_PER_SECOND, "单个素材最长 5 分钟");
+    anyhow::ensure!(ticks <= MAX_SOURCE_SECONDS * TICKS_PER_SECOND, "单个素材最长 {} 分钟", MAX_SOURCE_SECONDS / 60);
     Ok(MediaInfo { ticks, rate, width, height, has_audio: audio_count == 1 })
+}
+
+/// Accept real-world videos (phone vertical rotation, VFR, non-zero start_pts,
+/// multi-audio OBS recordings, MKV/WebM) by auto-normalizing only when strict `probe` fails.
+/// Already-clean CFR MP4/MOV clips take the zero-reencode fast path.
+pub async fn probe_or_normalize(
+    engines: &Engines,
+    incoming: tempfile::NamedTempFile,
+    media_dir: &Path,
+    extension: &str,
+    preferred_rate: Option<Rate>,
+) -> anyhow::Result<(tempfile::NamedTempFile, MediaInfo, String)> {
+    if matches!(extension, "mp4" | "mov")
+        && let Ok(info) = probe(engines, incoming.path()).await
+    {
+        return Ok((incoming, info, extension.to_owned()));
+    }
+    let raw_path = path_arg(incoming.path())?;
+    let info = process::json(&engines.ffprobe, [
+        "-v", "error", "-protocol_whitelist", "file",
+        "-format_whitelist", "mov,matroska,webm",
+        "-show_entries", "stream=index,codec_type,width,height,avg_frame_rate,r_frame_rate,duration:stream_disposition=attached_pic:format=duration",
+        "-of", "json", "-i", raw_path,
+    ], Duration::from_secs(15)).await.context("无法读取视频，请使用可正常播放的 MP4、MOV、MKV 或 WebM")?;
+    let streams = info["streams"].as_array().context("素材没有可读的音视频流")?;
+    let video_stream = streams.iter()
+        .find(|s| s["codec_type"] == "video" && s["disposition"]["attached_pic"] == 0)
+        .context("素材没有可用视频轨")?;
+    let video_idx = video_stream["index"].as_u64().context("找不到视频流索引")?;
+    let audio_idx = streams.iter().find(|s| s["codec_type"] == "audio").and_then(|s| s["index"].as_u64());
+    let duration = info["format"]["duration"].as_str().and_then(|s| s.parse::<f64>().ok())
+        .or_else(|| video_stream["duration"].as_str().and_then(|s| s.parse::<f64>().ok()));
+    anyhow::ensure!(
+        duration.is_none_or(|d| d > 0.0 && d <= MAX_SOURCE_SECONDS as f64),
+        "单个素材最长 {} 分钟", MAX_SOURCE_SECONDS / 60
+    );
+    let target_rate = preferred_rate
+        .or_else(|| video_stream["r_frame_rate"].as_str().and_then(Rate::parse))
+        .or_else(|| video_stream["avg_frame_rate"].as_str().and_then(Rate::parse))
+        .or_else(|| snap_fps(video_stream["avg_frame_rate"].as_str()))
+        .unwrap_or(Rate { num: 30, den: 1 });
+
+    let normalized = tempfile::Builder::new().prefix(".norm-").suffix(".mp4").tempfile_in(media_dir)?;
+    let vf = format!(
+        "setpts=PTS-STARTPTS,fps={}/{}:start_time=0,scale='min(trunc(iw*sar/2)*2,3840)':'min(trunc(ih/2)*2,2160)':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1",
+        target_rate.num, target_rate.den
+    );
+    let mut args = vec![
+        "-v".to_string(), "error".into(), "-y".into(), "-nostdin".into(),
+        "-protocol_whitelist".into(), "file".into(),
+        "-format_whitelist".into(), "mov,matroska,webm".into(),
+        "-i".into(), raw_path.to_owned(),
+        "-map".into(), format!("0:{video_idx}"),
+    ];
+    if let Some(aidx) = audio_idx {
+        args.extend(["-map".into(), format!("0:{aidx}")]);
+    }
+    args.extend([
+        "-sn".into(), "-dn".into(), "-map_metadata".into(), "-1".into(),
+        "-vf".into(), vf,
+        "-c:v".into(), "libx264".into(), "-preset".into(), "veryfast".into(), "-crf".into(), "18".into(),
+        "-pix_fmt".into(), "yuv420p".into(), "-video_track_timescale".into(), "90000".into(),
+    ]);
+    if audio_idx.is_some() {
+        args.extend([
+            "-c:a".into(), "aac".into(), "-b:a".into(), "192k".into(), "-ar".into(), "48000".into(), "-ac".into(), "2".into(),
+            "-af".into(), "aresample=48000:async=1:first_pts=0".into(),
+        ]);
+    } else {
+        args.push("-an".into());
+    }
+    args.extend(["-movflags".into(), "+faststart".into(), path_arg(normalized.path())?.to_owned()]);
+    process::run(&engines.ffmpeg, args, Duration::from_secs(300)).await.context("无法规范化该视频素材")?;
+    let clean_info = probe(engines, normalized.path()).await.context("规范化后的视频校验失败")?;
+    Ok((normalized, clean_info, "mp4".into()))
+}
+
+fn snap_fps(raw: Option<&str>) -> Option<Rate> {
+    let raw = raw?;
+    let (n, d) = raw.split_once('/').unwrap_or((raw, "1"));
+    let fps = n.parse::<f64>().ok()? / d.parse::<f64>().ok()?;
+    if !fps.is_finite() || fps <= 0.5 || fps > 125.0 {
+        return None;
+    }
+    let candidates = [
+        Rate { num: 24000, den: 1001 },
+        Rate { num: 24, den: 1 },
+        Rate { num: 25, den: 1 },
+        Rate { num: 30000, den: 1001 },
+        Rate { num: 30, den: 1 },
+        Rate { num: 50, den: 1 },
+        Rate { num: 60000, den: 1001 },
+        Rate { num: 60, den: 1 },
+    ];
+    candidates.into_iter().min_by(|a, b| {
+        (a.native_fps() - fps).abs().total_cmp(&(b.native_fps() - fps).abs())
+    })
 }
 
 fn duration_ticks(stream: &Value) -> Option<i64> {
@@ -173,6 +270,25 @@ pub async fn extract(
     extract_jpegs(engines, path, scratch, frames, rate, 384).await
 }
 
+/// Extract a labeled storyboard contact sheet JPEG covering up to 25 frames.
+pub async fn storyboard(
+    engines: &Engines,
+    path: &Path,
+    scratch: &Path,
+    frames: &[i64],
+    rate: Rate,
+    cols: usize,
+) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(
+        (1..=25).contains(&frames.len()) && frames[0] >= 0
+            && frames.windows(2).all(|pair| pair[0] < pair[1]),
+        "故事板需要 1–25 个递增帧号"
+    );
+    let images = extract_jpegs(engines, path, scratch, frames, rate, 320).await?;
+    let tiles: Vec<(i64, Vec<u8>)> = frames.iter().copied().zip(images).collect();
+    tokio::task::spawn_blocking(move || crate::cover::compose_storyboard(&tiles, rate, cols)).await?
+}
+
 async fn extract_jpegs(
     engines: &Engines,
     path: &Path,
@@ -181,6 +297,24 @@ async fn extract_jpegs(
     rate: Rate,
     size: u32,
 ) -> anyhow::Result<Vec<Vec<u8>>> {
+    // Use fast input seeking when fetching sparse frames far into a video so long 4K clips never time out.
+    let max_frame = frames.last().copied().unwrap_or(0);
+    if frames.len() <= 8 && max_frame > rate.max_frames(10).max(240) {
+        let mut results = Vec::with_capacity(frames.len());
+        let mut ok = true;
+        for &frame in frames {
+            match extract_single_seek(engines, path, frame, rate, size).await {
+                Ok(jpg) => results.push(jpg),
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            return Ok(results);
+        }
+    }
     let selected = frames.iter().map(|frame| format!("eq(n\\,{frame})")).collect::<Vec<_>>().join("+");
     let filter = format!(
         "{},select={selected},scale='min(iw,{size})':'min(ih,{size})':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1",
@@ -195,17 +329,45 @@ async fn extract_jpegs(
         "-map", "0:v:0", "-an", "-sn", "-dn", "-frames:v", &frames.len().to_string(),
         "-filter_threads", "1", "-vf", &filter, "-fps_mode", "passthrough", "-threads:v", "1",
         "-c:v", "mjpeg", "-q:v", "6", "-start_number", "0", "-f", "image2", &pattern,
-    ], Duration::from_secs(45)).await?;
+    ], Duration::from_secs(90)).await?;
     let mut images = Vec::with_capacity(frames.len());
     for index in 0..frames.len() {
         let file = dir.path().join(format!("frame-{index:03}.jpg"));
         let meta = tokio::fs::metadata(&file).await.context("没有读到请求的帧")?;
-        anyhow::ensure!(meta.len() <= 128 * 1024, "样帧图片过大");
+        anyhow::ensure!(meta.len() <= 256 * 1024, "样帧图片过大");
         let bytes = tokio::fs::read(&file).await?;
         anyhow::ensure!(bytes.starts_with(&[0xff, 0xd8]) && bytes.ends_with(&[0xff, 0xd9]), "样帧图片无效");
         images.push(bytes);
     }
     Ok(images)
+}
+
+async fn extract_single_seek(
+    engines: &Engines,
+    path: &Path,
+    frame: i64,
+    rate: Rate,
+    size: u32,
+) -> anyhow::Result<Vec<u8>> {
+    let seek = (frame as f64 / rate.native_fps() - 1.5).max(0.0);
+    let filter = format!(
+        "fps={}/{}:round=up,select=eq(pts\\,{frame}),scale='min(iw,{size})':'min(ih,{size})':force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1",
+        rate.num, rate.den
+    );
+    let output = process::run(&engines.ffmpeg, [
+        "-hide_banner", "-v", "error", "-nostdin", "-protocol_whitelist", "file",
+        "-format_whitelist", "mov", "-threads", "2", "-ss", &format!("{seek:.3}"), "-copyts",
+        "-i", path_arg(path)?, "-map", "0:v:0", "-an", "-sn", "-dn", "-vf", &filter,
+        "-frames:v", "1", "-fps_mode", "passthrough", "-threads:v", "1",
+        "-c:v", "mjpeg", "-q:v", "6", "-f", "image2pipe", "pipe:1",
+    ], Duration::from_secs(20)).await?;
+    anyhow::ensure!(
+        output.stdout.len() <= 256 * 1024
+            && output.stdout.starts_with(&[0xff, 0xd8])
+            && output.stdout.ends_with(&[0xff, 0xd9]),
+        "快速取帧失败"
+    );
+    Ok(output.stdout)
 }
 
 #[derive(Serialize)]

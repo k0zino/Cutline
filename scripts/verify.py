@@ -185,6 +185,7 @@ class Model(BaseHTTPRequestHandler):
 def run_server(data, url):
     return subprocess.Popen([str(BINARY)], env={
         **os.environ, "CUTLINE_DATA": str(data), "CUTLINE_PORT": "0", "FILMCRAFT_CLI": FILMCRAFT,
+        "CUTLINE_ENGINE": "filmcraft", "CUTLINE_RUNTIME": "responses",
         "CUTLINE_RESPONSES_URL": url, "OPENAI_API_KEY": "isolated-fixture", "CUTLINE_MODEL": "filmcraft-acceptance",
     }, stdout=subprocess.PIPE, text=True, cwd=ROOT)
 
@@ -454,6 +455,7 @@ def main():
                 stop_server(server)
             server = subprocess.Popen([str(BINARY)], env={
                 **os.environ, "CUTLINE_DATA": str(db), "CUTLINE_PORT": "0", "FILMCRAFT_CLI": FILMCRAFT,
+                "CUTLINE_ENGINE": "filmcraft", "CUTLINE_RUNTIME": "responses",
                 "OPENAI_API_KEY": "", "CUTLINE_RESPONSES_URL": provider,
             }, stdout=subprocess.PIPE, text=True, cwd=ROOT)
             try:

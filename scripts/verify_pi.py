@@ -165,7 +165,7 @@ def run_prompt(message):
         "durationMs": 95,
     })
 
-    # 5. Apply edit with video + imported bash sound
+    # 5. Apply edit with video + imported bash sound (native FFmpeg engine, no FilmCraft)
     edit_args = {
         "expected_revision": None,
         "operations": [{"op": "append", "asset_id": asset_id, "in_frame": 0, "out_frame": 60}],
@@ -187,6 +187,9 @@ def run_prompt(message):
     assert edited["ok"], edited
     edit_data = json.loads(edited["content"][0]["text"])
     assert edit_data["verified"] is True
+    assert len(edited["content"]) >= 2 and edited["content"][1]["type"] == "image", edited["content"]
+    proof = base64.b64decode(edited["content"][1]["data"], validate=True)
+    assert proof.startswith(b"\xff\xd8") and proof.endswith(b"\xff\xd9")
     emit({
         "type": "tool_execution_end",
         "toolCallId": "c5",
@@ -259,7 +262,7 @@ def start_server(env_extra):
     env = {
         **os.environ,
         "CUTLINE_PORT": "0",
-        "FILMCRAFT_CLI": FILMCRAFT,
+        "FILMCRAFT_CLI": "",
         "CUTLINE_RESPONSES_URL": "",
         **env_extra,
     }
@@ -459,10 +462,9 @@ def test_real_pi_boot():
 
 def main():
     assert BINARY.is_file(), f"Build Cutline first: {BINARY}"
-    assert Path(FILMCRAFT).is_file(), f"FilmCraft CLI not found: {FILMCRAFT}"
     test_mock_pi_e2e()
     test_real_pi_boot()
-    print("Cutline Pi RPC verification passed: RPC bridge, bash + import_media + look_at_frames + apply_edit, SSE, abort, cache headers, corrupt-project tolerance, and real Pi 1.5.0 boot.")
+    print("Cutline Pi RPC verification passed (native FFmpeg engine, no FilmCraft): RPC bridge, bash + import_media + look_at_frames + apply_edit + auto proof strip, SSE, abort, cache headers, corrupt-project tolerance, and real Pi 1.5.0 boot.")
 
 
 if __name__ == "__main__":

@@ -1,6 +1,7 @@
 //! Covers are independent, editable stills. A design always points at an immutable
 //! video frame or a local image, never at a flattened copy of the previous cover.
 mod layout;
+pub use layout::{RenderedCaption, compose_storyboard, render_caption_png};
 
 use std::{fs, io::Cursor, sync::Arc};
 

@@ -19,12 +19,21 @@ const frame = (description?: string) => Type.Integer({ minimum: 0, ...(descripti
 const positiveFrames = (description?: string) =>
 	Type.Integer({ minimum: 1, ...(description ? { description } : {}) });
 const ratio = StringEnum(["16:9", "9:16", "1:1", "3:4"] as const);
+const canvasRatio = StringEnum(["native", "16:9", "9:16", "1:1", "3:4", "4:3"] as const);
 const focus = Type.Integer({
 	minimum: 0,
 	maximum: 100,
 	description: "Crop offset percent, default 50 (center).",
 });
 const db = Type.Number({ minimum: -96, maximum: 18 });
+
+const transitionSchema = Type.Object(
+	{
+		kind: StringEnum(["fade", "dissolve", "wipe_left", "wipe_right", "slide_up"] as const),
+		duration_frames: Type.Integer({ minimum: 1, maximum: 240 }),
+	},
+	{ additionalProperties: false },
+);
 
 const cueSchema = Type.Object(
 	{
@@ -62,6 +71,55 @@ const mixSchema = Type.Object(
 	{ additionalProperties: false },
 );
 
+const overlaySchema = Type.Object(
+	{
+		id: Type.Optional(uuid()),
+		source: Type.Union([
+			Type.Object(
+				{
+					kind: StringEnum(["asset"] as const),
+					id: uuid("Source video asset UUID"),
+					in_frame: Type.Optional(frame("Starting frame in the B-roll asset (default 0)")),
+				},
+				{ additionalProperties: false },
+			),
+			Type.Object(
+				{
+					kind: StringEnum(["image"] as const),
+					id: uuid("Project artwork image UUID"),
+				},
+				{ additionalProperties: false },
+			),
+		]),
+		start_frame: frame("Timeline start frame (inclusive)"),
+		end_frame: positiveFrames("Timeline end frame (exclusive)"),
+		mode: Type.Optional(
+			StringEnum(["full", "pip", "split_left", "split_right", "split_top"] as const),
+		),
+		x: Type.Optional(Type.Integer({ minimum: 0, maximum: 100, description: "PiP horizontal placement % (default 72)" })),
+		y: Type.Optional(Type.Integer({ minimum: 0, maximum: 100, description: "PiP vertical placement % (default 8)" })),
+		width_pct: Type.Optional(Type.Integer({ minimum: 5, maximum: 100, description: "PiP width % of canvas (default 24)" })),
+		opacity: Type.Optional(Type.Integer({ minimum: 0, maximum: 100, description: "Opacity % (default 100)" })),
+		fade_frames: Type.Optional(frame("Alpha fade-in and fade-out duration in frames")),
+	},
+	{ additionalProperties: false },
+);
+
+const captionSchema = Type.Object(
+	{
+		id: Type.Optional(uuid()),
+		start_frame: frame("Timeline start frame (inclusive)"),
+		end_frame: positiveFrames("Timeline end frame (exclusive)"),
+		text: Type.String({ minLength: 1, maxLength: 160, description: "Caption text (up to 3 lines)." }),
+		style: Type.Optional(StringEnum(["subtitle", "title", "callout"] as const)),
+		position: Type.Optional(StringEnum(["top", "center", "bottom"] as const)),
+		color: Type.Optional(StringEnum(["white", "yellow", "cream", "black"] as const)),
+		size: Type.Optional(Type.Integer({ minimum: 60, maximum: 160, description: "Size percent, default 100." })),
+		highlight: Type.Optional(Type.String({ maxLength: 40, description: "Optional keyword substring to highlight in accent color." })),
+	},
+	{ additionalProperties: false },
+);
+
 const layerSchema = Type.Object(
 	{
 		wave: StringEnum(["sine", "triangle", "noise"] as const),
@@ -82,6 +140,11 @@ const operationSchema = Type.Union([
 			asset_id: uuid(),
 			in_frame: frame(),
 			out_frame: positiveFrames(),
+			scale: Type.Optional(Type.Number({ minimum: 1, maximum: 3, description: "Zoom multiplier (default 1.0, e.g. 1.15 for jump-cut punch-in)." })),
+			focus_x: Type.Optional(focus),
+			focus_y: Type.Optional(focus),
+			speed: Type.Optional(Type.Number({ minimum: 0.25, maximum: 4, description: "Playback speed multiplier (default 1.0)." })),
+			transition_in: Type.Optional(transitionSchema),
 		},
 		{ additionalProperties: false },
 	),
@@ -113,6 +176,26 @@ const operationSchema = Type.Union([
 			op: StringEnum(["remove_range", "keep_range"] as const),
 			start_frame: frame(),
 			end_frame: positiveFrames(),
+		},
+		{ additionalProperties: false },
+	),
+	Type.Object(
+		{
+			op: StringEnum(["split"] as const),
+			frame: positiveFrames("Timeline frame inside a clip where it should be split into two clips."),
+		},
+		{ additionalProperties: false },
+	),
+	Type.Object(
+		{
+			op: StringEnum(["set_clip"] as const),
+			clip_id: uuid(),
+			scale: Type.Optional(Type.Number({ minimum: 1, maximum: 3 })),
+			focus_x: Type.Optional(focus),
+			focus_y: Type.Optional(focus),
+			speed: Type.Optional(Type.Number({ minimum: 0.25, maximum: 4 })),
+			transition_in: Type.Optional(transitionSchema),
+			clear_transition: Type.Optional(Type.Boolean()),
 		},
 		{ additionalProperties: false },
 	),
@@ -198,7 +281,7 @@ export default function (pi: ExtensionAPI) {
 		name: "inspect_project",
 		label: "Inspect Project",
 		description:
-			"Read the current Cutline timeline, source metadata, exact clip IDs, sounds, covers, and local file paths for media/revisions/work.",
+			"Read the current Cutline timeline (clips, overlays, captions, mix), source metadata, transcript status, exact clip IDs, and local file paths for media/revisions/work.",
 		promptSnippet: "Inspect current Cutline timeline, clip IDs, and local media file paths",
 		promptGuidelines: [
 			"Use inspect_project when you need fresh timeline clip IDs, current revision ID, or local media file paths.",
@@ -210,13 +293,61 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.registerTool({
+		name: "view_storyboard",
+		label: "View Storyboard",
+		description:
+			"Generate a single contact-sheet JPEG grid (up to 25 tiles) covering any frame range of a source asset or rendered timeline, with exact frame numbers and timestamps burned onto every tile. Ideal for understanding a full clip's visual story in one image call.",
+		promptSnippet: "Inspect a full clip or range at a glance via a frame-labeled storyboard grid",
+		promptGuidelines: [
+			"Use view_storyboard first to scan the visual arc and shot pacing of a clip or revision in one image, then use look_at_frames for exact cut-point verification.",
+		],
+		parameters: Type.Object(
+			{
+				target: StringEnum(["source", "timeline"] as const),
+				id: uuid(),
+				start_frame: Type.Optional(frame("Optional range start frame (inclusive, default 0).")),
+				end_frame: Type.Optional(positiveFrames("Optional range end frame (exclusive, default end of media).")),
+				count: Type.Optional(Type.Integer({ minimum: 1, maximum: 25, description: "Number of tiles (default 16)." })),
+				cols: Type.Optional(Type.Integer({ minimum: 1, maximum: 5, description: "Grid columns (default 4)." })),
+			},
+			{ additionalProperties: false },
+		),
+		async execute(_id, params, signal) {
+			return callCutline("view_storyboard", params, signal);
+		},
+	});
+
+	pi.registerTool({
+		name: "transcribe_audio",
+		label: "Transcribe Audio",
+		description:
+			"Transcribe spoken dialogue in a source asset or rendered timeline with segment- and word-level timestamps already aligned to exact project frames. Cached per asset for instant reuse.",
+		promptSnippet: "Transcribe spoken dialogue with frame-exact timestamps (cached per asset)",
+		promptGuidelines: [
+			"Use transcribe_audio whenever editing speech, talking-head, vlog, tutorial, or subtitle content so you cut accurately by words and pauses.",
+		],
+		parameters: Type.Object(
+			{
+				target: StringEnum(["source", "timeline"] as const),
+				id: uuid(),
+				language: Type.Optional(Type.String({ maxLength: 16, description: "Optional ISO language hint like 'zh' or 'en'." })),
+				force: Type.Optional(Type.Boolean({ description: "Force re-transcription even if cached." })),
+			},
+			{ additionalProperties: false },
+		),
+		async execute(_id, params, signal) {
+			return callCutline("transcribe_audio", params, signal);
+		},
+	});
+
+	pi.registerTool({
 		name: "look_at_frames",
 		label: "Look At Frames",
 		description:
 			"View up to 8 exact-frame JPEGs aligned to the project frame clock. For source use an asset ID and source frame indexes; for timeline use a revision ID and timeline frame indexes.",
 		promptSnippet: "Inspect up to 8 exact video frames as images on the project frame clock",
 		promptGuidelines: [
-			"Use look_at_frames to inspect exact source or timeline frames directly as images before deciding cut points or cover framing.",
+			"Use look_at_frames to inspect exact source or timeline frames directly as images before finalizing cut points or cover framing.",
 		],
 		parameters: Type.Object(
 			{
@@ -235,24 +366,17 @@ export default function (pi: ExtensionAPI) {
 		name: "import_media",
 		label: "Import Media",
 		description:
-			"Import a local video (MP4/MOV), audio (MP3/M4A/AAC/WAV/OGG/FLAC), or image (JPG/PNG) file created or processed via bash into the Cutline project so it can be used in edits, mixes, or covers. Relative paths resolve inside the project's work/ directory.",
+			"Import a local video (MP4/MOV/MKV/WebM, auto-normalized if rotated/VFR), audio (MP3/M4A/AAC/WAV/OGG/FLAC), or image (JPG/PNG) file created or processed via shell into the Cutline project so it can be used in edits, overlays, mixes, or covers. Relative paths resolve inside work/.",
 		promptSnippet: "Import a local video, audio, or image file from work/ into the Cutline project",
 		promptGuidelines: [
-			"Use import_media to register files produced or preprocessed in bash (e.g. transcoded clips, voiceovers, denoised stems, generated charts) into the Cutline project before referencing them in apply_edit or create_cover.",
+			"Use import_media to register files produced or preprocessed in the shell (e.g. voiceovers, denoised stems, Manim/Python graphics, extra clips) into the Cutline project before referencing them in apply_edit or create_cover.",
 		],
 		executionMode: "sequential",
 		parameters: Type.Object(
 			{
 				kind: StringEnum(["video", "sound", "artwork"] as const),
-				path: Type.String({
-					description: "Path to the local file (relative to work/ or absolute).",
-				}),
-				name: Type.Optional(
-					Type.String({
-						maxLength: 120,
-						description: "Optional display name in Cutline.",
-					}),
-				),
+				path: Type.String({ description: "Path to the local file (relative to work/ or absolute)." }),
+				name: Type.Optional(Type.String({ maxLength: 120, description: "Optional display name in Cutline." })),
 			},
 			{ additionalProperties: false },
 		),
@@ -265,16 +389,29 @@ export default function (pi: ExtensionAPI) {
 		name: "apply_edit",
 		label: "Apply Edit",
 		description:
-			"Apply one batch of edits to the current Cutline revision and render a verified H.264 preview. Use null expected_revision for an empty timeline. For audio-only remix, pass operations: [] and mix. Optional mix replaces all cues; otherwise music stays on programme clock and effects follow their picture sync point. As the FIRST operation only, remove_range or keep_range cuts a timeline range (end exclusive). Leave 1-32 clips, at most 180 seconds.",
-		promptSnippet: "Apply timeline edits and/or audio mix and render a verified revision",
+			"Apply a non-destructive edit batch to the current Cutline revision, render a verified H.264/AAC preview, and receive an automatic cut-boundary proof strip image. Supports V1 clip ops (append/trim/move/remove/remove_range/keep_range/split/set_clip with zoom/focus/speed/transitions), canvas ratio ('16:9','9:16','1:1','3:4','4:3','native'), V2 overlays (full B-roll, PiP, split-screen video/images), native timed CJK captions (subtitle/title/callout with highlights), and multi-cue audio mix. Up to 256 clips, 30 min.",
+		promptSnippet: "Apply multi-track timeline edits, overlays, captions, canvas, or audio mix and get visual proof",
 		promptGuidelines: [
-			"Use apply_edit to commit timeline or mix changes; never directly modify project.json or revisions/. A result with ok:true and verified:true is the only proof of a published revision.",
+			"Use apply_edit for all timeline, zoom/reframe, speed, transition, B-roll overlay, caption, and mix changes; never directly edit project.json or revisions/. Visually inspect the returned proof strip to confirm there are no flash frames or misframed captions.",
 		],
 		executionMode: "sequential",
 		parameters: Type.Object(
 			{
 				expected_revision: Type.Union([uuid(), Type.Null()]),
-				operations: Type.Array(operationSchema, { maxItems: 32 }),
+				operations: Type.Array(operationSchema, { maxItems: 256 }),
+				canvas: Type.Optional(canvasRatio),
+				overlays: Type.Optional(
+					Type.Array(overlaySchema, {
+						maxItems: 64,
+						description: "Complete replacement V2 overlay/B-roll list. Omit to keep existing overlays clamped to timeline.",
+					}),
+				),
+				captions: Type.Optional(
+					Type.Array(captionSchema, {
+						maxItems: 256,
+						description: "Complete replacement timed caption/title list. Omit to keep existing captions clamped to timeline.",
+					}),
+				),
 				mix: Type.Optional(mixSchema),
 			},
 			{ additionalProperties: false },

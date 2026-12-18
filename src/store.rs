@@ -200,8 +200,16 @@ impl Workspace {
         self.dir.join("media").join(format!("{id}.jpg"))
     }
 
+    pub fn asset_transcript_path(&self, id: Uuid) -> PathBuf {
+        self.dir.join("media").join(format!("{id}.transcript.json"))
+    }
+
     pub fn revision_dir(&self, id: Uuid) -> PathBuf {
         self.dir.join("revisions").join(id.to_string())
+    }
+
+    pub fn revision_transcript_path(&self, id: Uuid) -> PathBuf {
+        self.revision_dir(id).join("transcript.json")
     }
 
     pub fn sound_path(&self, id: Uuid) -> PathBuf {

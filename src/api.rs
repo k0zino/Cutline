@@ -24,11 +24,13 @@ use crate::{
     cover::{self, Design, Generation},
     media::{self, EngineStatus, Engines},
     pi::{PiModelsSnapshot, PiRuntime},
-    project::{self, Edit, MAX_ASSETS, Operation, Project, Selection, Turn},
+    project::{self, Canvas, Caption, Edit, MAX_ASSETS, Operation, Overlay, Project, Selection, Transition, Turn},
+    render,
     store::{ProjectEntry, Store, Workspace},
+    transcribe,
 };
 
-const MAX_UPLOAD: usize = 256 * 1024 * 1024;
+const MAX_UPLOAD: usize = 2 * 1024 * 1024 * 1024;
 
 pub struct App {
     pub store: Store,
@@ -68,6 +70,8 @@ pub fn routes(app: Arc<App>, port: u16) -> Router {
         .route("/api/projects/{id}/assets", post(import).layer(DefaultBodyLimit::max(MAX_UPLOAD + 64 * 1024)))
         .route("/api/projects/{id}/assets/{asset}/source", get(source))
         .route("/api/projects/{id}/assets/{asset}/poster", get(poster))
+        .route("/api/projects/{id}/assets/{asset}/transcript", get(get_transcript))
+        .route("/api/projects/{id}/assets/{asset}/transcribe", post(run_transcribe))
         .route("/api/sounds/search", post(search_sounds))
         .route("/api/projects/{id}/sounds", post(import_sound).layer(DefaultBodyLimit::max(audio::MAX_BYTES + 64 * 1024)))
         .route("/api/projects/{id}/sounds/collect", post(collect_sound))
@@ -84,6 +88,7 @@ pub fn routes(app: Arc<App>, port: u16) -> Router {
         .route("/api/projects/{id}/turns/{turn}/stop", post(stop))
         .route("/api/projects/{id}/current", post(activate))
         .route("/api/projects/{id}/versions/{version}/video", get(movie))
+        .route("/api/projects/{id}/versions/{version}/fcpxml", get(fcpxml))
         .route("/api/projects/{id}/versions/{version}/credits", get(credits))
         .route("/api/projects/{id}/versions/{version}/audition", post(audition))
         .route("/api/projects/{id}/versions/{version}/poster", get(version_poster))
@@ -388,7 +393,7 @@ async fn import(State(app): State<Arc<App>>, Path(id): Path<Uuid>, mut multipart
     let _write = workspace.acquire().map_err(ApiError::conflict)?;
     let project = workspace.snapshot().await;
     if project.assets.len() >= MAX_ASSETS {
-        return Err(ApiError::bad("每个项目最多导入 12 个素材"));
+        return Err(ApiError::bad(format!("每个项目最多导入 {MAX_ASSETS} 个素材")));
     }
     if !app.health.ffprobe || !app.health.ffmpeg {
         return Err(ApiError::unavailable("导入素材需要 FFmpeg 和 FFprobe"));
@@ -397,8 +402,8 @@ async fn import(State(app): State<Arc<App>>, Path(id): Path<Uuid>, mut multipart
         .filter(|field| field.name() == Some("file")).ok_or_else(|| ApiError::bad("请选择视频文件"))?;
     let filename = field.file_name().unwrap_or_default().rsplit(['/', '\\']).next().unwrap_or_default();
     let extension = filename.rsplit_once('.').map(|(_, extension)| extension.to_ascii_lowercase()).unwrap_or_default();
-    if !matches!(extension.as_str(), "mp4" | "mov") {
-        return Err(ApiError::bad("请选择 MP4 或 MOV 视频"));
+    if !matches!(extension.as_str(), "mp4" | "mov" | "mkv" | "webm") {
+        return Err(ApiError::bad("请选择 MP4、MOV、MKV 或 WebM 视频"));
     }
     let name: String = filename.chars().filter(|ch| !ch.is_control()).take(120).collect();
     let media_dir = workspace.dir.join("media");
@@ -408,7 +413,7 @@ async fn import(State(app): State<Arc<App>>, Path(id): Path<Uuid>, mut multipart
     while let Some(bytes) = field.chunk().await.map_err(ApiError::multipart)? {
         received += bytes.len();
         if received > MAX_UPLOAD {
-            return Err(ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "单个素材不能超过 256 MiB"));
+            return Err(ApiError::new(StatusCode::PAYLOAD_TOO_LARGE, "单个素材不能超过 2 GiB"));
         }
         file.write_all(&bytes).await.map_err(ApiError::internal)?;
     }
@@ -610,36 +615,130 @@ struct ManualEdit {
     action: Action,
     selection: Option<Selection>,
     mix: Option<Mix>,
+    frame: Option<i64>,
+    clip_id: Option<Uuid>,
+    after_clip_id: Option<Uuid>,
+    scale: Option<f32>,
+    focus_x: Option<u8>,
+    focus_y: Option<u8>,
+    speed: Option<f32>,
+    transition_in: Option<Transition>,
+    #[serde(default)]
+    clear_transition: bool,
+    canvas: Option<Canvas>,
+    captions: Option<Vec<Caption>>,
+    overlays: Option<Vec<Overlay>>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
-enum Action { Append, RemoveRange, KeepRange, Mix }
+enum Action {
+    Append,
+    RemoveRange,
+    KeepRange,
+    Mix,
+    Split,
+    Move,
+    Remove,
+    SetClip,
+    Canvas,
+    Captions,
+    Overlays,
+}
 
 async fn edit(State(app): State<Arc<App>>, Path(id): Path<Uuid>, Json(body): Json<ManualEdit>) -> ApiResult<(StatusCode, Json<Project>)> {
     let workspace = workspace(&app, id).await?;
     let write = workspace.acquire().map_err(ApiError::conflict)?;
-    if (!matches!(body.action, Action::Mix) && !app.health.filmcraft) || !app.health.ffmpeg || !app.health.ffprobe {
-        return Err(ApiError::unavailable("剪辑需要 FilmCraft、FFmpeg 和 FFprobe"));
+    let needs_filmcraft = std::env::var("CUTLINE_ENGINE").ok().as_deref() == Some("filmcraft")
+        && !matches!(body.action, Action::Mix);
+    if (needs_filmcraft && !app.health.filmcraft) || !app.health.ffmpeg || !app.health.ffprobe {
+        return Err(ApiError::unavailable("剪辑需要 FFmpeg 和 FFprobe"));
     }
     let project = workspace.snapshot().await;
     if project.current != body.expected_revision {
         return Err(ApiError::conflict("版本已变化，请重新选择"));
     }
     if let Some(selection) = body.selection { project.validate_selection(selection).map_err(ApiError::bad)?; }
-    let (description, operations) = match (body.action, body.selection, body.mix.is_some()) {
-        (Action::Append, Some(Selection::Source { asset_id, start_frame, end_frame }), false) =>
-            ("添加到时间线", vec![Operation::Append { asset_id, in_frame: start_frame, out_frame: end_frame }]),
-        (Action::RemoveRange, Some(Selection::Timeline { start_frame, end_frame, .. }), false) =>
-            ("删除选区", vec![Operation::RemoveRange { start_frame, end_frame }]),
-        (Action::KeepRange, Some(Selection::Timeline { start_frame, end_frame, .. }), false) =>
-            ("仅保留选区", vec![Operation::KeepRange { start_frame, end_frame }]),
-        (Action::Mix, None, true) => ("调整混音", Vec::new()),
-        _ => return Err(ApiError::bad("操作与选区类型不符")),
+    let mut edit_canvas = None;
+    let mut edit_captions = None;
+    let mut edit_overlays = None;
+    let mut edit_mix = None;
+    let (description, operations) = match body.action {
+        Action::Append => match (body.selection, body.mix.is_some()) {
+            (Some(Selection::Source { asset_id, start_frame, end_frame }), false) => (
+                "添加到时间线",
+                vec![Operation::Append {
+                    asset_id, in_frame: start_frame, out_frame: end_frame,
+                    scale: 1.0, focus_x: 50, focus_y: 50, speed: 1.0, transition_in: None,
+                }],
+            ),
+            _ => return Err(ApiError::bad("操作与选区类型不符")),
+        },
+        Action::RemoveRange => match (body.selection, body.mix.is_some()) {
+            (Some(Selection::Timeline { start_frame, end_frame, .. }), false) =>
+                ("删除选区", vec![Operation::RemoveRange { start_frame, end_frame }]),
+            _ => return Err(ApiError::bad("操作与选区类型不符")),
+        },
+        Action::KeepRange => match (body.selection, body.mix.is_some()) {
+            (Some(Selection::Timeline { start_frame, end_frame, .. }), false) =>
+                ("仅保留选区", vec![Operation::KeepRange { start_frame, end_frame }]),
+            _ => return Err(ApiError::bad("操作与选区类型不符")),
+        },
+        Action::Mix => match (body.selection, body.mix) {
+            (None, Some(mix)) => {
+                edit_mix = Some(mix);
+                ("调整混音", Vec::new())
+            }
+            _ => return Err(ApiError::bad("操作与选区类型不符")),
+        },
+        Action::Split => {
+            let frame = body.frame.ok_or_else(|| ApiError::bad("请指定分割帧"))?;
+            ("分割片段", vec![Operation::Split { frame }])
+        }
+        Action::Move => {
+            let clip_id = body.clip_id.ok_or_else(|| ApiError::bad("请指定要移动的片段"))?;
+            ("调整片段顺序", vec![Operation::Move { clip_id, after_clip_id: body.after_clip_id }])
+        }
+        Action::Remove => {
+            let clip_id = body.clip_id.ok_or_else(|| ApiError::bad("请指定要删除的片段"))?;
+            ("删除片段", vec![Operation::Remove { clip_id }])
+        }
+        Action::SetClip => {
+            let clip_id = body.clip_id.ok_or_else(|| ApiError::bad("请指定要调整的片段"))?;
+            (
+                "调整片段参数",
+                vec![Operation::SetClip {
+                    clip_id,
+                    scale: body.scale,
+                    focus_x: body.focus_x,
+                    focus_y: body.focus_y,
+                    speed: body.speed,
+                    transition_in: body.transition_in,
+                    clear_transition: body.clear_transition,
+                }],
+            )
+        }
+        Action::Canvas => {
+            edit_canvas = Some(body.canvas.ok_or_else(|| ApiError::bad("请指定画幅"))?);
+            ("切换画幅", Vec::new())
+        }
+        Action::Captions => {
+            edit_captions = Some(body.captions.ok_or_else(|| ApiError::bad("请提供字幕列表"))?);
+            ("更新字幕", Vec::new())
+        }
+        Action::Overlays => {
+            edit_overlays = Some(body.overlays.ok_or_else(|| ApiError::bad("请提供叠画列表"))?);
+            ("更新叠画", Vec::new())
+        }
     };
     let turn = Turn::new(description.into(), body.selection, None);
     let revision = project::plan(&project, &turn, Edit {
-        expected_revision: body.expected_revision, operations, mix: body.mix,
+        expected_revision: body.expected_revision,
+        operations,
+        mix: edit_mix,
+        canvas: edit_canvas,
+        overlays: edit_overlays,
+        captions: edit_captions,
     }).map_err(ApiError::bad)?;
     let cancel = CancellationToken::new();
     let started = workspace.begin(turn.clone(), cancel.clone()).await.map_err(ApiError::internal)?;
@@ -694,6 +793,66 @@ async fn poster(State(app): State<Arc<App>>, Path((id, asset)): Path<(Uuid, Uuid
     let workspace = workspace(&app, id).await?;
     workspace.snapshot().await.asset(asset).map_err(ApiError::missing)?;
     serve_file(workspace.poster_path(asset), request).await
+}
+
+async fn get_transcript(State(app): State<Arc<App>>, Path((id, asset)): Path<(Uuid, Uuid)>) -> ApiResult<Json<Option<transcribe::Transcript>>> {
+    let workspace = workspace(&app, id).await?;
+    workspace.snapshot().await.asset(asset).map_err(ApiError::missing)?;
+    Ok(Json(transcribe::load_cached(&workspace.asset_transcript_path(asset)).await))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct TranscribeBody {
+    language: Option<String>,
+    #[serde(default)]
+    force: bool,
+}
+
+async fn run_transcribe(
+    State(app): State<Arc<App>>,
+    Path((id, asset_id)): Path<(Uuid, Uuid)>,
+    body: Option<Json<TranscribeBody>>,
+) -> ApiResult<Json<transcribe::Transcript>> {
+    let workspace = workspace(&app, id).await?;
+    let project = workspace.snapshot().await;
+    let asset = project.asset(asset_id).map_err(ApiError::missing)?;
+    if !asset.has_audio {
+        return Err(ApiError::bad("该素材不含原声音轨，无法转写"));
+    }
+    let rate = project.rate.ok_or_else(|| ApiError::bad("工程还没有帧率"))?;
+    let provider = app.provider.read().await.clone();
+    let opts = body.map(|b| b.0).unwrap_or_default();
+    let transcript = transcribe::transcribe(
+        &app.engines,
+        &provider,
+        &workspace.source_path(asset),
+        &workspace.asset_transcript_path(asset_id),
+        &workspace.dir,
+        rate,
+        asset.frames,
+        opts.language.as_deref(),
+        opts.force,
+    )
+    .await
+    .map_err(ApiError::bad)?;
+    Ok(Json(transcript))
+}
+
+async fn fcpxml(State(app): State<Arc<App>>, Path((id, version)): Path<(Uuid, Uuid)>) -> ApiResult<Response> {
+    let workspace = workspace(&app, id).await?;
+    let project = workspace.snapshot().await;
+    let revision = project.revision(version).map_err(ApiError::missing)?;
+    let xml = render::export_fcpxml(&workspace, &project, revision);
+    let disposition = format!("attachment; filename=\"cutline-v{}.fcpxml\"", revision.number);
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/xml; charset=utf-8"),
+            (header::CONTENT_DISPOSITION, disposition.as_str()),
+        ],
+        xml,
+    )
+        .into_response())
 }
 
 async fn timeline(
@@ -798,7 +957,7 @@ impl ApiError {
 
     fn multipart(error: axum::extract::multipart::MultipartError) -> Self {
         if error.status() == StatusCode::PAYLOAD_TOO_LARGE {
-            Self::new(error.status(), "单个素材不能超过 256 MiB")
+            Self::new(error.status(), "单个素材不能超过 2 GiB")
         } else {
             Self::bad("素材上传不完整")
         }

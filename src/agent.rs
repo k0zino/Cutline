@@ -11,12 +11,14 @@ use uuid::Uuid;
 use crate::{
     audio::{self, Mix, catalog},
     cover::{self, Artwork, Design, Generation, Ratio},
-    filmcraft, media::{self, Engines},
+    media::{self, Engines},
     project::{self, Asset, Edit, MAX_ASSETS, Project, Revision, Selection, Status, ToolStep, Turn},
+    render as video_render,
     store::Workspace,
+    transcribe,
 };
 
-pub const MAX_VIDEO_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_VIDEO_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 const INSTRUCTIONS: &str = "\
 You are the editing agent in Cutline. Answer in the user's language. \
@@ -136,6 +138,61 @@ impl Provider {
         let image = STANDARD.decode(data).context("生图接口返回了无效图片")?;
         let name = prompt.chars().filter(|c| !c.is_control()).take(60).collect();
         cover::add_artwork(workspace, image, name, Some(self.image_model.clone())).await
+    }
+
+    pub async fn transcribe_audio_bytes(
+        &self,
+        bytes: &[u8],
+        filename: &str,
+        language: Option<&str>,
+    ) -> anyhow::Result<Value> {
+        let key = self.key.as_deref().context("请先在模型设置里填写 API 密钥")?;
+        let model = env::var("CUTLINE_ASR_MODEL")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| "whisper-1".into());
+        let relative = if self.endpoint.path().ends_with('/') { "../audio/transcriptions" } else { "audio/transcriptions" };
+        let url = self.endpoint.join(relative)?;
+
+        let boundary = format!("----cutline-asr-{}", Uuid::new_v4().simple());
+        let mut body = Vec::with_capacity(bytes.len() + 1024);
+        let push_field = |buf: &mut Vec<u8>, name: &str, value: &str| {
+            buf.extend_from_slice(format!("--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n").as_bytes());
+        };
+        push_field(&mut body, "model", &model);
+        push_field(&mut body, "response_format", "verbose_json");
+        push_field(&mut body, "timestamp_granularities[]", "segment");
+        push_field(&mut body, "timestamp_granularities[]", "word");
+        if let Some(lang) = language.map(str::trim).filter(|s| !s.is_empty()) {
+            push_field(&mut body, "language", lang);
+        }
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: audio/flac\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        let response = self
+            .client
+            .post(url)
+            .bearer_auth(key)
+            .timeout(Duration::from_secs(240))
+            .header("Content-Type", format!("multipart/form-data; boundary={boundary}"))
+            .body(body)
+            .send()
+            .await
+            .map_err(|_| anyhow::anyhow!("无法连接云端语音转写服务，或转写超时"))?;
+        if !response.status().is_success() {
+            let status = response.status().as_u16();
+            let detail = response.text().await.unwrap_or_default();
+            let snippet: String = detail.chars().take(200).collect();
+            anyhow::bail!("云端转写返回 HTTP {status}：{snippet}");
+        }
+        let parsed: Value = response.json().await.context("无法解析云端转写结果")?;
+        Ok(parsed)
     }
 
     async fn round(
@@ -311,6 +368,8 @@ pub async fn run_turn(
             let name = match call["name"].as_str() {
                 Some("inspect_project") => "inspect_project",
                 Some("look_at_frames") => "look_at_frames",
+                Some("view_storyboard") => "view_storyboard",
+                Some("transcribe_audio") => "transcribe_audio",
                 Some("apply_edit") => "apply_edit",
                 Some("create_cover") => "create_cover",
                 Some("preview_cover") => "preview_cover",
@@ -393,8 +452,8 @@ pub fn format_pi_prompt(workspace: &Workspace, project: &Project, turn: &Turn) -
 }
 
 pub async fn render(engines: &Engines, workspace: &Workspace, project: &Project, revision: Revision) -> anyhow::Result<()> {
-    let staged = filmcraft::stage(engines, workspace, project, &revision).await
-        .inspect_err(|error| eprintln!("FilmCraft stage failed: {error:#}"))
+    let staged = video_render::stage(engines, workspace, project, &revision).await
+        .inspect_err(|error| eprintln!("Cutline render stage failed: {error:#}"))
         .map_err(|error| anyhow::anyhow!("未能生成试看：{error}"))?;
     workspace.publish(revision, staged).await.context("未能保存已渲染的版本")
 }
@@ -403,6 +462,7 @@ pub fn project_view(workspace: &Workspace, project: &Project) -> Value {
     let assets = project.assets.iter().map(|asset| json!({
         "asset_id": asset.id, "name": asset.name, "frames": asset.frames,
         "width": asset.width, "height": asset.height, "has_audio": asset.has_audio,
+        "has_transcript": workspace.asset_transcript_path(asset.id).is_file(),
         "scene_cut_frames": asset.cuts, "suggested_sample_frames": asset.samples,
         "path": workspace.source_path(asset),
     })).collect::<Vec<_>>();
@@ -493,10 +553,10 @@ pub async fn import_video_staged(
     extension: String,
 ) -> anyhow::Result<(Project, Asset)> {
     let project = workspace.snapshot().await;
-    anyhow::ensure!(project.assets.len() < MAX_ASSETS, "每个项目最多导入 12 个素材");
+    anyhow::ensure!(project.assets.len() < MAX_ASSETS, "每个项目最多导入 {MAX_ASSETS} 个素材");
     let media_dir = workspace.dir.join("media");
     tokio::fs::create_dir_all(&media_dir).await?;
-    let info = media::probe(engines, incoming.path()).await?;
+    let (incoming, info, extension) = media::probe_or_normalize(engines, incoming, &media_dir, &extension, project.rate).await?;
     let rate = project.rate.unwrap_or(info.rate);
     let frames = rate.whole_frames(info.ticks)?;
     anyhow::ensure!(frames > 0, "按项目帧率换算后，素材不足一帧");
@@ -518,7 +578,7 @@ pub async fn import_video_staged(
     let mut saved_poster = false;
     let saved_asset = asset.clone();
     let result = workspace.update(|project| {
-        anyhow::ensure!(project.assets.len() < MAX_ASSETS, "每个项目最多导入 12 个素材");
+        anyhow::ensure!(project.assets.len() < MAX_ASSETS, "每个项目最多导入 {MAX_ASSETS} 个素材");
         incoming.persist_noclobber(&destination)?;
         saved_source = true;
         use std::io::Write;
@@ -571,9 +631,9 @@ async fn import_local_media(
     anyhow::ensure!(!display_name.trim().is_empty(), "无效文件名");
     match req.kind {
         ImportMediaKind::Video => {
-            anyhow::ensure!(meta.len() > 0 && meta.len() <= MAX_VIDEO_BYTES, "单个视频素材不能为空或超过 256 MiB");
+            anyhow::ensure!(meta.len() > 0 && meta.len() <= MAX_VIDEO_BYTES, "单个视频素材不能为空或超过 2 GiB");
             let ext = resolved.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
-            anyhow::ensure!(matches!(ext.as_str(), "mp4" | "mov"), "视频导入仅支持 MP4 或 MOV，请先用 ffmpeg 转换");
+            anyhow::ensure!(matches!(ext.as_str(), "mp4" | "mov" | "mkv" | "webm"), "视频导入支持 MP4、MOV、MKV 或 WebM");
             let media_dir = workspace.dir.join("media");
             tokio::fs::create_dir_all(&media_dir).await?;
             let incoming = tempfile::Builder::new().prefix(".incoming-").tempfile_in(&media_dir)?;
@@ -623,6 +683,27 @@ struct FrameRequest {
 enum SampleTarget {
     Source,
     Timeline,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoryboardRequest {
+    target: SampleTarget,
+    id: Uuid,
+    start_frame: Option<i64>,
+    end_frame: Option<i64>,
+    count: Option<usize>,
+    cols: Option<usize>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TranscribeRequest {
+    target: SampleTarget,
+    id: Uuid,
+    language: Option<String>,
+    #[serde(default)]
+    force: bool,
 }
 
 #[derive(Deserialize)]
@@ -693,6 +774,83 @@ pub async fn use_tool(
             }
             Ok(outcome)
         }
+        "view_storyboard" => {
+            let request: StoryboardRequest = serde_json::from_value(arguments)
+                .map_err(|_| anyhow::anyhow!("故事板需要目标类型 (source/timeline) 和 UUID"))?;
+            let (path, limit, rate) = match request.target {
+                SampleTarget::Source => {
+                    let asset = project.asset(request.id)?;
+                    (workspace.source_path(asset), asset.frames, project.rate.context("工程还没有帧率")?)
+                }
+                SampleTarget::Timeline => {
+                    let revision = project.revision(request.id)?;
+                    (workspace.revision_dir(request.id).join("preview.mp4"), revision.frames, revision.rate)
+                }
+            };
+            let start = request.start_frame.unwrap_or(0).clamp(0, limit.saturating_sub(1));
+            let end = request.end_frame.unwrap_or(limit).clamp(start + 1, limit);
+            let span = end - start;
+            let count = request.count.unwrap_or(16).clamp(1, 25).min(span as usize);
+            let cols = request.cols.unwrap_or(4).clamp(1, 5);
+            let mut frames: Vec<i64> = if count == 1 {
+                vec![start]
+            } else {
+                (0..count)
+                    .map(|i| start + (i as i64 * (span - 1)) / (count as i64 - 1))
+                    .collect()
+            };
+            frames.sort_unstable();
+            frames.dedup();
+            let sheet = media::storyboard(engines, &path, &workspace.dir, &frames, rate, cols).await
+                .context("无法生成故事板缩略图")?;
+            let mut outcome = Outcome::text(
+                format!("故事板 {} 格 · 帧 {}–{}", frames.len(), start, end),
+                json!({"ok": true, "id": request.id, "frame_rate": rate, "start_frame": start, "end_frame": end, "frames": frames}),
+            );
+            outcome.push_jpeg(sheet);
+            Ok(outcome)
+        }
+        "transcribe_audio" => {
+            let request: TranscribeRequest = serde_json::from_value(arguments)
+                .map_err(|_| anyhow::anyhow!("语音转写需要目标类型 (source/timeline) 和 UUID"))?;
+            let (media_path, cache_path, limit, rate) = match request.target {
+                SampleTarget::Source => {
+                    let asset = project.asset(request.id)?;
+                    anyhow::ensure!(asset.has_audio, "该视频素材不含原声音轨");
+                    (
+                        workspace.source_path(asset),
+                        workspace.asset_transcript_path(asset.id),
+                        asset.frames,
+                        project.rate.context("工程还没有帧率")?,
+                    )
+                }
+                SampleTarget::Timeline => {
+                    let revision = project.revision(request.id)?;
+                    (
+                        workspace.revision_dir(revision.id).join("preview.mp4"),
+                        workspace.revision_transcript_path(revision.id),
+                        revision.frames,
+                        revision.rate,
+                    )
+                }
+            };
+            let transcript = transcribe::transcribe(
+                engines,
+                provider,
+                &media_path,
+                &cache_path,
+                &workspace.dir,
+                rate,
+                limit,
+                request.language.as_deref(),
+                request.force,
+            )
+            .await?;
+            Ok(Outcome::text(
+                format!("转写 {} 段台词 ({})", transcript.segments.len(), transcript.engine),
+                json!({"ok": true, "id": request.id, "frame_rate": rate, "transcript": transcript}),
+            ))
+        }
         "generate_background" => {
             let turn = project.turns.last().context("对话已切换")?;
             anyhow::ensure!(!turn.steps.iter().any(|s| s.tool == name && s.status == Status::Done),
@@ -760,18 +918,78 @@ pub async fn use_tool(
         }
         "apply_edit" => {
             anyhow::ensure!(arguments.get("expected_revision").is_some(), "需要指定 expected_revision，空时间线请使用 null");
-            let edit: Edit = serde_json::from_value(arguments).map_err(|_| anyhow::anyhow!("剪辑操作或参数不符合工具定义"))?;
+            let edit: Edit = serde_json::from_value(arguments)
+                .map_err(|err| anyhow::anyhow!("剪辑操作或参数不符合工具定义：{err}"))?;
             let turn = project.turns.last().filter(|turn| turn.id == turn_id).context("对话已切换")?;
             let revision = project::plan(&project, turn, edit)?;
-            let result = Outcome::text(
-                format!("第 {} 版 · {} 帧 · 已检查音画", revision.number, revision.frames),
-                json!({"ok": true, "verified": true, "revision": revision}),
+            let visual_changed = project.current().is_none_or(|prev| !prev.visual_equals(&revision));
+            let proof_frames = if visual_changed {
+                collect_proof_frames(&revision)
+            } else {
+                Vec::new()
+            };
+            let rev_id = revision.id;
+            let rev_rate = revision.rate;
+            let mut result = Outcome::text(
+                format!(
+                    "第 {} 版 · {} 帧{}{} · 已检查音画",
+                    revision.number,
+                    revision.frames,
+                    if revision.overlays.is_empty() { String::new() } else { format!(" · {} 叠画", revision.overlays.len()) },
+                    if revision.captions.is_empty() { String::new() } else { format!(" · {} 字幕", revision.captions.len()) },
+                ),
+                json!({"ok": true, "verified": true, "revision": revision, "proof_frames": proof_frames}),
             );
             render(engines, workspace, &project, revision).await?;
+            if !proof_frames.is_empty() {
+                let movie = workspace.revision_dir(rev_id).join("preview.mp4");
+                if let Ok(strip) = media::storyboard(engines, &movie, &workspace.dir, &proof_frames, rev_rate, proof_frames.len().min(4)).await {
+                    result.push_jpeg(strip);
+                }
+            }
             Ok(result)
         }
         _ => anyhow::bail!("此工具无法使用"),
     }
+}
+
+fn collect_proof_frames(revision: &Revision) -> Vec<i64> {
+    if revision.frames <= 0 {
+        return Vec::new();
+    }
+    let last = revision.frames - 1;
+    let mut picks = Vec::new();
+    let mut push = |f: i64| {
+        let clamped = f.clamp(0, last);
+        if !picks.contains(&clamped) && picks.len() < 8 {
+            picks.push(clamped);
+        }
+    };
+    push(revision.focus_frame);
+    if revision.focus_frame > 1 {
+        push(revision.focus_frame - 2);
+    }
+    if revision.focus_frame + 2 <= last {
+        push(revision.focus_frame + 2);
+    }
+    for clip in revision.clips.iter().skip(1).take(2) {
+        if clip.start_frame > 0 {
+            push(clip.start_frame - 1);
+        }
+        push(clip.start_frame);
+    }
+    if let Some(ov) = revision.overlays.first() {
+        push((ov.start_frame + ov.end_frame) / 2);
+    }
+    if let Some(cap) = revision.captions.first() {
+        push((cap.start_frame + cap.end_frame) / 2);
+    }
+    push(0);
+    push(last);
+    picks.sort_unstable();
+    picks.dedup();
+    picks.truncate(8);
+    picks
 }
 
 fn definitions() -> Vec<Value> {

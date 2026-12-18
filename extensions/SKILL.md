@@ -1,28 +1,32 @@
 ---
 name: cutline-editing
-description: Practical workflows for inspecting video/audio footage with bash + ffmpeg/whisper and applying frame-accurate edits in Cutline.
+description: High-craft video editing workflows in Cutline combining storyboard scanning, speech transcription, non-destructive multi-track edits (B-roll, jump-cut punch-ins, captions, vertical reframe, transitions, sound design), and shell escape hatches.
 ---
 
-# Cutline Footage Inspection & Editing Workflows
+# Cutline High-Craft Editing Playbook
 
-## 1. Speech / Dialogue Editing (口播与对白剪辑)
-When the user asks to cut by spoken content (remove stumbles/retakes/pauses, keep a topic, or align B-roll to spoken lines):
-1. Get the media file path and `frame_rate` (`num`/`den`) from the current project state or `inspect_project`.
-2. Check available ASR tools in the shell (`bash` on macOS/Linux: `command -v whisper whisper-cli faster-whisper python3`; `powershell` on Windows: `Get-Command whisper, whisper-cli, faster-whisper, python -ErrorAction SilentlyContinue`).
-3. Extract a 16 kHz mono WAV into `work/` if needed and run transcription with word- or segment-level timestamps saved to `work/transcript.json`.
-4. Convert timestamps (seconds) to exact project frames:
-   - `frame = round(seconds * rate.num / rate.den)`
-   - Leave a small natural breath margin (typically 2-6 frames) around cuts so speech doesn't clip harshly; cross-check with `analyze_audio` (`quiet_ms`) if precision matters.
-5. Verify visual cut boundaries with `look_at_frames`, then commit via `apply_edit` (`remove_range`, `keep_range`, or `append` sequence).
+## 1. Talking-Head / Vlog / Tutorial Editing (口播精剪)
+1. Call `transcribe_audio(target="source", id=asset_id)` to obtain frame-aligned sentences and word timestamps (and `analyze_audio` for `quiet_ms` breath gaps).
+2. Identify retakes, filler words, and dead air (> 500 ms pauses). Keep 3–5 frames of natural breath before/after speech so cuts feel crisp without clipping syllables.
+3. Build the cut via `apply_edit` (`append` clean takes or `remove_range` bad segments).
+4. **Hide jump cuts like a pro editor**: Alternate `scale: 1.0` and `scale: 1.12` (adjusted `focus_x`/`focus_y` on the speaker's eyes) across adjacent jump-cut clips!
+5. **Generate readable captions**: Turn the kept transcript lines into concise `captions` (<= 16–20 CJK chars per card, `style: "subtitle"`, `highlight` key phrase) aligned to the new timeline frames.
+6. **Add B-roll & visual hooks**: Place supporting footage or imported graphics on `overlays` (`mode: "full"` or `"pip"`, `fade_frames: 6`) while keeping V1 dialogue continuous underneath.
+7. Review the automatic proof strip returned by `apply_edit` to verify framing and subtitle readability.
 
-## 2. Fast Visual Overview of Long Clips (长素材全局扫片)
-When a source clip is long and `suggested_sample_frames` alone aren't enough to decide pacing:
-1. Generate a compact contact sheet in `work/sheet.jpg` with `ffmpeg` burning frame numbers or timestamps into each tile (e.g., 4x4 grid).
-2. View `work/sheet.jpg` with `read` to understand the full visual arc in one glance.
-3. Follow up with `look_at_frames` on the exact candidate frames around your chosen in/out points.
+## 2. Reframing Landscape to Vertical Shorts (16:9 → 9:16)
+1. Run `view_storyboard` to locate where the subject sits horizontally across each shot.
+2. In `apply_edit`, set `canvas: "9:16"` and set `focus_x` (0 = left, 50 = center, 100 = right) per clip so the subject stays framed cleanly without black bars.
+3. Add a bold opening hook (`captions` with `style: "title"`, `position: "center"` or `"top"`, first 2–3 seconds) and inspect the returned proof strip.
 
-## 3. Creating or Preprocessing Media in Bash
-If you generate or transform media in `work/` (e.g., TTS narration, noise reduction, music trimming, normalizing a rotated/VFR video, rendering a custom graphic):
-1. Ensure videos are CFR MP4/MOV (`-pix_fmt yuv420p -c:v libx264 -c:a aac`) with `start_pts` starting at 0 and rotation baked in.
-2. Call `import_media` with `kind: "video" | "sound" | "artwork"` and the path in `work/`.
-3. Use the returned `asset_id` / `sound_id` / `image.id` in `apply_edit` or `create_cover`.
+## 3. Music & SFX Rhythm Editing
+1. Inspect picture cuts and dry audio loudness (`analyze_audio(target="original", id=revision_id)`).
+2. Use `search_audio` + `collect_audio`, `synthesize_audio`, or `import_media` (for custom shell-generated audio).
+3. Align riser/whoosh peaks to visual cuts with `at_ms = cut_ms - peak_offset_ms`, `sync_ms = peak_offset_ms`. Enable `duck_music: true` under dialogue.
+4. Call `audition_mix` around critical transitions before committing with `apply_edit(operations=[], mix=...)`.
+
+## 4. Shell Escape Hatch (When You Need Custom Media)
+For TTS voiceovers, vocal separation, Manim/Matplotlib charts, or custom FFmpeg visual effects:
+1. Generate the asset inside `work/` using `bash` (macOS/Linux) or `powershell` (Windows).
+2. Register it with `import_media(kind="video"|"sound"|"artwork", path="...")`.
+3. Place it non-destructively via `apply_edit` (`clips`, `overlays`, or `mix`).
