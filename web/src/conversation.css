@@ -51,6 +51,15 @@
 .assistant-head { margin-bottom: 7px; }
 .speaker { display: flex; align-items: center; gap: 7px; color: var(--text); font-size: 14px; font-weight: 640; letter-spacing: -.025em; margin-right: 12px; }
 .speaker .mark { margin-left: -1px; }
+.speaker-row { display: flex; align-items: center; gap: 6px; }
+.token-badge {
+  margin-left: 6px;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 11px;
+  color: var(--muted);
+  background: var(--subtle);
+}
 .tool-group summary {
   display: flex;
   align-items: center;

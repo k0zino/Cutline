@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import Markdown from "react-markdown";
-import { assetPath, coverPath, moviePath, posterPath, stamp, type Design, type LibraryTab, type Mix, type Project, type Revision, type Selection, type Turn } from "./api";
+import { assetPath, coverPath, moviePath, posterPath, stamp, type Design, type LibraryTab, type Mix, type Project, type Revision, type Selection, type Turn, type TurnUsage } from "./api";
 import { Icon, IconButton, Mark } from "./Icon";
 
 interface Props {
@@ -54,13 +54,26 @@ export function Conversation({ project, opening, canImport, onImport, onPlay, on
 }
 
 const tools: Record<string, string> = {
-  inspect_project: "读取时间线", look_at_frames: "查看样帧", view_storyboard: "浏览故事板",
-  transcribe_audio: "转写语音对白", apply_edit: "剪辑并生成试看", unknown: "工具调用",
+  inspect_project: "读取工程摘要", view_frames: "查看画面", look_at_frames: "查看关键帧", view_storyboard: "浏览故事板",
+  transcribe_audio: "转写语音台词", apply_edit: "多轨剪辑与核验", export_timeline: "导出字幕/工程", unknown: "工具调用",
   preview_cover: "检查封面排版", create_cover: "制作封面", generate_background: "生成底图", search_audio: "搜索音乐和音效",
   collect_audio: "添加声音", synthesize_audio: "合成声音", analyze_audio: "分析声音", audition_mix: "试混与测量",
   import_media: "导入生成素材", bash: "执行命令", powershell: "执行命令", read: "读取文件", write: "写入文件", edit: "编辑文件",
   grep: "搜索内容", find: "查找文件", ls: "查看目录",
 };
+
+function formatTokens(n: number) {
+  return n >= 10_000 ? `${(n / 1000).toFixed(1)}k` : n >= 1000 ? `${(n / 1000).toFixed(2)}k` : String(n);
+}
+
+function usageSummary(u?: TurnUsage | null) {
+  if (!u || !u.total_tokens) return null;
+  const parts = [`${formatTokens(u.total_tokens)} tok`];
+  if (u.output_tokens) parts.push(`输出 ${formatTokens(u.output_tokens)}`);
+  if (u.cache_read_tokens) parts.push(`缓存 ${formatTokens(u.cache_read_tokens)}`);
+  if (u.cost_usd && u.cost_usd > 0) parts.push(`$${u.cost_usd < 0.01 ? u.cost_usd.toFixed(4) : u.cost_usd.toFixed(3)}`);
+  return parts.join(" · ");
+}
 function toolLabel(name: string) {
   return tools[name] ?? name;
 }
@@ -111,13 +124,13 @@ function Message({ project, turn, onPlay, onSelection, onAssets }: {
     <div className="assistant">
       <div className="assistant-head">
         {turn.steps.length > 0 ? <details className="tool-group">
-          <summary>{author}{turn.steps.length} 项操作<Icon name="right" size={13} /></summary>
+          <summary>{author}{turn.steps.length} 项操作{usageSummary(turn.usage) && <span className="token-badge time">{usageSummary(turn.usage)}</span>}<Icon name="right" size={13} /></summary>
           <ul>{turn.steps.map((step) => <li key={step.id}>
             <span className={`step-dot ${step.status}`} />
             <strong>{toolLabel(step.tool)}</strong><span>{step.summary || "执行中…"}</span>
             {step.detail && <pre className="step-detail">{step.detail}</pre>}
           </li>)}</ul>
-        </details> : author}
+        </details> : <div className="speaker-row">{author}{usageSummary(turn.usage) && <span className="token-badge time">{usageSummary(turn.usage)}</span>}</div>}
       </div>
       {turn.reply && <div className="reply">
         <Markdown skipHtml unwrapDisallowed allowedElements={markdownElements}>{turn.reply}</Markdown>
@@ -182,7 +195,7 @@ function VersionResult({ project, revision, onPlay }: {
       <small><span className="time">{stamp(revision.frames, revision.rate, true)}</span><span className="separator">·</span>
         {diff ? `${diff < 0 ? "缩短" : "增加"} ${Math.abs(diff)} 帧` : revision.mix.cues.length
           ? `${revision.mix.cues.length} 段混音` : `${revision.clips.length} 个片段`}
-        {(revision.overlays?.length ?? 0) > 0 && <><span className="separator">·</span>{revision.overlays!.length} 叠画</>}
+        {(revision.overlays?.length ?? 0) > 0 && <><span className="separator">·</span>{1 + new Set((revision.overlays ?? []).map(o => o.track ?? 1)).size} 轨画面</>}
         {(revision.captions?.length ?? 0) > 0 && <><span className="separator">·</span>{revision.captions!.length} 字幕</>}</small>
     </span>
     <Icon name="open" size={17} />

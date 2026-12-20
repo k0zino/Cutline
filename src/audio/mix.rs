@@ -1,4 +1,4 @@
-use std::{path::{Path, PathBuf}, time::Duration};
+use std::{collections::HashSet, path::{Path, PathBuf}, time::Duration};
 
 use serde::{Deserialize, Serialize};
 use tokio::fs;
@@ -7,7 +7,7 @@ use uuid::Uuid;
 use super::{Analysis, Engines, Workspace, analyze, path_arg, process};
 use crate::{media, project::{Clip, Project, Revision}, time::Rate};
 
-#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Mix {
     pub source_gain_db: f32,
@@ -15,28 +15,103 @@ pub struct Mix {
     pub cues: Vec<Cue>,
 }
 
-#[derive(Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-enum Role { Music, Effect, Ambience }
+pub enum Role { Music, Effect, Ambience }
 
-#[derive(Clone, Serialize, Deserialize, PartialEq)]
+impl Role {
+    pub fn parse(raw: &str) -> anyhow::Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "music" => Ok(Self::Music),
+            "effect" | "sfx" => Ok(Self::Effect),
+            "ambience" | "ambient" => Ok(Self::Ambience),
+            other => anyhow::bail!("未知声音角色「{other}」（可选 music、effect、ambience）"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct Cue {
     pub sound_id: Uuid,
-    role: Role,
-    at_ms: u32,
+    pub role: Role,
+    pub at_ms: u32,
     #[serde(default)]
-    in_ms: u32,
+    pub in_ms: u32,
     // Offset of the picture event within an effect, e.g. a swell that peaks
     // on a cut can begin in the preceding shot.
     #[serde(default)]
-    sync_ms: u32,
-    duration_ms: u32,
-    gain_db: f32,
+    pub sync_ms: u32,
+    pub duration_ms: u32,
+    pub gain_db: f32,
     #[serde(default)]
-    fade_in_ms: u32,
+    pub fade_in_ms: u32,
     #[serde(default)]
-    fade_out_ms: u32,
+    pub fade_out_ms: u32,
+}
+
+impl Cue {
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_parts(
+        sound_id: Uuid,
+        role: &str,
+        at_ms: u32,
+        in_ms: u32,
+        sync_ms: u32,
+        duration_ms: u32,
+        gain_db: f32,
+        fade_in_ms: u32,
+        fade_out_ms: u32,
+    ) -> anyhow::Result<Self> {
+        Ok(Self {
+            sound_id,
+            role: Role::parse(role)?,
+            at_ms,
+            in_ms,
+            sync_ms,
+            duration_ms,
+            gain_db,
+            fade_in_ms,
+            fade_out_ms,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum CueOp {
+    Add {
+        sound_id: String,
+        role: String,
+        at_ms: u32,
+        #[serde(default)]
+        in_ms: u32,
+        #[serde(default)]
+        sync_ms: u32,
+        duration_ms: u32,
+        gain_db: f32,
+        #[serde(default)]
+        fade_in_ms: u32,
+        #[serde(default)]
+        fade_out_ms: u32,
+    },
+    Patch {
+        /// 1-based cue index (`1`, `2`, ...) in current mix.cues
+        index: usize,
+        role: Option<String>,
+        at_ms: Option<u32>,
+        in_ms: Option<u32>,
+        sync_ms: Option<u32>,
+        duration_ms: Option<u32>,
+        gain_db: Option<f32>,
+        fade_in_ms: Option<u32>,
+        fade_out_ms: Option<u32>,
+    },
+    Remove {
+        /// 1-based cue index (`1`, `2`, ...)
+        index: usize,
+    },
+    Clear,
 }
 
 fn ms(rate: Rate, frame: i64) -> u32 {
@@ -49,11 +124,67 @@ fn frame_at(rate: Rate, time: u32) -> i64 {
     ((2 * i64::from(time) + 1) * i64::from(rate.num) - 1) / (2000 * i64::from(rate.den))
 }
 
+fn is_descendant(old_id: Uuid, candidate_id: Uuid, splits: &[(Uuid, Uuid)]) -> bool {
+    if old_id == candidate_id {
+        return true;
+    }
+    let mut reachable = HashSet::new();
+    reachable.insert(old_id);
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &(from, to) in splits {
+            if reachable.contains(&from) && reachable.insert(to) {
+                if to == candidate_id {
+                    return true;
+                }
+                changed = true;
+            }
+        }
+    }
+    false
+}
+
 impl Mix {
     pub fn normalize(&mut self) {
         if !self.cues.iter().any(|cue| cue.role == Role::Music) {
             self.duck_music = false;
         }
+    }
+
+    pub fn apply_ops(&mut self, project: &Project, ops: &[CueOp]) -> anyhow::Result<()> {
+        for op in ops {
+            match op {
+                CueOp::Add {
+                    sound_id, role, at_ms, in_ms, sync_ms, duration_ms, gain_db, fade_in_ms, fade_out_ms,
+                } => {
+                    let sid = project.resolve_sound_id(sound_id)?;
+                    self.cues.push(Cue::from_parts(
+                        sid, role, *at_ms, *in_ms, *sync_ms, *duration_ms, *gain_db, *fade_in_ms, *fade_out_ms,
+                    )?);
+                }
+                CueOp::Patch {
+                    index, role, at_ms, in_ms, sync_ms, duration_ms, gain_db, fade_in_ms, fade_out_ms,
+                } => {
+                    anyhow::ensure!(*index >= 1 && *index <= self.cues.len(), "找不到第 {index} 段混音条目");
+                    let cue = &mut self.cues[*index - 1];
+                    if let Some(r) = role { cue.role = Role::parse(r)?; }
+                    if let Some(v) = at_ms { cue.at_ms = *v; }
+                    if let Some(v) = in_ms { cue.in_ms = *v; }
+                    if let Some(v) = sync_ms { cue.sync_ms = *v; }
+                    if let Some(v) = duration_ms { cue.duration_ms = *v; }
+                    if let Some(v) = gain_db { cue.gain_db = *v; }
+                    if let Some(v) = fade_in_ms { cue.fade_in_ms = *v; }
+                    if let Some(v) = fade_out_ms { cue.fade_out_ms = *v; }
+                }
+                CueOp::Remove { index } => {
+                    anyhow::ensure!(*index >= 1 && *index <= self.cues.len(), "找不到第 {index} 段混音条目");
+                    self.cues.remove(*index - 1);
+                }
+                CueOp::Clear => self.cues.clear(),
+            }
+        }
+        Ok(())
     }
 
     pub fn validate(&self, project: &Project, rate: Rate, frames: i64) -> anyhow::Result<()> {
@@ -74,21 +205,31 @@ impl Mix {
     }
 
     pub fn follow_cut(&self, before: &[Clip], after: &[Clip], split: Option<(Uuid, Uuid)>, rate: Rate, frames: i64) -> Self {
+        let splits: Vec<(Uuid, Uuid)> = split.into_iter().collect();
+        self.follow_cut_multi(before, after, &splits, rate, frames)
+    }
+
+    pub fn follow_cut_multi(&self, before: &[Clip], after: &[Clip], splits: &[(Uuid, Uuid)], rate: Rate, frames: i64) -> Self {
         let mut mix = self.clone();
         let total = ms(rate, frames);
-        // Preserve instance identity even when the same source appears twice.
+        // Preserve instance identity even when the same source appears multiple times or splits across multiple cuts.
         mix.cues.retain_mut(|cue| {
             if cue.role == Role::Effect {
                 let anchor = cue.at_ms + cue.sync_ms;
                 let Some(old) = before.iter().find(|c| (ms(rate, c.start_frame)..ms(rate, c.end_frame())).contains(&anchor))
                     else { return false };
                 let frame = frame_at(rate, anchor);
-                let source = old.in_frame + frame - old.start_frame;
-                let Some(new) = after.iter().find(|c| (c.id == old.id || split == Some((old.id, c.id)))
+                let src_off = (((frame - old.start_frame) as f64) * f64::from(old.speed)).round() as i64;
+                let source = old.in_frame + src_off;
+                let Some(new) = after.iter().find(|c| is_descendant(old.id, c.id, splits)
                     && (c.in_frame..c.out_frame).contains(&source)) else { return false };
-                let new_frame = new.start_frame + source - new.in_frame;
-                let repositioned = (ms(rate, new_frame) + anchor - ms(rate, frame)).min(ms(rate, new_frame + 1) - 1);
+                let new_off = (((source - new.in_frame) as f64) / f64::from(new.speed)).round() as i64;
+                let new_frame = new.start_frame + new_off;
+                let repositioned = (ms(rate, new_frame) + anchor.saturating_sub(ms(rate, frame))).min(ms(rate, new_frame + 1).saturating_sub(1));
                 let trimmed = cue.sync_ms.saturating_sub(repositioned);
+                if trimmed >= cue.duration_ms {
+                    return false;
+                }
                 cue.in_ms += trimmed;
                 cue.duration_ms -= trimmed;
                 cue.fade_in_ms = cue.fade_in_ms.saturating_sub(trimmed);
@@ -97,6 +238,7 @@ impl Mix {
             }
             if cue.at_ms >= total { return false; }
             cue.duration_ms = cue.duration_ms.min(total - cue.at_ms);
+            if cue.duration_ms == 0 { return false; }
             cue.sync_ms = cue.sync_ms.min(cue.duration_ms - 1);
             cue.fade_out_ms = cue.fade_out_ms.min(cue.duration_ms);
             cue.fade_in_ms = cue.fade_in_ms.min(cue.duration_ms - cue.fade_out_ms);
@@ -114,12 +256,13 @@ impl Mix {
     }
 }
 
-fn has_original(project: &Project, video: &Revision) -> bool {
-    video.clips.iter().any(|clip| project.asset(clip.asset_id).is_ok_and(|asset| asset.has_audio))
+pub fn has_timeline_audio(project: &Project, video: &Revision) -> bool {
+    video.clips.iter().any(|clip| clip.gain_db > -95.9 && project.asset(clip.asset_id).is_ok_and(|asset| asset.has_audio))
+        || video.overlays.iter().any(|ov| ov.has_active_audio(project))
 }
 
 pub fn original(dir: &Path, project: &Project, video: &Revision) -> Option<PathBuf> {
-    has_original(project, video).then(|| dir.join(if video.mix == Mix::default() { "preview.mp4" } else { "original.m4a" }))
+    has_timeline_audio(project, video).then(|| dir.join(if video.mix == Mix::default() { "preview.mp4" } else { "original.m4a" }))
 }
 
 // Every trial and final mix uses the same unmodified stem, including after undo.
@@ -229,7 +372,7 @@ pub async fn finish_movie(
 ) -> anyhow::Result<()> {
     if video.mix == Mix::default() { return Ok(()); }
     let movie = dir.join("preview.mp4");
-    let dry = has_original(project, video).then_some(movie.as_path());
+    let dry = has_timeline_audio(project, video).then_some(movie.as_path());
     mux(engines, ws, video, &movie, dry, dir).await
 }
 
@@ -276,7 +419,7 @@ mod tests {
         let rate = Rate::parse("30").unwrap();
         let first = Clip {
             id: Uuid::new_v4(), asset_id: Uuid::new_v4(), start_frame: 0, in_frame: 0, out_frame: 150,
-            scale: 1.0, focus_x: 50, focus_y: 50, speed: 1.0, transition_in: None,
+            scale: 1.0, focus_x: 50, focus_y: 50, speed: 1.0, gain_db: 0.0, transition_in: None,
         };
         let repeated = Clip { id: Uuid::new_v4(), start_frame: 150, ..first.clone() };
         let mix = Mix { cues: vec![Cue {

@@ -22,6 +22,7 @@ import threading
 import time
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
+import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parents[1]
 BINARY = Path(os.environ.get("CUTLINE_BIN", ROOT / "target/debug/cutline"))
@@ -98,16 +99,83 @@ def run_prompt(_message):
     emit({"type": "agent_start"})
     emit({"type": "turn_start"})
 
-    # 1. Inspect project
+    if "MULTITRACK_RIPPLE_TEST" in _message:
+        mt = call_cutline("apply_edit", {
+            "compact": True,
+            "expected_revision": "current",
+            "keep_segments": {"asset_id": "a1", "segments": [1, 2], "punch_in": True},
+            "auto_captions": {"max_chars": 12, "highlight_keywords": ["Cutline"]},
+            "overlay_ops": [
+                {"op": "clear"},
+                {
+                    "op": "add",
+                    "track": 1,
+                    "source": {"kind": "asset", "id": "a2", "in_frame": 0},
+                    "start_frame": 5,
+                    "end_frame": 45,
+                    "mode": "split_bottom",
+                    "speed": 1.25,
+                    "gain_db": -6.0,
+                },
+                {
+                    "op": "add",
+                    "track": 2,
+                    "source": {"kind": "asset", "id": "a2", "in_frame": 10},
+                    "start_frame": 10,
+                    "end_frame": 50,
+                    "mode": "pip",
+                    "x": 66,
+                    "y": 8,
+                    "width_pct": 26,
+                },
+                {
+                    "op": "add",
+                    "track": 3,
+                    "source": {"kind": "image", "id": "img1"},
+                    "start_frame": 12,
+                    "end_frame": 55,
+                    "mode": "pip",
+                    "x": 6,
+                    "y": 8,
+                    "width_pct": 22,
+                },
+            ],
+        })
+        assert mt["ok"], mt
+        mt_summary = mt["content"][0]["text"]
+        assert "4 visual tracks" in mt_summary, mt_summary
+
+        rippled = call_cutline("apply_edit", {
+            "compact": True,
+            "expected_revision": "current",
+            "operations": [{"op": "remove_ranges", "ranges": [{"start_frame": 15, "end_frame": 25}]}],
+            "caption_ops": [{"op": "patch", "id": "cap1", "color": "yellow"}],
+        })
+        assert rippled["ok"], rippled
+        emit({"type": "message_start", "message": {"role": "assistant", "content": []}})
+        emit({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "多轨跟随剪切与自动字幕完成。"}]}})
+        emit({"type": "turn_end", "message": {"role": "assistant"}, "toolResults": []})
+        emit({"type": "agent_end", "messages": [], "willRetry": False})
+        emit({"type": "agent_settled", "aborted": False})
+        return
+
+    # 1. Inspect project (both raw JSON and compact short-alias text)
     inspected = call_cutline("inspect_project", {})
     assert inspected["ok"], inspected
-    info = json.loads(inspected["content"][0]["text"])
+    raw_inspect_text = inspected["content"][0]["text"]
+    info = json.loads(raw_inspect_text)
     assert len(info["assets"]) == 2 and len(info["background_images"]) == 1, info
     a1 = info["assets"][0]["asset_id"]
     a2 = info["assets"][1]["asset_id"]
     art_id = info["background_images"][0]["id"]
 
-    # 2. View storyboard on asset 1
+    compact_inspected = call_cutline("inspect_project", {"compact": True})
+    assert compact_inspected["ok"], compact_inspected
+    compact_inspect_text = compact_inspected["content"][0]["text"]
+    assert "a1:" in compact_inspect_text and "a2:" in compact_inspect_text and "img1=" in compact_inspect_text, compact_inspect_text
+    assert len(compact_inspect_text) < len(raw_inspect_text) * 0.5, (len(compact_inspect_text), len(raw_inspect_text))
+
+    # 2. View storyboard on asset 1 (and unified view_frames with short alias)
     sb = call_cutline("view_storyboard", {"target": "source", "id": a1, "count": 9})
     assert sb["ok"], sb
     sb_meta = json.loads(sb["content"][0]["text"])
@@ -115,12 +183,22 @@ def run_prompt(_message):
     sb_jpg = base64.b64decode(sb["content"][1]["data"], validate=True)
     assert sb_jpg.startswith(b"\xff\xd8") and sb_jpg.endswith(b"\xff\xd9")
 
-    # 3. Transcribe audio on asset 1 (via mock OpenAI endpoint)
+    vf = call_cutline("view_frames", {"compact": True, "id": "a1", "count": 6})
+    assert vf["ok"] and vf["content"][1]["type"] == "image", vf
+
+    # 3. Transcribe audio on asset 1 (both full JSON and compact low-token mode)
     tr = call_cutline("transcribe_audio", {"target": "source", "id": a1, "language": "zh"})
     assert tr["ok"], tr
-    tr_data = json.loads(tr["content"][0]["text"])
+    raw_tr_text = tr["content"][0]["text"]
+    tr_data = json.loads(raw_tr_text)
     segs = tr_data["transcript"]["segments"]
     assert len(segs) == 2 and "Cutline" in segs[0]["text"], tr_data
+
+    compact_tr = call_cutline("transcribe_audio", {"compact": True, "id": "a1"})
+    assert compact_tr["ok"], compact_tr
+    compact_tr_text = compact_tr["content"][0]["text"]
+    assert "#1 [f" in compact_tr_text and "#2 [f" in compact_tr_text, compact_tr_text
+    assert len(compact_tr_text) < len(raw_tr_text) * 0.5, (len(compact_tr_text), len(raw_tr_text))
 
     # 4. Full multi-track edit: 9:16 vertical reframe, zoom/focus, speed, dissolve transition,
     #    V2 video PiP + image PiP overlays, CJK+English captions with keyword highlight
@@ -380,11 +458,18 @@ def main():
                 assert (vstream["width"], vstream["height"]) == (1080, 1920), vstream
                 assert astream["sample_rate"] == "48000", astream
 
-                # Export FCPXML 1.10
+                # Export FCPXML 1.10 and validate XML structure + <text-style-def>
                 xml_bytes, xml_headers = req(origin, f"{purl}/versions/{v1['id']}/fcpxml")
                 xml = xml_bytes.decode("utf-8")
-                assert '<fcpxml version="1.10">' in xml and "<asset-clip" in xml and "<title " in xml, xml[:400]
+                ET.fromstring(xml)
+                assert '<fcpxml version="1.10">' in xml and "<asset-clip" in xml and "<title " in xml and "<text-style-def " in xml, xml[:500]
                 assert "cutline-v1.fcpxml" in xml_headers["Content-Disposition"]
+
+                # Export SRT subtitles
+                srt_bytes, srt_headers = req(origin, f"{purl}/versions/{v1['id']}/srt")
+                srt = srt_bytes.decode("utf-8")
+                assert "-->" in srt and "欢迎来到 Cutline 剪辑工作室" in srt, srt
+                assert "cutline-v1.srt" in srt_headers["Content-Disposition"]
 
                 # Manual NLE ops: split at frame 30
                 req(origin, f"{purl}/edits", {
@@ -419,6 +504,23 @@ def main():
                 assert done4["turns"][-1]["status"] == "done", done4["turns"][-1]
                 v4 = done4["revisions"][-1]
                 assert v4["clips"][1]["id"] == v3["clips"][0]["id"], v4["clips"]
+
+                # Run true 3-upper-track + active upper-track audio + keep_segments + auto_captions + ripple follow-cut test
+                req(origin, f"{purl}/turns", {"text": "MULTITRACK_RIPPLE_TEST"}, expected=202)
+                done5 = wait_turn(origin, purl)
+                assert done5["turns"][-1]["status"] == "done", done5["turns"][-1]
+                v_mt = done5["revisions"][-2]
+                v_rip = done5["revisions"][-1]
+                assert {ov["track"] for ov in v_mt["overlays"]} == {1, 2, 3}, v_mt["overlays"]
+                assert len(v_mt["captions"]) >= 2, v_mt["captions"]
+                assert v_rip["frames"] == v_mt["frames"] - 10, (v_mt["frames"], v_rip["frames"])
+                assert v_rip["captions"][0]["color"] == "yellow", v_rip["captions"][0]
+                ov1_rip = next(o for o in v_rip["overlays"] if o["track"] == 1)
+                assert ov1_rip["end_frame"] == 35, ov1_rip
+                xml_mt, _ = req(origin, f"{purl}/versions/{v_rip['id']}/fcpxml")
+                xml_mt_str = xml_mt.decode("utf-8")
+                ET.fromstring(xml_mt_str)
+                assert 'lane="1"' in xml_mt_str and 'lane="2"' in xml_mt_str and 'lane="3"' in xml_mt_str, xml_mt_str
 
                 print(
                     "Cutline Studio multi-track E2E passed (zero FilmCraft): "

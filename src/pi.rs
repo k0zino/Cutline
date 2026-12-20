@@ -23,7 +23,7 @@ use uuid::Uuid;
 
 use crate::{
     agent,
-    project::{Status, ToolStep, Turn},
+    project::{Status, ToolStep, Turn, TurnUsage},
     store::Workspace,
 };
 
@@ -104,20 +104,37 @@ struct RuntimeAssets {
     extension: PathBuf,
     prompt: PathBuf,
     skill: PathBuf,
+    bin_dir: PathBuf,
 }
 
 impl RuntimeAssets {
     fn materialize(data_dir: &Path) -> anyhow::Result<Self> {
         let root = data_dir.join(".runtime");
         let skill_dir = root.join("skills").join("cutline-editing");
+        let bin_dir = root.join("bin");
         fs::create_dir_all(&skill_dir)?;
+        fs::create_dir_all(&bin_dir)?;
         let extension = root.join("cutline-extension.ts");
         let prompt = root.join("prompt.md");
         let skill = skill_dir.join("SKILL.md");
         write_if_changed(&extension, EXTENSION_SRC)?;
         write_if_changed(&prompt, PROMPT_SRC)?;
         write_if_changed(&skill, SKILL_SRC)?;
-        Ok(Self { extension, prompt, skill })
+        #[cfg(windows)]
+        {
+            write_if_changed(&bin_dir.join("cutline.cmd"), "@\"%CUTLINE_BIN%\" %*\r\n")?;
+        }
+        #[cfg(not(windows))]
+        {
+            let shim = bin_dir.join("cutline");
+            write_if_changed(&shim, "#!/bin/sh\nexec \"$CUTLINE_BIN\" \"$@\"\n")?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&shim, fs::Permissions::from_mode(0o755));
+            }
+        }
+        Ok(Self { extension, prompt, skill, bin_dir })
     }
 }
 
@@ -281,7 +298,6 @@ impl PiRuntime {
     ) {
         let project = workspace.snapshot().await;
         let project_id = project.id;
-        let prompt = agent::format_pi_prompt(&workspace, &project, &turn);
         let cfg = self.config.read().await.clone();
 
         let session = match self.session_for(&workspace, project_id).await {
@@ -292,9 +308,15 @@ impl PiRuntime {
             }
         };
 
+        let prev_fp = session.last_fingerprint.lock().await.clone();
+        let (prompt, next_fp) = agent::format_pi_prompt(&workspace, &project, &turn, prev_fp.as_deref());
+
         let result = session.run_turn(&workspace, turn.id, prompt, &cfg, cancel.clone()).await;
         match result {
             Ok(TurnOutcome::Done) => {
+                let refreshed = workspace.snapshot().await;
+                *session.last_fingerprint.lock().await = Some(agent::project_fingerprint(&workspace, &refreshed));
+                let _ = next_fp;
                 workspace.finish(turn.id, Status::Done, None).await;
             }
             Ok(TurnOutcome::Stopped { clean }) => {
@@ -473,6 +495,7 @@ struct PiSession {
     alive: Arc<AtomicBool>,
     child: Arc<Mutex<Child>>,
     applied: Mutex<AppliedModel>,
+    last_fingerprint: Mutex<Option<String>>,
 }
 
 impl PiSession {
@@ -519,8 +542,19 @@ impl PiSession {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        if let Some(path) = crate::platform::augmented_path() {
-            cmd.env("PATH", path);
+        let base_path = crate::platform::augmented_path()
+            .or_else(|| env::var_os("PATH"))
+            .unwrap_or_default();
+        let mut paths = vec![assets.bin_dir.clone()];
+        if let Ok(exe) = env::current_exe() {
+            cmd.env("CUTLINE_BIN", &exe);
+            if let Some(exe_dir) = exe.parent() {
+                paths.push(exe_dir.to_path_buf());
+            }
+        }
+        paths.extend(env::split_paths(&base_path));
+        if let Ok(joined) = env::join_paths(paths) {
+            cmd.env("PATH", joined);
         }
         crate::platform::configure_background_command(&mut cmd);
 
@@ -619,6 +653,7 @@ impl PiSession {
                 model: cfg.model.clone(),
                 thinking: cfg.thinking_level.clone(),
             }),
+            last_fingerprint: Mutex::new(None),
         });
 
         // Verify Pi RPC initialized cleanly before returning.
@@ -798,6 +833,9 @@ impl PiSession {
                 Some("message_end") => {
                     let msg = &event["message"];
                     if msg["role"] == "assistant" {
+                        if let Some(u) = extract_pi_usage(&msg["usage"]) {
+                            workspace.add_usage(turn_id, u).await;
+                        }
                         if msg["stopReason"] == "error" {
                             let err = msg["errorMessage"].as_str().unwrap_or("模型生成失败");
                             last_error = Some(err.to_owned());
@@ -882,6 +920,49 @@ async fn write_json_line(stdin: &Arc<Mutex<Option<ChildStdin>>>, value: &Value) 
     pipe.write_all(&line).await.context("写入 Pi stdin 失败")?;
     pipe.flush().await.context("刷新 Pi stdin 失败")?;
     Ok(())
+}
+
+fn extract_pi_usage(usage: &Value) -> Option<TurnUsage> {
+    if !usage.is_object() {
+        return None;
+    }
+    let input = usage["input"]
+        .as_u64()
+        .or_else(|| usage["input_tokens"].as_u64())
+        .or_else(|| usage["promptTokens"].as_u64())
+        .unwrap_or(0);
+    let output = usage["output"]
+        .as_u64()
+        .or_else(|| usage["output_tokens"].as_u64())
+        .or_else(|| usage["completionTokens"].as_u64())
+        .unwrap_or(0);
+    let cache_read = usage["cacheRead"]
+        .as_u64()
+        .or_else(|| usage["cache_read_input_tokens"].as_u64())
+        .or_else(|| usage["cache_read_tokens"].as_u64())
+        .unwrap_or(0);
+    let cache_write = usage["cacheWrite"]
+        .as_u64()
+        .or_else(|| usage["cache_creation_input_tokens"].as_u64())
+        .or_else(|| usage["cache_write_tokens"].as_u64())
+        .unwrap_or(0);
+    let total = usage["totalTokens"]
+        .as_u64()
+        .or_else(|| usage["total_tokens"].as_u64())
+        .unwrap_or(input + output + cache_read + cache_write);
+    let cost_usd = usage["cost"]["total"]
+        .as_f64()
+        .or_else(|| usage["cost"].as_f64())
+        .filter(|c| c.is_finite() && *c > 0.0);
+    let u = TurnUsage {
+        input_tokens: input,
+        output_tokens: output,
+        cache_read_tokens: cache_read,
+        cache_write_tokens: cache_write,
+        total_tokens: total,
+        cost_usd,
+    };
+    (!u.is_empty()).then_some(u)
 }
 
 fn trim_crlf(bytes: &[u8]) -> &[u8] {

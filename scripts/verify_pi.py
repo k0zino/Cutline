@@ -72,6 +72,22 @@ def run_prompt(message):
     emit({"type": "agent_start"})
     emit({"type": "turn_start"})
 
+    if "CHECK_INCREMENTAL_DELTA" in message:
+        assert "[Project state unchanged:" in message, message
+        emit({"type": "message_start", "message": {"role": "assistant", "content": []}})
+        emit({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "增量状态指纹命中，未重复发送工程 JSON。"}],
+                "usage": {"input": 120, "output": 18, "cacheRead": 100, "cacheWrite": 0, "totalTokens": 138, "cost": {"total": 0.0003}},
+            },
+        })
+        emit({"type": "turn_end", "message": {"role": "assistant"}, "toolResults": []})
+        emit({"type": "agent_end", "messages": [], "willRetry": False})
+        emit({"type": "agent_settled", "aborted": False})
+        return
+
     if "WAIT_FOR_ABORT" in message:
         call_id = "call_wait"
         emit({"type": "tool_execution_start", "toolCallId": call_id, "toolName": "bash", "args": {"command": "sleep 30"}})
@@ -148,9 +164,13 @@ def run_prompt(message):
         "durationMs": 80,
     })
 
-    # 4. Look at exact frames and verify Pi ImageContent blocks
-    emit({"type": "tool_execution_start", "toolCallId": "c4", "toolName": "look_at_frames", "args": {"target": "source", "id": asset_id, "frames": [0, 30]}})
-    frames_res = call_cutline("look_at_frames", {"target": "source", "id": asset_id, "frames": [0, 30]})
+    # 3b. Also verify on-demand `cutline` CLI works directly by bare name in Pi's shell PATH
+    cli_out = subprocess.check_output(["cutline", "audio", "synth", "cli-tick", '[{"wave":"sine","at_ms":0,"duration_ms":220,"start_hz":880,"end_hz":440,"gain_db":-8}]'], text=True)
+    assert "cli-tick" in cli_out or "s2" in cli_out, cli_out
+
+    # 4. Look at exact frames via unified view_frames and verify Pi ImageContent blocks
+    emit({"type": "tool_execution_start", "toolCallId": "c4", "toolName": "view_frames", "args": {"target": "source", "id": "a1", "frames": [0, 30]}})
+    frames_res = call_cutline("view_frames", {"target": "source", "id": "a1", "frames": [0, 30], "compact": True})
     assert frames_res["ok"] and len(frames_res["content"]) == 3, frames_res
     for img in frames_res["content"][1:]:
         assert img["type"] == "image" and img["mimeType"] == "image/jpeg"
@@ -159,7 +179,7 @@ def run_prompt(message):
     emit({
         "type": "tool_execution_end",
         "toolCallId": "c4",
-        "toolName": "look_at_frames",
+        "toolName": "view_frames",
         "result": {"content": frames_res["content"], "details": {"summary": frames_res["summary"]}},
         "isError": False,
         "durationMs": 95,
@@ -204,7 +224,14 @@ def run_prompt(message):
     for chunk in ("已通过 bash 生成音频并导入工程，", "完成第 1 版剪辑与混音。"):
         emit({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": chunk}})
         time.sleep(0.05)
-    emit({"type": "message_end", "message": {"role": "assistant", "content": [{"type": "text", "text": "已通过 bash 生成音频并导入工程，完成第 1 版剪辑与混音。"}]}})
+    emit({
+        "type": "message_end",
+        "message": {
+            "role": "assistant",
+            "content": [{"type": "text", "text": "已通过 bash 生成音频并导入工程，完成第 1 版剪辑与混音。"}],
+            "usage": {"input": 840, "output": 95, "cacheRead": 520, "cacheWrite": 0, "totalTokens": 935, "cost": {"total": 0.0021}},
+        },
+    })
     emit({"type": "turn_end", "message": {"role": "assistant"}, "toolResults": []})
     emit({"type": "agent_end", "messages": [], "willRetry": False})
     emit({"type": "agent_settled", "aborted": False})
@@ -397,15 +424,23 @@ def test_mock_pi_e2e():
             assert turn["status"] == "done", turn
             assert "已通过 bash 生成音频并导入工程" in turn["reply"], turn["reply"]
             step_tools = [s["tool"] for s in turn["steps"]]
-            assert step_tools == ["inspect_project", "bash", "import_media", "look_at_frames", "apply_edit"], step_tools
+            assert step_tools == ["inspect_project", "bash", "import_media", "view_frames", "apply_edit"], step_tools
             assert all(s["status"] == "done" for s in turn["steps"]), turn["steps"]
+            assert turn["usage"]["total_tokens"] == 935 and turn["usage"]["output_tokens"] == 95 and turn["usage"]["cache_read_tokens"] == 520, turn["usage"]
             bash_step = turn["steps"][1]
             assert "generated.wav" in (bash_step.get("detail") or ""), bash_step
-            assert len(done["sounds"]) == 1 and done["sounds"][0]["name"] == "bash 合成提示音"
+            assert len(done["sounds"]) == 2 and done["sounds"][0]["name"] == "bash 合成提示音"
             assert len(done["revisions"]) == 1 and done["revisions"][0]["frames"] == 60
             assert done["revisions"][0]["mix"]["cues"][0]["sound_id"] == done["sounds"][0]["id"]
             assert len(sse_snapshots) >= 2, f"expected SSE streaming updates, got {len(sse_snapshots)}"
             assert sse_snapshots[-1]["turns"][-1]["status"] == "done"
+
+            # Verify follow-up turn sends incremental fingerprint notice instead of full project JSON dump
+            req(origin, f"{purl}/turns", {"text": "CHECK_INCREMENTAL_DELTA"}, expected=202)
+            done_delta = wait_turn(origin, purl)
+            assert done_delta["turns"][-1]["status"] == "done", done_delta["turns"][-1]
+            assert "增量状态指纹命中" in done_delta["turns"][-1]["reply"]
+            assert done_delta["turns"][-1]["usage"]["total_tokens"] == 138
 
             # Verify internal tool bridge refuses requests when no turn is running
             req(origin, f"{purl}/internal/tool", {"tool": "inspect_project", "arguments": {}},

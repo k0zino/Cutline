@@ -30,6 +30,7 @@ export interface Clip {
   focus_x?: number;
   focus_y?: number;
   speed?: number;
+  gain_db?: number;
   transition_in?: Transition | null;
 }
 
@@ -37,10 +38,11 @@ export type OverlaySource =
   | { kind: "asset"; id: string; in_frame?: number }
   | { kind: "image"; id: string };
 
-export type OverlayMode = "full" | "pip" | "split_left" | "split_right" | "split_top";
+export type OverlayMode = "full" | "pip" | "split_left" | "split_right" | "split_top" | "split_bottom";
 
 export interface Overlay {
   id?: string;
+  track?: number;
   source: OverlaySource;
   start_frame: number;
   end_frame: number;
@@ -50,6 +52,11 @@ export interface Overlay {
   width_pct?: number;
   opacity?: number;
   fade_frames?: number;
+  scale?: number;
+  focus_x?: number;
+  focus_y?: number;
+  speed?: number;
+  gain_db?: number;
 }
 
 export type CaptionStyle = "subtitle" | "title" | "callout";
@@ -194,6 +201,15 @@ export interface TimelinePreview {
 
 type RunStatus = "running" | "done" | "failed" | "stopped";
 
+export interface TurnUsage {
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens?: number;
+  cache_write_tokens?: number;
+  total_tokens: number;
+  cost_usd?: number | null;
+}
+
 export interface Turn {
   id: string;
   user: string;
@@ -206,6 +222,7 @@ export interface Turn {
   steps: { id: string; tool: string; status: RunStatus; summary: string; detail?: string }[];
   revision: string | null;
   notice: string | null;
+  usage?: TurnUsage | null;
 }
 
 interface ProjectIdentity {
@@ -300,6 +317,7 @@ export async function request<T>(path: string, body?: object, signal?: AbortSign
 export const projectPath = (id: string) => `/api/projects/${id}`;
 export const moviePath = (project: string, version: string) => `${projectPath(project)}/versions/${version}/video`;
 export const fcpxmlPath = (project: string, version: string) => `${projectPath(project)}/versions/${version}/fcpxml`;
+export const srtPath = (project: string, version: string) => `${projectPath(project)}/versions/${version}/srt`;
 export const posterPath = (project: string, version: string) => `${projectPath(project)}/versions/${version}/poster`;
 export const assetPath = (project: string, asset: string) => `${projectPath(project)}/assets/${asset}`;
 export const transcriptPath = (project: string, asset: string) => `${assetPath(project, asset)}/transcript`;

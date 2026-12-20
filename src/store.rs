@@ -13,7 +13,7 @@ use tokio::sync::{Mutex, OwnedMutexGuard, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::project::{Asset, Project, Revision, Status, ToolStep, Turn};
+use crate::project::{Asset, Project, Revision, Status, ToolStep, Turn, TurnUsage};
 
 #[derive(Serialize)]
 pub struct ProjectEntry {
@@ -258,6 +258,18 @@ impl Workspace {
                 turn.reply.push_str("\n\n");
             }
             turn.reply.push_str(text);
+            drop(state);
+            self.bump();
+        }
+    }
+
+    pub async fn add_usage(&self, id: Uuid, delta: TurnUsage) {
+        if delta.is_empty() {
+            return;
+        }
+        let mut state = self.state.lock().await;
+        if let Ok(turn) = state.project.turn_mut(id) {
+            turn.usage.get_or_insert_with(TurnUsage::default).add(&delta);
             drop(state);
             self.bump();
         }

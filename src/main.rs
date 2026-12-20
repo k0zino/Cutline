@@ -5,6 +5,11 @@ use anyhow::Context;
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let args: Vec<_> = env::args().skip(1).collect();
+    if let Some(first) = args.first()
+        && cutline::cli::is_subcommand(first)
+    {
+        return cutline::cli::run_cli(&args).await;
+    }
     let desktop = args.iter().any(|arg| arg == "--desktop");
     let open = args.iter().any(|arg| arg == "--open");
     let port = if desktop {

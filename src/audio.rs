@@ -1,7 +1,7 @@
 //! Imported and synthesized sounds use the same sample clock and measurements.
 pub mod catalog;
 mod mix;
-pub use mix::{Mix, audition, finish_movie, original, remix, trial_audio};
+pub use mix::{Cue, CueOp, Mix, audition, finish_movie, has_timeline_audio, original, remix, trial_audio};
 
 use std::{fs, path::Path, time::Duration};
 
@@ -166,8 +166,10 @@ enum Wave { Sine, Triangle, Noise }
 #[serde(deny_unknown_fields)]
 struct Layer {
     wave: Wave,
+    #[serde(default)]
     at_ms: u32,
     duration_ms: u32,
+    #[serde(default)]
     attack_ms: u32,
     start_hz: f32,
     end_hz: f32,

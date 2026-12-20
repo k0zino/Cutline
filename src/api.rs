@@ -24,7 +24,10 @@ use crate::{
     cover::{self, Design, Generation},
     media::{self, EngineStatus, Engines},
     pi::{PiModelsSnapshot, PiRuntime},
-    project::{self, Canvas, Caption, Edit, MAX_ASSETS, Operation, Overlay, Project, Selection, Transition, Turn},
+    project::{
+        self, Canvas, Caption, Edit, FrameSpan, MAX_ASSETS, MixInput, Operation, OverlayInput,
+        Project, Selection, Transition, Turn,
+    },
     render,
     store::{ProjectEntry, Store, Workspace},
     transcribe,
@@ -89,6 +92,7 @@ pub fn routes(app: Arc<App>, port: u16) -> Router {
         .route("/api/projects/{id}/current", post(activate))
         .route("/api/projects/{id}/versions/{version}/video", get(movie))
         .route("/api/projects/{id}/versions/{version}/fcpxml", get(fcpxml))
+        .route("/api/projects/{id}/versions/{version}/srt", get(srt))
         .route("/api/projects/{id}/versions/{version}/credits", get(credits))
         .route("/api/projects/{id}/versions/{version}/audition", post(audition))
         .route("/api/projects/{id}/versions/{version}/poster", get(version_poster))
@@ -614,7 +618,9 @@ struct ManualEdit {
     expected_revision: Option<Uuid>,
     action: Action,
     selection: Option<Selection>,
-    mix: Option<Mix>,
+    #[serde(default)]
+    ranges: Vec<FrameSpan>,
+    mix: Option<MixInput>,
     frame: Option<i64>,
     clip_id: Option<Uuid>,
     after_clip_id: Option<Uuid>,
@@ -622,12 +628,13 @@ struct ManualEdit {
     focus_x: Option<u8>,
     focus_y: Option<u8>,
     speed: Option<f32>,
+    gain_db: Option<f32>,
     transition_in: Option<Transition>,
     #[serde(default)]
     clear_transition: bool,
     canvas: Option<Canvas>,
     captions: Option<Vec<Caption>>,
-    overlays: Option<Vec<Overlay>>,
+    overlays: Option<Vec<OverlayInput>>,
 }
 
 #[derive(Deserialize)]
@@ -635,6 +642,7 @@ struct ManualEdit {
 enum Action {
     Append,
     RemoveRange,
+    RemoveRanges,
     KeepRange,
     Mix,
     Split,
@@ -668,8 +676,8 @@ async fn edit(State(app): State<Arc<App>>, Path(id): Path<Uuid>, Json(body): Jso
             (Some(Selection::Source { asset_id, start_frame, end_frame }), false) => (
                 "添加到时间线",
                 vec![Operation::Append {
-                    asset_id, in_frame: start_frame, out_frame: end_frame,
-                    scale: 1.0, focus_x: 50, focus_y: 50, speed: 1.0, transition_in: None,
+                    asset_id: asset_id.to_string(), in_frame: start_frame, out_frame: end_frame,
+                    scale: 1.0, focus_x: 50, focus_y: 50, speed: 1.0, gain_db: 0.0, transition_in: None,
                 }],
             ),
             _ => return Err(ApiError::bad("操作与选区类型不符")),
@@ -679,6 +687,12 @@ async fn edit(State(app): State<Arc<App>>, Path(id): Path<Uuid>, Json(body): Jso
                 ("删除选区", vec![Operation::RemoveRange { start_frame, end_frame }]),
             _ => return Err(ApiError::bad("操作与选区类型不符")),
         },
+        Action::RemoveRanges => {
+            if body.ranges.is_empty() {
+                return Err(ApiError::bad("请指定要删除的区间"));
+            }
+            ("批量删除区间", vec![Operation::RemoveRanges { ranges: body.ranges }])
+        }
         Action::KeepRange => match (body.selection, body.mix.is_some()) {
             (Some(Selection::Timeline { start_frame, end_frame, .. }), false) =>
                 ("仅保留选区", vec![Operation::KeepRange { start_frame, end_frame }]),
@@ -697,22 +711,26 @@ async fn edit(State(app): State<Arc<App>>, Path(id): Path<Uuid>, Json(body): Jso
         }
         Action::Move => {
             let clip_id = body.clip_id.ok_or_else(|| ApiError::bad("请指定要移动的片段"))?;
-            ("调整片段顺序", vec![Operation::Move { clip_id, after_clip_id: body.after_clip_id }])
+            ("调整片段顺序", vec![Operation::Move {
+                clip_id: clip_id.to_string(),
+                after_clip_id: body.after_clip_id.map(|id| id.to_string()),
+            }])
         }
         Action::Remove => {
             let clip_id = body.clip_id.ok_or_else(|| ApiError::bad("请指定要删除的片段"))?;
-            ("删除片段", vec![Operation::Remove { clip_id }])
+            ("删除片段", vec![Operation::Remove { clip_id: clip_id.to_string() }])
         }
         Action::SetClip => {
             let clip_id = body.clip_id.ok_or_else(|| ApiError::bad("请指定要调整的片段"))?;
             (
                 "调整片段参数",
                 vec![Operation::SetClip {
-                    clip_id,
+                    clip_id: clip_id.to_string(),
                     scale: body.scale,
                     focus_x: body.focus_x,
                     focus_y: body.focus_y,
                     speed: body.speed,
+                    gain_db: body.gain_db,
                     transition_in: body.transition_in,
                     clear_transition: body.clear_transition,
                 }],
@@ -728,17 +746,22 @@ async fn edit(State(app): State<Arc<App>>, Path(id): Path<Uuid>, Json(body): Jso
         }
         Action::Overlays => {
             edit_overlays = Some(body.overlays.ok_or_else(|| ApiError::bad("请提供叠画列表"))?);
-            ("更新叠画", Vec::new())
+            ("更新多轨画面", Vec::new())
         }
     };
     let turn = Turn::new(description.into(), body.selection, None);
     let revision = project::plan(&project, &turn, Edit {
-        expected_revision: body.expected_revision,
+        expected_revision: body.expected_revision.map(|id| id.to_string()),
         operations,
         mix: edit_mix,
+        cue_ops: Vec::new(),
+        source_gain_db: None,
+        duck_music: None,
         canvas: edit_canvas,
         overlays: edit_overlays,
+        overlay_ops: Vec::new(),
         captions: edit_captions,
+        caption_ops: Vec::new(),
     }).map_err(ApiError::bad)?;
     let cancel = CancellationToken::new();
     let started = workspace.begin(turn.clone(), cancel.clone()).await.map_err(ApiError::internal)?;
@@ -851,6 +874,22 @@ async fn fcpxml(State(app): State<Arc<App>>, Path((id, version)): Path<(Uuid, Uu
             (header::CONTENT_DISPOSITION, disposition.as_str()),
         ],
         xml,
+    )
+        .into_response())
+}
+
+async fn srt(State(app): State<Arc<App>>, Path((id, version)): Path<(Uuid, Uuid)>) -> ApiResult<Response> {
+    let workspace = workspace(&app, id).await?;
+    let project = workspace.snapshot().await;
+    let revision = project.revision(version).map_err(ApiError::missing)?;
+    let content = render::export_srt(revision);
+    let disposition = format!("attachment; filename=\"cutline-v{}.srt\"", revision.number);
+    Ok((
+        [
+            (header::CONTENT_TYPE, "text/plain; charset=utf-8"),
+            (header::CONTENT_DISPOSITION, disposition.as_str()),
+        ],
+        content,
     )
         .into_response())
 }

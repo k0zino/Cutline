@@ -46,12 +46,19 @@ impl Engines {
 
     pub async fn status(&self) -> EngineStatus {
         let timeout = Duration::from_secs(5);
+        let check_filmcraft = async {
+            if self.filmcraft.is_file() {
+                process::run(&self.filmcraft, ["--version"], timeout).await.is_ok()
+            } else {
+                false
+            }
+        };
         let (filmcraft, ffmpeg, ffprobe) = tokio::join!(
-            process::run(&self.filmcraft, ["--version"], timeout),
+            check_filmcraft,
             process::run(&self.ffmpeg, ["-version"], timeout),
             process::run(&self.ffprobe, ["-version"], timeout),
         );
-        EngineStatus { filmcraft: filmcraft.is_ok(), ffmpeg: ffmpeg.is_ok(), ffprobe: ffprobe.is_ok() }
+        EngineStatus { filmcraft, ffmpeg: ffmpeg.is_ok(), ffprobe: ffprobe.is_ok() }
     }
 }
 
@@ -279,12 +286,24 @@ pub async fn storyboard(
     rate: Rate,
     cols: usize,
 ) -> anyhow::Result<Vec<u8>> {
+    storyboard_sized(engines, path, scratch, frames, rate, cols, 320).await
+}
+
+pub async fn storyboard_sized(
+    engines: &Engines,
+    path: &Path,
+    scratch: &Path,
+    frames: &[i64],
+    rate: Rate,
+    cols: usize,
+    tile_size: u32,
+) -> anyhow::Result<Vec<u8>> {
     anyhow::ensure!(
         (1..=25).contains(&frames.len()) && frames[0] >= 0
             && frames.windows(2).all(|pair| pair[0] < pair[1]),
         "故事板需要 1–25 个递增帧号"
     );
-    let images = extract_jpegs(engines, path, scratch, frames, rate, 320).await?;
+    let images = extract_jpegs(engines, path, scratch, frames, rate, tile_size.clamp(160, 480)).await?;
     let tiles: Vec<(i64, Vec<u8>)> = frames.iter().copied().zip(images).collect();
     tokio::task::spawn_blocking(move || crate::cover::compose_storyboard(&tiles, rate, cols)).await?
 }

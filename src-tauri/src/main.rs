@@ -14,6 +14,15 @@ fn main() {
         .build()
         .expect("无法初始化 Cutline 异步运行时");
 
+    let cli_args: Vec<String> = std::env::args().skip(1).collect();
+    if cli_args.first().is_some_and(|a| cutline::cli::is_subcommand(a)) {
+        if let Err(err) = runtime.block_on(cutline::cli::run_cli(&cli_args)) {
+            eprintln!("cutline: {err:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
     let data_dir = cutline::platform::default_desktop_data_dir();
     let (server, server_handle) = runtime

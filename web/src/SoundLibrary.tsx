@@ -36,7 +36,10 @@ export function SoundLibrary({ project, disabled, mix: draft, onMix, update, pla
   const player = useRef<HTMLAudioElement>(null);
   const searchRequest = useRef<AbortController | null>(null);
   const sounds = project.sounds;
-  const hasOriginalAudio = !!video && video.clips.some(c => project.assets.find(a => a.id === c.asset_id)?.has_audio);
+  const hasOriginalAudio = !!video && (
+    video.clips.some(c => (c.gain_db ?? 0) > -95.9 && project.assets.find(a => a.id === c.asset_id)?.has_audio)
+    || (video.overlays ?? []).some(ov => (ov.gain_db ?? -96) > -95.9 && ov.source.kind === "asset" && project.assets.find(a => a.id === ov.source.id)?.has_audio)
+  );
   const cueLimitReached = !!mix && mix.cues.length >= 64;
   const hasCredits = video?.mix.cues.some(cue => sounds.find(s => s.id === cue.sound_id)?.credit);
   const dirty = mix && JSON.stringify(mix) !== JSON.stringify(video?.mix);

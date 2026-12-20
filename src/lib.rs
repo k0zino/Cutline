@@ -1,6 +1,7 @@
 pub mod agent;
 pub mod api;
 pub mod audio;
+pub mod cli;
 pub mod cover;
 pub mod filmcraft;
 pub mod media;

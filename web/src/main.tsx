@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type DragEvent, type FormEvent } from "react";
 import { createRoot } from "react-dom/client";
 import * as Tooltip from "@radix-ui/react-tooltip";
-import { fcpxmlPath, moviePath, projectEntry, projectPath, request, type Design, type EditAction, type Entry, type Health, type LibraryTab, type Mix, type Project, type Revision, type Selection, type UpdateProject } from "./api";
+import { fcpxmlPath, moviePath, projectEntry, projectPath, request, srtPath, type Design, type EditAction, type Entry, type Health, type LibraryTab, type Mix, type Project, type Revision, type Selection, type UpdateProject } from "./api";
 import { newDesign } from "./CoverEditor";
 import { Conversation, selectionLabel } from "./Conversation";
 import { Icon, IconButton } from "./Icon";
@@ -432,6 +432,9 @@ function App() {
         onClick={() => nextRedo && void activate(nextRedo.id, "redo")} />
     </div> : null}
     {exportVersion && project && <>
+      {(exportVersion.captions?.length ?? 0) > 0 && <a className="button plain fcpxml-export" aria-label="导出 SRT 字幕"
+        href={srtPath(project.id, exportVersion.id)}
+        title={`导出第 ${exportVersion.number} 版 SRT 字幕文件`}>SRT</a>}
       <a className="button plain fcpxml-export" aria-label="导出 FCPXML 工程"
         href={fcpxmlPath(project.id, exportVersion.id)}
         title={`导出第 ${exportVersion.number} 版 FCPXML（DaVinci Resolve / Final Cut Pro / Premiere）`}>FCPXML</a>

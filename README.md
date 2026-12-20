@@ -35,10 +35,11 @@
 |---|---|---|
 | **时间线与撤销** | 一次性命令，改一处重写整条滤镜链 | 不可变多轨时间线 IR（版本树、对比上一版、分叉、撤销/重做） |
 | **素材兼容性** | 遇到竖屏旋转 / VFR / MKV 频繁翻车 | **自动规范化导入**（旋转烘焙、CFR 帧锁、归零 PTS；干净 MP4 零重编码秒进） |
-| **视觉与听觉感知** | 手写脚本抽帧、手写命令转写 | 原生 `view_storyboard`（带帧号故事板）+ `transcribe_audio`（帧精确口播转写）+ **剪完自动回传切点核验图** |
-| **多轨与包装** | 极难手写复杂叠画/字幕/转场同步 | 声明式 `V1 缩放/变速/转场` + `V2 B-roll/画中画/分屏` + `零依赖中文高亮字幕` + `干声无损重混` |
-| **自由扩展能力** | 全开放 Shell | **同样全开放**（内嵌 Pi 保留 `bash` / `powershell` / `read` / `write` / `edit` + `import_media`） |
-| **专业交接** | 只有最终 MP4 | 一键导出 **MP4** + **FCPXML 1.10**（直接拖进 DaVinci Resolve / Final Cut Pro / Premiere） |
+| **视觉与听觉感知** | 手写脚本抽帧、手写命令转写 | 原生 `view_frames`（带帧号故事板与关键帧合二为一）+ `transcribe_audio`（帧精确紧凑台词索引）+ **剪完只对变动处回传核验图** |
+| **多轨与包装** | 极难手写复杂多轨/字幕/转场同步 | **真多轨**（最多 32 条画面轨，每轨视频独立支持声音、变速、缩放与自动避撞排轨）+ **主轨剪切自动跟随**（上层轨道、字幕、音效同步平移/裁切）+ **低 Token 批量剪辑**（传台词序号即可自动留句、去气口、铺双语短字幕） |
+| **极简低 Token 架构** | 每轮重复贴长 JSON 与百行命令 | **仅 4 个常驻核心工具** + 短代号（`a1`/`c1`/`ov1`/`cap1`）+ 增量单条补丁（`caption_ops`/`overlay_ops`）+ 低频功能（封面/声音搜索合成/导出）下沉至本地 `cutline` 命令行 + 每轮 Token 用量直显 |
+| **自由扩展能力** | 全开放 Shell | **同样全开放**（内嵌 Pi 保留 `bash` / `powershell` / `read` / `write` / `edit` + `cutline import`） |
+| **专业交接** | 只有最终 MP4 | 一键导出 **MP4** + **SRT 字幕** + **标准 FCPXML 1.10**（含多轨道、字幕样式与音轨，直接拖进 DaVinci Resolve / Final Cut Pro / Premiere） |
 
 ---
 
@@ -49,7 +50,7 @@ flowchart LR
   UI["Web UI / Tauri v2 跨平台桌面端<br/>多轨时间线 · 台词面板 · 声音/封面台"] <-->|"HTTP + SSE 实时流"| API["Cutline Rust 服务<br/>Axum · 本地 127.0.0.1"]
   API <-->|"JSONL 双向 RPC"| Pi["Pi 子进程（每项目独立会话）<br/>pi --mode rpc"]
   Pi --> General["开放通用工具<br/>bash / powershell · read · write · edit"]
-  Pi --> Ext["Cutline Pi 扩展<br/>14 个正交剪辑原语 + Skill"]
+  Pi --> Ext["Cutline 极简扩展<br/>4 个核心工具 + cutline CLI + Skill"]
   General --> Work["项目 work/ 自由生态<br/>python · tts · 降噪 · 自定义特效"]
   Ext -->|"内部校验回调"| API
   API --> Engine["多轨 IR → 自研 FFmpeg 多轨渲染引擎<br/>自动切点核验 · 干声混音 · FCPXML 1.10"]
@@ -66,11 +67,11 @@ flowchart LR
 
 ### 1. 自动规范化导入 + 帧级多轨时间线
 - **真实素材开箱即用**：支持导入最高 **2 GiB / 60 分钟** 的 `MP4 / MOV / MKV / WebM`；手机竖屏旋转视频、OBS 变帧率录屏、非零起始 PTS、多音轨文件在导入时自动无感规范化为标准 CFR MP4，合规素材走零重编码直通路径。
-- **多轨时间线 IR**（单工程最多 64 素材、256 片段、30 分钟）：
-  - **V1 主轨**：追加、首尾裁切、按帧分割（`split`）、移动排序、区间删除/仅保留、画幅重构图（`native` / `16:9` / `9:16` / `1:1` / `3:4` / `4:3`）、缩放取景（`scale` + `focus_x/y`）、变速不变调（`0.25x–4.0x` 自动级联 `atempo`）与帧级转场（`fade` / `dissolve` / `wipe_left` / `wipe_right` / `slide_up`）。
-  - **V2 叠画轨**：支持视频 B-roll 与本地/AI 生成图片叠加，提供 `full` / `pip`（画中画）/ `split_left` / `split_right` / `split_top` 五种布局、透明度与淡入淡出。
-  - **字幕轨**：支持 `subtitle` / `title` / `callout` 三种样式、顶/中/底位置、白/黄/奶油/黑四色、字号缩放与**关键词高亮色**。
-- **可视化人工精修台**：时间线下方实时呈现 **V2 叠画轨 / 字幕轨 / 声音轨**（带音效同步点刻度）；支持播放头一键 **分割**、顶栏一键切换 **画幅比例**、片段列表上移/下移/删除，以及一键导出 **MP4** 与 **FCPXML 1.10**。
+- **真多轨时间线**（单工程最多 64 素材、256 主轨片段、128 上层轨道项、32 条并行画面轨）：
+  - **主画面轨**：任意位置区间批量抠除（`remove_ranges`，帧号永不漂移）、按台词句号一键留句（`keep_segments`）或自动切静音气口（`trim_silences`）、画幅重构图（`native` / `16:9` / `9:16` / `1:1` / `3:4` / `4:3`）、缩放取景、变速不变调（`0.25x–4.0x`）、8ms 硬切防爆音微淡化与音画同步交叉转场。
+  - **无限上层画面轨（`track: 1..32`）**：不再受限于死板的单条叠画轨；任意数量的 B-roll 视频、画中画、上下左右分屏、透明贴纸可自由多层叠加（冲突自动排轨），且每条上层视频均独立支持原声混音（`gain_db`）、变速与缩放焦点；**剪短或重排主轨时，上层轨道、字幕与打点音效全部自动跟随同步**。
+  - **多行字幕轨与一键排卡**：支持 `subtitle` / `title` / `callout` 样式、关键词高亮，支持 `auto_captions` 按词级时间戳自动断短句铺满时间线，也支持 `caption_ops` 只改其中一条字幕而不必重传整份列表。
+- **可视化人工精修台**：时间线下方自动按无碰撞轨道展开 **画面 2..N / 字幕轨 / 多音轨**，顶栏支持一键导出 **MP4**、**SRT** 与 **FCPXML 1.10**，对话区实时展示每轮 **Token 与缓存消耗**。
 
 ### 2. AI 原生感知闭环（看得全、听得懂、剪完自查）
 - **故事板扫片（`view_storyboard`）**：一次拉出覆盖任意时间段的多宫格缩略图，并在每格烧录精确 `f{帧号} MM:SS.s` 标签，单张图看清整段素材节奏，省下数倍 Token。
@@ -90,24 +91,21 @@ flowchart LR
 
 ---
 
-## Agent 工具清单
+## Agent 工具设计（Pi 极简哲学）
 
-在 Pi 模式下，模型同时拥有完整通用终端能力与 14 个正交 Cutline 原语：
+为将每轮对话的常驻上下文开销压到最低，Cutline 只向模型常驻暴露 **4 个高频核心剪辑工具**（全部支持 `a1`/`c1`/`ov1`/`cap1`/`s1` 短代号与紧凑文本返回），把封面、声音检索/合成、信号测量与导出全部下沉为按需调用的本地 `cutline` 子命令：
 
-| 类别 | 工具名 | 作用 |
+| 类别 | 入口 | 作用 |
 |---|---|---|
-| **开放通用（Pi 内置）** | `bash` / `powershell` / `read` / `write` / `edit` | 跨平台终端执行与代码/文件操作（TTS、降噪、自定义 Python/FFmpeg 脚本等） |
-| **工程与感知** | `inspect_project` | 读取完整多轨时间线、素材元数据、本地文件路径与缓存转写状态 |
-| | `view_storyboard` | 生成带精确 `f{帧号} MM:SS.s` 标签的多宫格故事板接触表（1–25 格） |
-| | `transcribe_audio` | 语音转文字（离线 Whisper / 云端回退），输出工程帧号精确时间戳并缓存 |
-| | `look_at_frames` | 精确抽取 1–8 张高清晰关键帧直接送入模型视觉 |
-| | `import_media` | 将 `bash` 在 `work/` 中产出的视频（自动规范化）、音频或图片导入工程 |
-| **多轨剪辑与混音** | `apply_edit` | 一次性声明 V1 剪辑（含 `split` / `set_clip` 缩放/变速/转场）、`canvas` 画幅、V2 `overlays`、`captions` 字幕与 `mix` 混音，渲染校验并自动返回切点核验图 |
-| | `analyze_audio` | 测量 LUFS、真峰值、10 ms 能量曲线、起音点与安静区间 |
-| | `audition_mix` | 在干声上试混并测量整版或局部窗口，不污染版本历史 |
-| **声音获取** | `search_audio` / `collect_audio` | 在 Openverse 检索并收录 CC0 / CC BY 音乐与音效 |
-| | `synthesize_audio` | 多层扫频振荡器 + 滤波噪声程序化合成转场与提示音效 |
-| **封面设计** | `preview_cover` / `create_cover` / `generate_background` | 预览构图（返回视觉图）、保存可编辑封面 JPG、按需生成无字底图 |
+| **常驻核心（4 个）** | `inspect_project` | 读取紧凑工程摘要（素材、多轨结构、缓存转写句数） |
+| | `view_frames` | 统一视觉工具：不传 `frames` 生成带帧号故事板接触表；传 `frames` 查看单帧细节 |
+| | `transcribe_audio` | 离线/云端语音转写，默认返回极省 Token 的 `#序号 [f入..出] 台词` 列表，按需查词级帧号 |
+| | `apply_edit` | 多轨剪辑核心：支持按台词序号留删句、切气口、自动铺字幕、主轨与 32 轨画面/字幕/音轨增量补丁，并只对变动处回传核验拼图与排版警告 |
+| **开放通用（Pi 内置）** | `bash` / `powershell` / `read` / `write` / `edit` | 跨平台终端执行与代码/文件操作 |
+| **按需 CLI（零常驻开销）** | `cutline import <video\|sound\|artwork> <path>` | 将 `work/` 生成的媒体导入当前工程 |
+| | `cutline audio <analyze\|search\|collect\|synth\|audition>` | LUFS/起音测量、Openverse 免版税音乐检索收录、程序化音效合成与试混 |
+| | `cutline cover <preview\|create\|bg>` | 中文封面构图预览、非破坏保存与 AI 底图生成 |
+| | `cutline export <srt\|fcpxml>` | 导出 `.srt` 字幕或标准 FCPXML 1.10 多轨工程 |
 
 ---
 
@@ -197,7 +195,8 @@ npx --yes @tauri-apps/cli@^2 build
 Cutline/
 ├── src/
 │   ├── lib.rs             # 可复用服务启动库（CLI 与 Tauri 桌面端共用）
-│   ├── main.rs            # CLI 入口（--open / --desktop）
+│   ├── main.rs            # 服务与本地按需子命令入口（--open / --desktop / import / audio / cover / export）
+│   ├── cli.rs             # 低频工具本地 CLI 桥接（零常驻上下文开销）
 │   ├── platform.rs        # Linux / macOS / Windows 路径、可执行文件与系统字体适配
 │   ├── api.rs             # Axum HTTP API、SSE 事件流、台词转写、FCPXML 与内部工具桥接
 │   ├── pi.rs              # Pi RPC 进程管理、JSONL 协议解析、模型切换与中止控制

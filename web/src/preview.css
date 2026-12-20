@@ -237,7 +237,7 @@
 }
 .subtrack-row {
   display: grid;
-  grid-template-columns: 32px minmax(0, 1fr);
+  grid-template-columns: 44px minmax(0, 1fr);
   align-items: center;
   gap: 6px;
 }
@@ -247,6 +247,7 @@
   color: var(--muted);
   text-transform: uppercase;
   letter-spacing: 0.02em;
+  white-space: nowrap;
   user-select: none;
 }
 .subtrack-lane {

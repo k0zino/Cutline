@@ -78,8 +78,28 @@ const transitionLabel: Record<string, string> = {
   fade: "黑场淡入", dissolve: "叠化", wipe_left: "左划", wipe_right: "右划", slide_up: "上推",
 };
 const overlayModeLabel: Record<string, string> = {
-  full: "全屏", pip: "画中画", split_left: "左分屏", split_right: "右分屏", split_top: "上分屏",
+  full: "全屏", pip: "画中画", split_left: "左分屏", split_right: "右分屏", split_top: "上分屏", split_bottom: "下分屏",
 };
+
+function packLanes<T>(items: T[], span: (item: T) => [number, number], preferredTrack?: (item: T) => number): { track: number; items: T[] }[] {
+  if (!items.length) return [];
+  const indexed = items.map((item, idx) => ({ item, idx, bounds: span(item), desired: preferredTrack ? Math.max(1, preferredTrack(item)) : 1 }));
+  indexed.sort((a, b) => (a.desired - b.desired) || (a.bounds[0] - b.bounds[0]) || (a.bounds[1] - b.bounds[1]) || (a.idx - b.idx));
+  const occupied = new Map<number, [number, number][]>();
+  const buckets = new Map<number, T[]>();
+  for (const entry of indexed) {
+    let lane = entry.desired;
+    const [s, e] = entry.bounds;
+    while (occupied.get(lane)?.some(([os, oe]) => s < oe && os < e)) {
+      lane += 1;
+    }
+    if (!occupied.has(lane)) occupied.set(lane, []);
+    occupied.get(lane)!.push([s, e]);
+    if (!buckets.has(lane)) buckets.set(lane, []);
+    buckets.get(lane)!.push(entry.item);
+  }
+  return [...buckets.entries()].sort((a, b) => a[0] - b[0]).map(([track, list]) => ({ track, items: list }));
+}
 
 export function Timeline({ projectId, assets, sounds = [], media, rate, playhead, selection, history, disabled,
   onSeek, onPlay, onSelect, onEdit, onManualEdit, onCompose }: Props) {
@@ -93,6 +113,18 @@ export function Timeline({ projectId, assets, sounds = [], media, rate, playhead
   const captions = revision?.captions ?? [];
   const cues = revision?.mix.cues ?? [];
   const totalMs = Math.max(1, Math.round(total * 1000 * rate.den / rate.num));
+  const overlayTracks = useMemo(
+    () => packLanes(overlays, (ov) => [ov.start_frame, ov.end_frame], (ov) => ov.track ?? 1),
+    [overlays],
+  );
+  const captionTracks = useMemo(
+    () => packLanes(captions, (cap) => [cap.start_frame, cap.end_frame]),
+    [captions],
+  );
+  const audioTracks = useMemo(
+    () => packLanes(cues, (cue) => [cue.at_ms, cue.at_ms + cue.duration_ms]),
+    [cues],
+  );
   const currentCanvas = canvasOf(media.width, media.height);
   const gesture = useRef<Gesture | null>(null);
   const [drag, setDrag] = useState<Span | null>(null);
@@ -277,12 +309,17 @@ export function Timeline({ projectId, assets, sounds = [], media, rate, playhead
         </span>
       </>}
     </div>
-    {revision && (overlays.length > 0 || captions.length > 0 || cues.length > 0) && <div className="subtracks" aria-label="多轨轨道">
-      {overlays.length > 0 && <div className="subtrack-row">
-        <span className="subtrack-label">V2</span>
+    {revision && (overlayTracks.length > 0 || captionTracks.length > 0 || audioTracks.length > 0) && <div className="subtracks" aria-label="多轨轨道">
+      {overlayTracks.map(({ track, items }) => <div className="subtrack-row" key={`ov-track-${track}`}>
+        <span className="subtrack-label">画面 {track + 1}</span>
         <div className="subtrack-lane">
-          {overlays.map((ov, idx) => {
-            const label = overlayModeLabel[ov.mode ?? "full"] ?? "叠画";
+          {items.map((ov, idx) => {
+            const baseLabel = overlayModeLabel[ov.mode ?? "full"] ?? "画面";
+            const srcName = ov.source.kind === "asset"
+              ? assets.find(a => a.id === ov.source.id)?.name
+              : undefined;
+            const hasAudio = (ov.gain_db ?? -96) > -95.9;
+            const label = [baseLabel, srcName, hasAudio ? "含音" : ""].filter(Boolean).join(" · ");
             return <button key={ov.id ?? idx} type="button" className="subtrack-item overlay"
               title={`${label} · ${stamp(ov.start_frame, rate, true)} – ${stamp(ov.end_frame, rate, true)}`}
               style={{ left: pct(ov.start_frame), width: `max(4px, ${pct(ov.end_frame - ov.start_frame)})` }}
@@ -292,11 +329,11 @@ export function Timeline({ projectId, assets, sounds = [], media, rate, playhead
           })}
           <div className="subtrack-head" style={{ left: pct(playhead) }} />
         </div>
-      </div>}
-      {captions.length > 0 && <div className="subtrack-row">
-        <span className="subtrack-label">字幕</span>
+      </div>)}
+      {captionTracks.map(({ track, items }) => <div className="subtrack-row" key={`cap-track-${track}`}>
+        <span className="subtrack-label">{captionTracks.length > 1 ? `字幕 ${track}` : "字幕"}</span>
         <div className="subtrack-lane">
-          {captions.map((cap, idx) => <button key={cap.id ?? idx} type="button" className="subtrack-item caption"
+          {items.map((cap, idx) => <button key={cap.id ?? idx} type="button" className="subtrack-item caption"
             title={`${cap.text} · ${stamp(cap.start_frame, rate, true)} – ${stamp(cap.end_frame, rate, true)}`}
             style={{ left: pct(cap.start_frame), width: `max(4px, ${pct(cap.end_frame - cap.start_frame)})` }}
             onClick={() => select(cap.start_frame, cap.end_frame, cap.start_frame)}>
@@ -304,11 +341,11 @@ export function Timeline({ projectId, assets, sounds = [], media, rate, playhead
           </button>)}
           <div className="subtrack-head" style={{ left: pct(playhead) }} />
         </div>
-      </div>}
-      {cues.length > 0 && <div className="subtrack-row">
-        <span className="subtrack-label">声音</span>
+      </div>)}
+      {audioTracks.map(({ track, items }) => <div className="subtrack-row" key={`aud-track-${track}`}>
+        <span className="subtrack-label">{audioTracks.length > 1 ? `音轨 ${track}` : "音轨"}</span>
         <div className="subtrack-lane">
-          {cues.map((cue, idx) => {
+          {items.map((cue, idx) => {
             const sound = sounds.find(s => s.id === cue.sound_id);
             const leftPct = `${Math.min(100, cue.at_ms * 100 / totalMs)}%`;
             const widthPct = `max(4px, ${Math.min(100, cue.duration_ms * 100 / totalMs)}%)`;
@@ -325,7 +362,7 @@ export function Timeline({ projectId, assets, sounds = [], media, rate, playhead
           })}
           <div className="subtrack-head" style={{ left: pct(playhead) }} />
         </div>
-      </div>}
+      </div>)}
     </div>}
     <div className="marks">
       <button type="button" className="plain" onClick={() => mark(true)}>入点<kbd>I</kbd></button>
