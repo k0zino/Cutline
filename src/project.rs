@@ -1,17 +1,25 @@
-use std::collections::{HashMap, HashSet};
+use std::{
+    collections::{BTreeMap, HashMap, HashSet},
+    path::PathBuf,
+};
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::{audio::{CueOp, Mix, Sound}, cover::{Artwork, Cover, Design}, time::Rate};
+use crate::{
+    audio::{CueOp, Mix, Sound},
+    cover::{Artwork, Cover, Design},
+    preview_tasks::{PreviewTask, RevisionTiming},
+    time::Rate,
+};
 
 pub const MAX_ASSETS: usize = 64;
 pub const MAX_CLIPS: usize = 256;
 pub const MAX_SECONDS: i64 = 1800;
 pub const MAX_TRACKS: usize = 32;
 pub const MAX_OVERLAYS: usize = 128;
-pub const MAX_CAPTIONS: usize = 256;
+pub const MAX_CAPTIONS: usize = 4096;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Asset {
@@ -24,6 +32,10 @@ pub struct Asset {
     pub has_audio: bool,
     pub cuts: Vec<i64>,
     pub samples: Vec<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub external_path: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_rel: Option<String>,
 }
 
 fn default_scale() -> f32 { 1.0 }
@@ -222,6 +234,9 @@ fn default_caption_size() -> u8 { 100 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Caption {
+    /// Provenance for targeted transcript refresh. Older and authored captions have no owner.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_asset: Option<Uuid>,
     #[serde(default = "Uuid::new_v4")]
     pub id: Uuid,
     pub start_frame: i64,
@@ -309,8 +324,60 @@ impl Revision {
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum Selection {
+    Caption { revision_id: Uuid, start_frame: i64, end_frame: i64, caption_id: Uuid },
+    Overlay { revision_id: Uuid, start_frame: i64, end_frame: i64, overlay_id: Uuid },
     Timeline { revision_id: Uuid, start_frame: i64, end_frame: i64, clip_id: Option<Uuid> },
     Source { asset_id: Uuid, start_frame: i64, end_frame: i64 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewState {
+    Saved,
+    Pending,
+    Generating,
+    Playable,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewError {
+    pub code: String,
+    pub message: String,
+}
+
+impl PreviewError {
+    pub fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self { code: code.into(), message: message.into() }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreviewStatus {
+    pub state: PreviewState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<PreviewError>,
+}
+
+impl PreviewStatus {
+    pub fn saved() -> Self { Self { state: PreviewState::Saved, error: None } }
+    pub fn pending() -> Self { Self { state: PreviewState::Pending, error: None } }
+    pub fn generating() -> Self { Self { state: PreviewState::Generating, error: None } }
+    pub fn playable() -> Self { Self { state: PreviewState::Playable, error: None } }
+    pub fn failed(error: PreviewError) -> Self { Self { state: PreviewState::Failed, error: Some(error) } }
+    pub fn is_playable(&self) -> bool { self.state == PreviewState::Playable && self.error.is_none() }
+}
+
+fn normalize_preview_status(mut status: PreviewStatus) -> PreviewStatus {
+    match status.state {
+        PreviewState::Failed => {
+            if status.error.is_none() {
+                status.error = Some(PreviewError::new("preview_failed", "预览生成失败"));
+            }
+        }
+        _ => status.error = None,
+    }
+    status
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -416,6 +483,16 @@ pub struct Project {
     pub assets: Vec<Asset>,
     pub revisions: Vec<Revision>,
     pub current: Option<Uuid>,
+    /// Preview lifecycle records keyed by immutable revision id. Older projects
+    /// without this field load with an empty map and resolve compatibility on read.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub previews: BTreeMap<Uuid, PreviewStatus>,
+    /// Version-bound preview task state (T08-B). Old projects load empty.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub preview_tasks: BTreeMap<Uuid, PreviewTask>,
+    /// Separate measured commit and preview durations keyed by revision id.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub timings: BTreeMap<Uuid, RevisionTiming>,
     pub turns: Vec<Turn>,
     #[serde(default)]
     pub artwork: Vec<Artwork>,
@@ -423,6 +500,12 @@ pub struct Project {
     pub covers: Vec<Cover>,
     #[serde(default)]
     pub sounds: Vec<Sound>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_dir: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub workspace_issues: Vec<String>,
 }
 
 fn parse_alias_index(raw: &str, prefixes: &[&str]) -> Option<usize> {
@@ -453,6 +536,108 @@ impl Project {
 
     pub fn current(&self) -> Option<&Revision> {
         self.current.and_then(|id| self.revision(id).ok())
+    }
+
+    /// Explicit persisted preview lifecycle record for a revision, if present.
+    pub fn preview_record(&self, revision_id: Uuid) -> Option<&PreviewStatus> {
+        self.previews.get(&revision_id)
+    }
+
+    /// Resolve the preview lifecycle status for a revision.
+    ///
+    /// Projects saved before preview records existed have no map entry. If a
+    /// legacy `preview.mp4` exists they are reported as `Playable`; otherwise
+    /// they safely default to `Saved`. A stored `Playable` entry whose file is
+    /// missing is reported as failed with a structured `preview_missing` error.
+    pub fn preview_status(&self, revision_id: Uuid, preview_exists: bool) -> anyhow::Result<PreviewStatus> {
+        self.revision(revision_id)?;
+        if let Some(status) = self.previews.get(&revision_id) {
+            if status.state == PreviewState::Playable && !preview_exists {
+                return Ok(PreviewStatus::failed(PreviewError::new(
+                    "preview_missing",
+                    "预览文件不存在",
+                )));
+            }
+            return Ok(normalize_preview_status(status.clone()));
+        }
+        Ok(if preview_exists { PreviewStatus::playable() } else { PreviewStatus::saved() })
+    }
+
+    pub fn set_preview_status(&mut self, revision_id: Uuid, status: PreviewStatus) -> anyhow::Result<()> {
+        self.revision(revision_id)?;
+        let status = normalize_preview_status(status);
+        if status.state == PreviewState::Failed {
+            anyhow::ensure!(status.error.is_some(), "failed 状态必须提供错误原因");
+        } else {
+            anyhow::ensure!(status.error.is_none(), "只有 failed 状态可以携带错误原因");
+        }
+        self.previews.insert(revision_id, status);
+        Ok(())
+    }
+
+    pub fn set_preview_state(&mut self, revision_id: Uuid, state: PreviewState) -> anyhow::Result<()> {
+        let status = match state {
+            PreviewState::Saved => PreviewStatus::saved(),
+            PreviewState::Pending => PreviewStatus::pending(),
+            PreviewState::Generating => PreviewStatus::generating(),
+            PreviewState::Playable => PreviewStatus::playable(),
+            PreviewState::Failed => PreviewStatus::failed(PreviewError::new("preview_failed", "预览生成失败")),
+        };
+        self.set_preview_status(revision_id, status)
+    }
+
+    pub fn mark_preview_failed(&mut self, revision_id: Uuid, error: PreviewError) -> anyhow::Result<()> {
+        self.set_preview_status(revision_id, PreviewStatus::failed(error))
+    }
+
+    pub fn set_commit_elapsed_ms(&mut self, revision_id: Uuid, elapsed_ms: u64) -> anyhow::Result<()> {
+        self.revision(revision_id)?;
+        self.timings.entry(revision_id).or_default().commit_elapsed_ms = Some(elapsed_ms);
+        Ok(())
+    }
+
+    pub fn set_preview_elapsed_ms(&mut self, revision_id: Uuid, elapsed_ms: u64) -> anyhow::Result<()> {
+        self.revision(revision_id)?;
+        self.timings.entry(revision_id).or_default().preview_elapsed_ms = Some(elapsed_ms);
+        Ok(())
+    }
+
+    /// Clear only the previous preview attempt duration while preserving the
+    /// measured commit duration for the revision.
+    pub fn clear_preview_elapsed_ms(&mut self, revision_id: Uuid) -> anyhow::Result<()> {
+        self.revision(revision_id)?;
+        let remove_empty = if let Some(timing) = self.timings.get_mut(&revision_id) {
+            timing.preview_elapsed_ms = None;
+            *timing == RevisionTiming::default()
+        } else {
+            false
+        };
+        if remove_empty {
+            self.timings.remove(&revision_id);
+        }
+        Ok(())
+    }
+
+    /// Validate that a new revision would keep immutable version identity and
+    /// contiguous `v1..vN` numbering.
+    pub fn validate_new_revision(&self, revision: &Revision) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.revisions.iter().any(|existing| existing.id == revision.id),
+            "版本 {} 已存在，拒绝重复提交",
+            revision.id
+        );
+        anyhow::ensure!(
+            !self.revisions.iter().any(|existing| existing.number == revision.number),
+            "版本编号 {} 已存在，拒绝重复提交",
+            revision.number
+        );
+        let expected = self.revisions.len() + 1;
+        anyhow::ensure!(
+            revision.number == expected,
+            "版本编号应为 {expected}，收到 {}",
+            revision.number
+        );
+        Ok(())
     }
 
     pub fn turn_mut(&mut self, id: Uuid) -> anyhow::Result<&mut Turn> {
@@ -562,6 +747,16 @@ impl Project {
 
     pub fn validate_selection(&self, selection: Selection) -> anyhow::Result<()> {
         match selection {
+            Selection::Caption { revision_id, start_frame, end_frame, caption_id } => {
+                let rev = self.revision(revision_id)?;
+                anyhow::ensure!(rev.captions.iter().any(|c| c.id == caption_id
+                    && (c.start_frame, c.end_frame) == (start_frame, end_frame)), "引用的字幕已变化，请重新选择");
+            }
+            Selection::Overlay { revision_id, start_frame, end_frame, overlay_id } => {
+                let rev = self.revision(revision_id)?;
+                anyhow::ensure!(rev.overlays.iter().any(|o| o.id == overlay_id
+                    && (o.start_frame, o.end_frame) == (start_frame, end_frame)), "引用的叠画已变化，请重新选择");
+            }
             Selection::Source { asset_id, start_frame, end_frame } => {
                 validate_range(start_frame, end_frame, self.asset(asset_id)?.frames)?;
             }
@@ -930,6 +1125,33 @@ pub enum Operation {
         #[serde(default)]
         clear_transition: bool,
     },
+    /// Insert a new source segment as a new main-track clip at an existing
+    /// timeline clip boundary (`0..=frames`), shifting later clips without
+    /// re-cutting any existing clip source range. Used by speech seam restore
+    /// (`restore_pause`) and manual insert/restore flows.
+    ///
+    /// `timeline_frame` is always in the **current working/result timeline
+    /// coordinates**: multiple `InsertSource` operations execute in order, so
+    /// each later operation sees the earlier insertions already applied (and
+    /// any preceding `RemoveRanges`/`Trim`/`Move` operations).
+    InsertSource {
+        asset_id: String,
+        in_frame: i64,
+        out_frame: i64,
+        timeline_frame: i64,
+        #[serde(default = "default_scale")]
+        scale: f32,
+        #[serde(default = "default_focus")]
+        focus_x: u8,
+        #[serde(default = "default_focus")]
+        focus_y: u8,
+        #[serde(default = "default_scale")]
+        speed: f32,
+        #[serde(default = "default_zero_db")]
+        gain_db: f32,
+        #[serde(default)]
+        transition_in: Option<Transition>,
+    },
 }
 
 #[derive(Clone)]
@@ -954,9 +1176,17 @@ fn working_index(working: &[WorkingClip], raw: &str) -> anyhow::Result<usize> {
 }
 
 pub fn plan(project: &Project, turn: &Turn, edit: Edit) -> anyhow::Result<Revision> {
+    plan_base(project, turn, edit, false)
+}
+
+// Automatic captions require the final clip mapping before we can check for a no-op.
+pub(crate) fn plan_base(project: &Project, turn: &Turn, edit: Edit, pending_captions: bool) -> anyhow::Result<Revision> {
     let expected = project.resolve_expected_revision(edit.expected_revision.as_deref())?;
     anyhow::ensure!(expected == project.current, "版本已变化，请读取当前时间线后重试");
-    if turn.revision.is_none() && let Some(Selection::Timeline { revision_id, .. }) = turn.selection {
+    if turn.revision.is_none()
+        && let Some(Selection::Timeline { revision_id, .. } | Selection::Caption { revision_id, .. }
+            | Selection::Overlay { revision_id, .. }) = turn.selection
+    {
         anyhow::ensure!(
             Some(revision_id) == project.current,
             "这条消息引用了历史版本。请先将该版本设为当前版本，再发出修改要求"
@@ -971,6 +1201,7 @@ pub fn plan(project: &Project, turn: &Turn, edit: Edit) -> anyhow::Result<Revisi
         .map(|c| WorkingClip { clip: c.clone(), origin: Some(c.id) })
         .collect();
     let mut split_map: Vec<(Uuid, Uuid)> = Vec::new();
+    let mut has_source_insertion = false;
 
     for operation in edit.operations {
         refresh_starts(&mut working);
@@ -1082,6 +1313,62 @@ pub fn plan(project: &Project, turn: &Turn, edit: Edit) -> anyhow::Result<Revisi
                 clip.gain_db = next_gain;
                 clip.transition_in = next_trans;
             }
+            Operation::InsertSource {
+                asset_id,
+                in_frame,
+                out_frame,
+                timeline_frame,
+                scale,
+                focus_x,
+                focus_y,
+                speed,
+                gain_db,
+                transition_in,
+            } => {
+                let resolved_asset = project.resolve_asset_id(&asset_id)?;
+                let source = project.asset(resolved_asset)?;
+                anyhow::ensure!(
+                    0 <= in_frame && in_frame < out_frame && out_frame <= source.frames,
+                    "素材入点或出点超出范围"
+                );
+                validate_clip_props(scale, focus_x, focus_y, speed, gain_db, transition_in, rate)?;
+                let total = working.last().map(|item| item.clip.end_frame()).unwrap_or(0);
+                anyhow::ensure!(
+                    (0..=total).contains(&timeline_frame),
+                    "插入点 {timeline_frame} 须在时间线范围 0..={total} 内"
+                );
+                let index = if working.is_empty() {
+                    anyhow::ensure!(timeline_frame == 0, "空时间线只能在帧 0 插入片段");
+                    0
+                } else if timeline_frame == total {
+                    working.len()
+                } else {
+                    working
+                        .iter()
+                        .position(|item| item.clip.start_frame == timeline_frame)
+                        .with_context(|| format!("插入点 {timeline_frame} 必须在主轨片段边界（0..{total}）"))?
+                };
+                working.insert(
+                    index,
+                    WorkingClip {
+                        clip: Clip {
+                            id: Uuid::new_v4(),
+                            asset_id: resolved_asset,
+                            in_frame,
+                            out_frame,
+                            start_frame: timeline_frame,
+                            scale,
+                            focus_x,
+                            focus_y,
+                            speed,
+                            gain_db,
+                            transition_in,
+                        },
+                        origin: None,
+                    },
+                );
+                has_source_insertion = true;
+            }
         }
     }
 
@@ -1121,7 +1408,12 @@ pub fn plan(project: &Project, turn: &Turn, edit: Edit) -> anyhow::Result<Revisi
         Some(mix_in) => mix_in.into_mix(project)?,
         None => {
             if clips != original {
-                previous_mix.follow_cut_multi(original, &clips, &split_map, rate, frames)
+                let base = if has_source_insertion {
+                    follow_music_insertion(&previous_mix, &projection, rate)
+                } else {
+                    previous_mix.clone()
+                };
+                base.follow_cut_multi(original, &clips, &split_map, rate, frames)
             } else {
                 previous_mix.clone()
             }
@@ -1147,7 +1439,13 @@ pub fn plan(project: &Project, turn: &Turn, edit: Edit) -> anyhow::Result<Revisi
             .collect::<anyhow::Result<Vec<_>>>()?,
         None => {
             if clips != original {
-                follow_overlays(project, &previous_overlays, &projection, frames)
+                follow_overlays_with_insertion(
+                    project,
+                    &previous_overlays,
+                    &projection,
+                    frames,
+                    has_source_insertion,
+                )
             } else {
                 clamp_overlays(&previous_overlays, frames)
             }
@@ -1164,7 +1462,12 @@ pub fn plan(project: &Project, turn: &Turn, edit: Edit) -> anyhow::Result<Revisi
         Some(list) => list,
         None => {
             if clips != original {
-                follow_captions(&previous_captions, &projection, frames)
+                follow_captions_with_insertion(
+                    &previous_captions,
+                    &projection,
+                    frames,
+                    has_source_insertion,
+                )
             } else {
                 clamp_captions(&previous_captions, frames)
             }
@@ -1181,7 +1484,7 @@ pub fn plan(project: &Project, turn: &Turn, edit: Edit) -> anyhow::Result<Revisi
         || overlays != previous_overlays
         || captions != previous_captions
         || prev_dims.is_some_and(|d| d != (width, height));
-    anyhow::ensure!(changed, "这批操作没有改变时间线");
+    anyhow::ensure!(changed || pending_captions, "这批操作没有改变时间线");
 
     let focus_frame = if clips != original {
         first_change(original, &clips, frames)
@@ -1249,31 +1552,96 @@ fn build_projection(before: &[Clip], after: &[WorkingClip]) -> Vec<SpanMap> {
     spans
 }
 
+/// Deterministic half-away-from-zero rounding of `offset * target_len / source_len`
+/// for non-negative offsets/lengths, matching `f64::round` for project frame
+/// ranges while keeping checked arithmetic for extreme coordinates.
+fn map_span_offset(offset: i64, source_len: i64, target_len: i64) -> Option<i64> {
+    if offset < 0 || source_len <= 0 || target_len <= 0 {
+        return None;
+    }
+    let numerator = i128::from(offset).checked_mul(i128::from(target_len))?;
+    let denominator = i128::from(source_len);
+    let mut quotient = numerator / denominator;
+    let remainder = numerator % denominator;
+    if remainder * 2 >= denominator {
+        quotient += 1;
+    }
+    i64::try_from(quotient).ok()
+}
+
 /// Project an interval `[start, end)` from the old timeline onto the new timeline,
 /// returning `(new_start, new_end, trimmed_front_old_frames)` when at least 1 frame survives.
-fn project_interval(start: i64, end: i64, spans: &[SpanMap], total: i64) -> Option<(i64, i64, i64)> {
+fn project_interval(
+    start: i64,
+    end: i64,
+    spans: &[SpanMap],
+    total: i64,
+    bridge_insertions: bool,
+) -> Option<(i64, i64, i64)> {
     if spans.is_empty() || start >= end || total <= 0 {
         return None;
     }
+    // Each piece is (new_start, new_end, trimmed_front_old_frames). Removal gaps
+    // collapse via result adjacency; only when this batch contains an actual
+    // `InsertSource` (`bridge_insertions`) do we also merge pieces whose parent
+    // spans are contiguous but result ranges are separated by the inserted clip,
+    // extending the interval across the insertion (matching T29
+    // SpeechTimelineProjection). Legacy Append+Move batches keep their pre-existing
+    // projection behavior instead of being treated as source insertions.
     let mut pieces: Vec<(i64, i64, i64)> = Vec::new();
-    for sp in spans {
+    let mut prev_overlap: Option<(usize, i64)> = None;
+    for (span_index, sp) in spans.iter().enumerate() {
         let ov_s = start.max(sp.b_start);
         let ov_e = end.min(sp.b_end);
         if ov_s >= ov_e {
             continue;
         }
-        let b_len = (sp.b_end - sp.b_start).max(1) as f64;
-        let a_len = (sp.a_end - sp.a_start) as f64;
-        let m_s = sp.a_start + (((ov_s - sp.b_start) as f64 * a_len) / b_len).round() as i64;
-        let m_e = (sp.a_start + (((ov_e - sp.b_start) as f64 * a_len) / b_len).round() as i64).max(m_s + 1);
+        let Some(b_len) = sp.b_end.checked_sub(sp.b_start).filter(|&len| len > 0) else {
+            continue;
+        };
+        let Some(a_len) = sp.a_end.checked_sub(sp.a_start).filter(|&len| len > 0) else {
+            continue;
+        };
+        let Some(m_s_offset) = ov_s
+            .checked_sub(sp.b_start)
+            .and_then(|offset| map_span_offset(offset, b_len, a_len))
+        else {
+            continue;
+        };
+        let Some(last_a_offset) = a_len.checked_sub(1) else {
+            continue;
+        };
+        let Some(m_s) = sp.a_start.checked_add(m_s_offset.min(last_a_offset)) else {
+            continue;
+        };
+        let Some(m_e_offset) = ov_e
+            .checked_sub(sp.b_start)
+            .and_then(|offset| map_span_offset(offset, b_len, a_len))
+        else {
+            continue;
+        };
+        let Some(a_end) = sp.a_start.checked_add(a_len) else {
+            continue;
+        };
+        let Some(min_m_e) = m_s.checked_add(1) else {
+            continue;
+        };
+        let Some(m_e) = sp.a_start.checked_add(m_e_offset).map(|end| end.min(a_end).max(min_m_e))
+        else {
+            continue;
+        };
         let front_trim = (ov_s - start).max(0);
+        let parent_contiguous = bridge_insertions
+            && prev_overlap
+                .is_some_and(|(prev_index, prev_end)| prev_index + 1 == span_index && ov_s <= prev_end);
         if let Some(last) = pieces.last_mut()
-            && m_s <= last.1 + 1
+            && (m_s <= last.1.saturating_add(1) || parent_contiguous)
         {
             last.1 = last.1.max(m_e);
         } else {
             pieces.push((m_s, m_e, front_trim));
         }
+        prev_overlap = Some((span_index, ov_e));
     }
     let (best_s, best_e, front_trim) = pieces.into_iter().max_by_key(|(s, e, _)| e - s)?;
     let clamped_s = best_s.clamp(0, total - 1);
@@ -1281,10 +1649,106 @@ fn project_interval(start: i64, end: i64, spans: &[SpanMap], total: i64) -> Opti
     (clamped_e > clamped_s).then_some((clamped_s, clamped_e, front_trim))
 }
 
-fn follow_captions(list: &[Caption], spans: &[SpanMap], total: i64) -> Vec<Caption> {
+/// Project a parent-timeline point through surviving spans using the same
+/// proportional mapping as `project_interval` (important for respeeded or
+/// partially trimmed clips whose old/new span lengths differ). The result is
+/// clamped to the span's `[a_start, a_end)` half-open range. Frames in removed
+/// gaps return `None`; a frame at an insertion seam maps after the inserted
+/// segment via the right-hand span.
+fn project_point(spans: &[SpanMap], parent_frame: i64) -> Option<i64> {
+    for sp in spans {
+        if sp.b_start <= parent_frame && parent_frame < sp.b_end {
+            let b_len = sp.b_end.checked_sub(sp.b_start)?;
+            let a_len = sp.a_end.checked_sub(sp.a_start)?;
+            if b_len <= 0 || a_len <= 0 {
+                continue;
+            }
+            let offset = parent_frame.checked_sub(sp.b_start)?;
+            let mapped_offset = map_span_offset(offset, b_len, a_len)?;
+            let clamped_offset = mapped_offset.min(a_len - 1).max(0);
+            let mapped = sp.a_start.checked_add(clamped_offset)?;
+            return (mapped >= 0).then_some(mapped);
+        }
+    }
+    None
+}
+
+fn is_effect_role(cue: &crate::audio::Cue) -> bool {
+    matches!(
+        serde_json::to_value(&cue.role),
+        Ok(serde_json::Value::String(role)) if role == "effect"
+    )
+}
+
+fn frame_at_ms(rate: Rate, at_ms: u32) -> Option<i64> {
+    if rate.num == 0 || rate.den == 0 {
+        return None;
+    }
+    let numerator = (2i128 * i128::from(at_ms) + 1) * i128::from(rate.num) - 1;
+    let denominator = 2000i128 * i128::from(rate.den);
+    i64::try_from(numerator / denominator).ok()
+}
+
+fn ms_at_frame(rate: Rate, frame: i64) -> Option<u32> {
+    if rate.num == 0 || rate.den == 0 || frame < 0 {
+        return None;
+    }
+    let n = i128::from(rate.num);
+    let value = (i128::from(frame) * 1000 * i128::from(rate.den) + n / 2) / n;
+    u32::try_from(value).ok()
+}
+
+/// Project a music/ambience anchor millisecond through the old→new span map,
+/// preserving the anchor's intra-frame millisecond remainder (same formula as
+/// `SpeechTimelineProjection::project_ms` and `audio/mix.rs`).
+fn project_cue_ms(at_ms: u32, spans: &[SpanMap], rate: Rate) -> Option<u32> {
+    let parent_frame = frame_at_ms(rate, at_ms)?;
+    let parent_ms = ms_at_frame(rate, parent_frame)?;
+    let remainder = at_ms.checked_sub(parent_ms)?;
+    let result_frame = project_point(spans, parent_frame)?;
+    let base = ms_at_frame(rate, result_frame)?;
+    let next = ms_at_frame(rate, result_frame.checked_add(1)?)?;
+    let upper = next.checked_sub(1)?;
+    let candidate = base.checked_add(remainder)?;
+    Some(candidate.min(upper))
+}
+
+/// Music/ambience cues keep their absolute anchors, so when a source clip is
+/// inserted they follow the old→new timeline mapping like captions/overlays.
+/// Effect cues are repositioned by source mapping in `Mix::follow_cut_multi`
+/// and are left untouched here. Anchors inside a removed gap are dropped.
+fn follow_music_insertion(mix: &Mix, spans: &[SpanMap], rate: Rate) -> Mix {
+    let mut next = mix.clone();
+    next.cues.retain_mut(|cue| {
+        if is_effect_role(cue) {
+            return true;
+        }
+        match project_cue_ms(cue.at_ms, spans, rate) {
+            Some(ms) => {
+                cue.at_ms = ms;
+                true
+            }
+            None => false,
+        }
+    });
+    next
+}
+
+fn follow_captions_with_insertion(
+    list: &[Caption],
+    spans: &[SpanMap],
+    total: i64,
+    bridge_insertions: bool,
+) -> Vec<Caption> {
     list.iter()
         .filter_map(|cap| {
-            let (ns, ne, _) = project_interval(cap.start_frame, cap.end_frame, spans, total)?;
+            let (ns, ne, _) = project_interval(
+                cap.start_frame,
+                cap.end_frame,
+                spans,
+                total,
+                bridge_insertions,
+            )?;
             let mut next = cap.clone();
             next.start_frame = ns;
             next.end_frame = ne;
@@ -1293,10 +1757,27 @@ fn follow_captions(list: &[Caption], spans: &[SpanMap], total: i64) -> Vec<Capti
         .collect()
 }
 
-fn follow_overlays(project: &Project, list: &[Overlay], spans: &[SpanMap], total: i64) -> Vec<Overlay> {
+#[cfg_attr(not(test), allow(dead_code))]
+fn follow_captions(list: &[Caption], spans: &[SpanMap], total: i64) -> Vec<Caption> {
+    follow_captions_with_insertion(list, spans, total, false)
+}
+
+fn follow_overlays_with_insertion(
+    project: &Project,
+    list: &[Overlay],
+    spans: &[SpanMap],
+    total: i64,
+    bridge_insertions: bool,
+) -> Vec<Overlay> {
     list.iter()
         .filter_map(|ov| {
-            let (ns, ne, front_trim) = project_interval(ov.start_frame, ov.end_frame, spans, total)?;
+            let (ns, ne, front_trim) = project_interval(
+                ov.start_frame,
+                ov.end_frame,
+                spans,
+                total,
+                bridge_insertions,
+            )?;
             let mut next = ov.clone();
             next.start_frame = ns;
             next.end_frame = ne;
@@ -1413,6 +1894,7 @@ fn apply_caption_ops(captions: &mut Vec<Caption>, ops: Vec<CaptionOp>) -> anyhow
         match op {
             CaptionOp::Add { start_frame, end_frame, text, style, position, color, size, highlight } => {
                 captions.push(Caption {
+                    transcript_asset: None,
                     id: Uuid::new_v4(),
                     start_frame,
                     end_frame,
@@ -1516,8 +1998,8 @@ fn clamp_overlays(list: &[Overlay], total: i64) -> Vec<Overlay> {
         .collect()
 }
 
-fn validate_captions(captions: &[Caption], total: i64) -> anyhow::Result<()> {
-    anyhow::ensure!(captions.len() <= MAX_CAPTIONS, "最多添加 {MAX_CAPTIONS} 条字幕");
+pub(crate) fn validate_captions(captions: &[Caption], total: i64) -> anyhow::Result<()> {
+    anyhow::ensure!(captions.len() <= MAX_CAPTIONS, "共 {} 条字幕，超过单版上限 {MAX_CAPTIONS} 条。请分段剪辑，当前版本未改变", captions.len());
     for (i, cap) in captions.iter().enumerate() {
         let trimmed = cap.text.trim();
         anyhow::ensure!(!trimmed.is_empty() && trimmed.chars().count() <= 160 && trimmed.lines().count() <= 3,
@@ -1549,9 +2031,11 @@ fn first_overlay_change(before: &[Overlay], after: &[Overlay]) -> i64 {
         .map(|o| o.start_frame).min().unwrap_or(0)
 }
 
-fn first_caption_change(before: &[Caption], after: &[Caption]) -> i64 {
-    after.iter().filter(|c| !before.contains(c))
-        .chain(before.iter().filter(|c| !after.contains(c)))
+pub(crate) fn first_caption_change(before: &[Caption], after: &[Caption]) -> i64 {
+    let old: HashMap<_, _> = before.iter().map(|c| (c.id, c)).collect();
+    let new: HashMap<_, _> = after.iter().map(|c| (c.id, c)).collect();
+    after.iter().filter(|c| old.get(&c.id) != Some(c))
+        .chain(before.iter().filter(|c| new.get(&c.id) != Some(c)))
         .map(|c| c.start_frame).min().unwrap_or(0)
 }
 
@@ -1714,11 +2198,12 @@ fn first_change(before: &[Clip], after: &[Clip], frames: i64) -> i64 {
 /// Detect quality issues deterministically (caption collisions, PiP covering bottom subtitles) at zero LLM cost.
 pub fn check_quality_warnings(revision: &Revision) -> Vec<String> {
     let mut warnings = Vec::new();
-    for i in 0..revision.captions.len() {
-        for j in (i + 1)..revision.captions.len() {
-            let a = &revision.captions[i];
-            let b = &revision.captions[j];
-            if a.position == b.position && a.start_frame < b.end_frame && b.start_frame < a.end_frame {
+    let mut timed: Vec<_> = revision.captions.iter().enumerate().collect();
+    timed.sort_by_key(|(_, c)| c.start_frame);
+    for (idx, &(i, a)) in timed.iter().enumerate() {
+        for &(j, b) in &timed[idx + 1..] {
+            if b.start_frame >= a.end_frame { break; }
+            if a.position == b.position {
                 warnings.push(format!(
                     "字幕 cap{} 与 cap{} 在帧 {}..{} 同一位置重叠",
                     i + 1, j + 1, a.start_frame.max(b.start_frame), a.end_frame.min(b.end_frame)
@@ -1805,19 +2290,19 @@ mod tests {
         let captions = vec![
             Caption {
                 id: Uuid::new_v4(), start_frame: 10, end_frame: 40, text: "开头".into(),
-                style: CaptionStyle::Subtitle, position: CaptionPosition::Bottom, color: CaptionColor::White, size: 100, highlight: None,
+                style: CaptionStyle::Subtitle, position: CaptionPosition::Bottom, color: CaptionColor::White, size: 100, highlight: None, transcript_asset: None,
             },
             Caption {
                 id: Uuid::new_v4(), start_frame: 60, end_frame: 90, text: "被删废话".into(),
-                style: CaptionStyle::Subtitle, position: CaptionPosition::Bottom, color: CaptionColor::White, size: 100, highlight: None,
+                style: CaptionStyle::Subtitle, position: CaptionPosition::Bottom, color: CaptionColor::White, size: 100, highlight: None, transcript_asset: None,
             },
             Caption {
                 id: Uuid::new_v4(), start_frame: 120, end_frame: 160, text: "中段".into(),
-                style: CaptionStyle::Subtitle, position: CaptionPosition::Bottom, color: CaptionColor::White, size: 100, highlight: None,
+                style: CaptionStyle::Subtitle, position: CaptionPosition::Bottom, color: CaptionColor::White, size: 100, highlight: None, transcript_asset: None,
             },
             Caption {
                 id: Uuid::new_v4(), start_frame: 240, end_frame: 280, text: "结尾".into(),
-                style: CaptionStyle::Subtitle, position: CaptionPosition::Bottom, color: CaptionColor::White, size: 100, highlight: None,
+                style: CaptionStyle::Subtitle, position: CaptionPosition::Bottom, color: CaptionColor::White, size: 100, highlight: None, transcript_asset: None,
             },
         ];
         let synced = follow_captions(&captions, &proj, total);
@@ -1844,5 +2329,110 @@ mod tests {
         pack_non_colliding_tracks(&mut overlays);
         assert_eq!(overlays[0].track, 1);
         assert_eq!(overlays[1].track, 2);
+    }
+
+    #[test]
+    fn source_insertion_spans_preserve_old_ranges_and_expand_crossing_intervals() {
+        let asset_id = Uuid::new_v4();
+        let original = [
+            mk_clip(asset_id, 0, 0, 60),
+            mk_clip(asset_id, 60, 72, 120),
+        ];
+        let mut working = mk_working(&original);
+        working.insert(
+            1,
+            WorkingClip {
+                clip: mk_clip(asset_id, 60, 60, 72),
+                origin: None,
+            },
+        );
+        let total = refresh_starts(&mut working);
+        assert_eq!(total, 120);
+        assert_eq!(working[0].clip.start_frame, 0);
+        assert_eq!(working[1].clip.start_frame, 60);
+        assert_eq!(working[2].clip.start_frame, 72);
+        // Existing clips keep their source ranges; only inserted clip has no origin.
+        assert_eq!((working[0].clip.in_frame, working[0].clip.out_frame), (0, 60));
+        assert_eq!((working[2].clip.in_frame, working[2].clip.out_frame), (72, 120));
+        assert!(working[1].origin.is_none());
+
+        let spans = build_projection(&original, &working);
+        assert_eq!(spans.len(), 2);
+        // Old->new forward spans (b = old timeline, a = new timeline).
+        assert_eq!(
+            (spans[0].b_start, spans[0].b_end, spans[0].a_start, spans[0].a_end),
+            (0, 60, 0, 60)
+        );
+        assert_eq!(
+            (spans[1].b_start, spans[1].b_end, spans[1].a_start, spans[1].a_end),
+            (60, 108, 72, 120)
+        );
+        // Reverse containment: each surviving new range maps back to its old span.
+        for span in &spans {
+            for old_frame in [span.b_start, span.b_end - 1] {
+                let new_frame = project_point(&spans, old_frame).expect("surviving frame maps");
+                assert!((span.a_start..span.a_end).contains(&new_frame));
+                let back = span.b_start + (new_frame - span.a_start);
+                assert_eq!(back, old_frame);
+            }
+        }
+        assert_eq!(project_point(&spans, 60), Some(72), "seam maps after insertion");
+
+        // Intervals ending before / starting at / crossing the insertion seam.
+        // With an explicit InsertSource, parent-contiguous spans bridge the gap.
+        assert_eq!(project_interval(50, 60, &spans, total, true), Some((50, 60, 0)));
+        assert_eq!(project_interval(60, 70, &spans, total, true), Some((72, 82, 0)));
+        assert_eq!(project_interval(50, 70, &spans, total, true), Some((50, 82, 0)));
+        assert_eq!(project_interval(10, 20, &spans, total, true), Some((10, 20, 0)));
+        assert_eq!(project_interval(70, 80, &spans, total, true), Some((82, 92, 0)));
+        // Without InsertSource (legacy Append+Move gap), the old largest-piece
+        // selection is preserved rather than expanding across the gap.
+        assert_eq!(project_interval(50, 70, &spans, total, false), Some((72, 82, 10)));
+    }
+
+    #[test]
+    fn project_point_ratio_mapping_clamps_and_handles_invalid_extreme_spans() {
+        // Unequal old/new span lengths (respeeded clip): proportional mapping
+        // with half-away-from-zero rounding, matching project_interval.
+        let spans = vec![
+            SpanMap { b_start: 0, b_end: 100, a_start: 0, a_end: 50 },
+            SpanMap { b_start: 100, b_end: 110, a_start: 60, a_end: 61 },
+        ];
+        assert_eq!(project_point(&spans, 0), Some(0));
+        assert_eq!(project_point(&spans, 1), Some(1), "0.5 rounds away from zero");
+        assert_eq!(project_point(&spans, 80), Some(40));
+        assert_eq!(project_point(&spans, 99), Some(49), "clamped to a_end - 1");
+        assert_eq!(project_point(&spans, 109), Some(60), "10:1 span clamps inside a_end");
+        assert_eq!(project_point(&spans, 100), Some(60), "seam maps via right span");
+        assert_eq!(project_point(&spans, 110), None);
+
+        // Invalid zero-length/negative spans are skipped safely; arithmetic overflow
+        // never wraps or leaks outside the result span.
+        let invalid = vec![
+            SpanMap { b_start: 0, b_end: 0, a_start: 0, a_end: 10 },
+            SpanMap { b_start: 0, b_end: 10, a_start: 5, a_end: 5 },
+            SpanMap { b_start: 0, b_end: 10, a_start: -5, a_end: -1 },
+        ];
+        assert_eq!(project_point(&invalid, 0), None);
+        let extreme = vec![SpanMap {
+            b_start: 0,
+            b_end: 2,
+            a_start: i64::MAX - 1,
+            a_end: i64::MAX,
+        }];
+        assert_eq!(project_point(&extreme, 1), Some(i64::MAX - 1));
+        assert_eq!(project_point(&extreme, 2), None);
+        assert_eq!(map_span_offset(-1, 10, 10), None);
+        assert_eq!(map_span_offset(0, 0, 10), None);
+        assert_eq!(map_span_offset(0, 10, 0), None);
+        assert_eq!(map_span_offset(i64::MAX, i64::MAX, i64::MAX), Some(i64::MAX));
+
+        // Invalid spans are skipped in project_interval while valid later spans
+        // still project; a ratio-mapped interval stays inside the target span.
+        let mixed = vec![
+            SpanMap { b_start: 0, b_end: 10, a_start: 5, a_end: 5 },
+            SpanMap { b_start: 0, b_end: 100, a_start: 0, a_end: 50 },
+        ];
+        assert_eq!(project_interval(80, 90, &mixed, 50, true), Some((40, 45, 0)));
     }
 }

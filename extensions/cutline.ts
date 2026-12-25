@@ -255,6 +255,7 @@ export default function (pi: ExtensionAPI) {
 				pad_ms: Type.Optional(frame()),
 			}, { additionalProperties: false })),
 			auto_captions: Type.Optional(Type.Object({
+				mode: Type.Optional(StringEnum(["merge", "replace", "rebuild"] as const, { description: "Default merge fills gaps. Replace refreshes generated captions. Rebuild replaces all captions of that style." })),
 				max_chars: Type.Optional(Type.Integer({ minimum: 6, maximum: 60 })),
 				style: Type.Optional(StringEnum(["subtitle", "title", "callout"] as const)),
 				position: Type.Optional(StringEnum(["top", "center", "bottom"] as const)),

@@ -1,6 +1,7 @@
 //! Covers are independent, editable stills. A design always points at an immutable
 //! video frame or a local image, never at a flattened copy of the previous cover.
 mod layout;
+pub(crate) use layout::{encode_strip, render_card};
 pub use layout::{RenderedCaption, compose_storyboard, render_caption_png};
 
 use std::{fs, io::Cursor, sync::Arc};
@@ -22,6 +23,8 @@ pub struct Artwork {
     pub model: Option<String>,
     pub width: u32,
     pub height: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_rel: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -222,12 +225,18 @@ pub fn check_capacity(project: &Project) -> anyhow::Result<()> {
 pub async fn add_artwork(
     workspace: &Workspace, data: Vec<u8>, name: String, model: Option<String>,
 ) -> anyhow::Result<Artwork> {
+    add_artwork_with_rel(workspace, data, name, model, None).await
+}
+
+pub async fn add_artwork_with_rel(
+    workspace: &Workspace, data: Vec<u8>, name: String, model: Option<String>, workspace_rel: Option<String>,
+) -> anyhow::Result<Artwork> {
     anyhow::ensure!(data.len() <= IMAGE_LIMIT, "底图不能超过 16 MiB");
     let (bytes, width, height) = tokio::task::spawn_blocking(move || {
         let image = decode(data)?;
         Ok::<_, anyhow::Error>((jpeg(&image, 96)?, image.width(), image.height()))
     }).await??;
-    let item = Artwork { id: Uuid::new_v4(), name, model, width, height };
+    let item = Artwork { id: Uuid::new_v4(), name, model, width, height, workspace_rel };
     publish(workspace, "artwork", item.id, bytes, |project| project.artwork.push(item.clone())).await?;
     Ok(item)
 }

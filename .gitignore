@@ -4,3 +4,5 @@
 /web/dist/
 /web/node_modules/
 /.env
+.DS_Store
+._*

@@ -1,0 +1,124 @@
+{
+  "schema_version": 1,
+  "sequence": {
+    "width": 1920,
+    "height": 1080,
+    "fps_num": 25,
+    "fps_den": 1,
+    "sample_rate": 48000,
+    "channels": 2,
+    "frames": 1875
+  },
+  "assets": [
+    {
+      "id": "A",
+      "kind": "video",
+      "duration_frames": 1500,
+      "has_audio": true,
+      "description": "主讲素材 A，1500 帧并带原声"
+    },
+    {
+      "id": "B",
+      "kind": "video",
+      "duration_frames": 1500,
+      "has_audio": true,
+      "description": "补充素材 B，1500 帧并带原声"
+    },
+    {
+      "id": "M",
+      "kind": "audio",
+      "duration_frames": 1500,
+      "has_audio": true,
+      "description": "已获授权的独立音乐，长度不少于 1500 帧"
+    }
+  ],
+  "clips": [
+    {
+      "id": "c1",
+      "asset_id": "A",
+      "source": [50, 550],
+      "timeline": [0, 500],
+      "linked_audio": true
+    },
+    {
+      "id": "c2",
+      "asset_id": "B",
+      "source": [100, 475],
+      "timeline": [500, 875],
+      "linked_audio": true
+    },
+    {
+      "id": "c3",
+      "asset_id": "A",
+      "source": [650, 1150],
+      "timeline": [875, 1375],
+      "linked_audio": true
+    },
+    {
+      "id": "c4",
+      "asset_id": "B",
+      "source": [600, 1100],
+      "timeline": [1375, 1875],
+      "linked_audio": true
+    }
+  ],
+  "overlays": [
+    {
+      "id": "ov1",
+      "asset_id": "B",
+      "source": [1125, 1275],
+      "timeline": [800, 950],
+      "track": 2,
+      "muted": true,
+      "mode": "picture_in_picture"
+    }
+  ],
+  "captions": [
+    {
+      "id": "cap1",
+      "timeline": [100, 175],
+      "text": "今天讲三个问题",
+      "editable": true
+    },
+    {
+      "id": "cap2",
+      "timeline": [850, 925],
+      "text": "打开设置，选择导出",
+      "editable": true
+    }
+  ],
+  "audio": [
+    {
+      "id": "music1",
+      "asset_id": "M",
+      "source": [0, 1500],
+      "timeline": [250, 1750],
+      "gain_db": -12,
+      "independent": true,
+      "role": "music"
+    }
+  ],
+  "markers": [
+    {
+      "id": "m1",
+      "frame": 25,
+      "asset_id": "A",
+      "source_frame": 75,
+      "sample": 48000
+    },
+    {
+      "id": "m2",
+      "frame": 1000,
+      "asset_id": "A",
+      "source_frame": 775,
+      "sample": 1920000
+    },
+    {
+      "id": "m3",
+      "frame": 1850,
+      "asset_id": "B",
+      "source_frame": 1075,
+      "sample": 3552000
+    }
+  ]
+}

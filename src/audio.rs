@@ -22,6 +22,8 @@ pub struct Sound {
     pub credit: Option<catalog::Credit>,
     pub synth: Option<Synth>,
     pub analysis: Analysis,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_rel: Option<String>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -100,6 +102,7 @@ pub struct Input {
     pub bytes: Vec<u8>,
     pub credit: Option<catalog::Credit>,
     pub synth: Option<Synth>,
+    pub workspace_rel: Option<String>,
 }
 
 // A candidate goes through the same decoder as a committed sound. Dropping the
@@ -137,7 +140,15 @@ pub async fn import(
     let (file, length) = prepare(engines, workspace, &input, false).await?;
     let mut analysis = analyze(engines, &file, 0, MAX_MS).await?;
     analysis.duration_ms = length;
-    let sound = Sound { id: Uuid::new_v4(), name: input.name, turn_id, credit: input.credit, synth: input.synth, analysis };
+    let sound = Sound {
+        id: Uuid::new_v4(),
+        name: input.name,
+        turn_id,
+        credit: input.credit,
+        synth: input.synth,
+        analysis,
+        workspace_rel: input.workspace_rel,
+    };
     let path = workspace.sound_path(sound.id);
     let mut installed = false;
     workspace.update(|project| {
@@ -214,7 +225,7 @@ impl Synth {
         }
         let peak = audio.iter().map(|x| x.abs()).fold(0.94f32, f32::max);
         let bytes = audio.into_iter().flat_map(|x| (x * 0.94 / peak).to_le_bytes()).collect();
-        Ok(Input { name: self.name.clone(), bytes, credit: None, synth: Some(self) })
+        Ok(Input { name: self.name.clone(), bytes, credit: None, synth: Some(self), workspace_rel: None })
     }
 }
 
@@ -229,3 +240,5 @@ pub fn credits(project: &Project, mix: &Mix) -> String {
     }
     result
 }
+
+pub mod windows;

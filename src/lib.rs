@@ -1,27 +1,68 @@
 pub mod agent;
 pub mod api;
+pub mod application;
 pub mod audio;
 pub mod cli;
 pub mod cover;
+pub mod export;
 pub mod filmcraft;
 pub mod media;
+pub mod mcp;
 pub mod pi;
 pub mod platform;
+pub mod preview_tasks;
 pub mod process;
 pub mod project;
 pub mod render;
+pub mod review;
+pub mod session;
+pub mod speech;
 pub mod store;
+mod subtitles;
 pub mod time;
 pub mod transcribe;
+pub mod visual_index;
+pub mod workspace_sync;
 
-use std::{future::Future, net::Ipv4Addr, path::PathBuf, sync::Arc};
+use std::{
+    future::Future,
+    net::Ipv4Addr,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 use tokio::task::JoinHandle;
+use uuid::Uuid;
 
 pub struct RunningServer {
     pub port: u16,
     pub url: String,
     pub app: Arc<api::App>,
+}
+
+impl RunningServer {
+    /// Open or create a project bound to `folder` and automatically index its workspace files.
+    pub async fn bind_startup_workspace(&self, folder: &Path) -> anyhow::Result<Uuid> {
+        let valid = workspace_sync::validate_workspace_dir(folder, self.app.store.data_dir())?;
+        let ws = if let Some(existing) = self.app.store.find_by_workspace_dir(&valid).await {
+            existing
+        } else {
+            let title = valid
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(|s| s.chars().filter(|c| !c.is_control()).take(64).collect::<String>())
+                .unwrap_or_default();
+            let created = self.app.store.create(title).await?;
+            self.app
+                .store
+                .get(created.id)
+                .await
+                .ok_or_else(|| anyhow::anyhow!("创建工作区项目失败"))?
+        };
+        let _guard = ws.acquire()?;
+        workspace_sync::sync_workspace_locked(&self.app.engines, &ws, self.app.store.data_dir(), Some(valid)).await?;
+        Ok(ws.snapshot().await.id)
+    }
 }
 
 /// Start the local Cutline HTTP/SSE service on `127.0.0.1:<port>`.

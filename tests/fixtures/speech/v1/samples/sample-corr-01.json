@@ -1,0 +1,100 @@
+{
+  "schema_version": 1,
+  "id": "ann-corr-01",
+  "asset_code": "sample-corr-01",
+  "tag": "correction",
+  "language": "zh-CN",
+  "source_type": "synthetic_example_no_audio",
+  "split": "example",
+  "speaker_id_group": "anon-speaker-group-corr-01",
+  "source_group": "synthetic-source-corr-01",
+  "transcript_version": "synthetic-zh-corr-v1",
+  "duration_frames": 90,
+  "timebase": {
+    "fps_num": 25,
+    "fps_den": 1,
+    "unit": "frame",
+    "interval": "[start,end)"
+  },
+  "text": "原价是三百五……不对，是三百五十元。",
+  "words": [
+    { "id": "w01", "text": "原价", "start_frame": 8, "end_frame": 14 },
+    { "id": "w02", "text": "是", "start_frame": 14, "end_frame": 18 },
+    { "id": "w03", "text": "三百五", "start_frame": 18, "end_frame": 30 },
+    { "id": "w04", "text": "不对", "start_frame": 44, "end_frame": 52 },
+    { "id": "w05", "text": "是", "start_frame": 52, "end_frame": 56 },
+    { "id": "w06", "text": "三百五十", "start_frame": 56, "end_frame": 70 },
+    { "id": "w07", "text": "元", "start_frame": 70, "end_frame": 74 }
+  ],
+  "protected": [
+    {
+      "id": "p-corr-01",
+      "kind": "correction_marker",
+      "quote": "不对",
+      "char_range": [8, 10],
+      "word_ids": ["w04"],
+      "frame_range": [44, 52],
+      "confidence": 0.95,
+      "reason": "纠错关系标记“不对”，删除后旧金额与修正金额的关系不完整。",
+      "deletion_policy": "forbid"
+    },
+    {
+      "id": "p-corr-02",
+      "kind": "corrected_amount",
+      "quote": "三百五十元",
+      "char_range": [12, 17],
+      "word_ids": ["w06", "w07"],
+      "frame_range": [56, 74],
+      "confidence": 0.97,
+      "reason": "修正后的最终金额与单位，必须整体保留，不得与旧金额混淆。",
+      "deletion_policy": "forbid"
+    }
+  ],
+  "deletable_ranges": [
+    {
+      "id": "d-corr-01",
+      "quote": "原价是三百五……",
+      "char_range": [0, 8],
+      "word_ids": ["w01", "w02", "w03"],
+      "frame_range": [8, 30],
+      "decision": "conditional_allow",
+      "reason": "前段旧金额与纠错前缀为可删候选；只有确认删除后保留“不对，是三百五十元”或经人工确认语义完整时才可删，不得连带删除修正后金额。"
+    }
+  ],
+  "cut_windows": [
+    {
+      "id": "cw-corr-01",
+      "start_frame": 32,
+      "end_frame": 42,
+      "fps_num": 25,
+      "fps_den": 1,
+      "unit": "frame",
+      "interval": "[start,end)",
+      "kind": "deletion_join",
+      "boundary": "word_boundary",
+      "between_word_ids": ["w03", "w04"],
+      "related_deletion": "d-corr-01",
+      "note": "旧段“三百五”结束帧 30 与“不对”开始帧 44 之间的安全窗口；删旧段时不得切入“不对”或修正后金额。"
+    }
+  ],
+  "visual_dependencies": [],
+  "disputes": [
+    {
+      "id": "q-corr-01",
+      "category": "human_review",
+      "reason": "修正边界需人工确认：旧金额段是否删除、删除后接“不对，是三百五十元”是否完整存在歧义；低置信时保留原貌，禁止误删修正词或修正后金额。",
+      "severity": "high",
+      "requires_human_review": true,
+      "word_ids": ["w03", "w04", "w06", "w07"]
+    }
+  ],
+  "annotator": {
+    "annotator_id": "anon-annotator-02",
+    "annotation_version": "t11a-v1",
+    "annotated_at": "2026-12-25",
+    "independent_judgment": true,
+    "method": "synthetic_example_authored"
+  },
+  "notes": "合成示例，不含真实人声或音频文件；用于固定纠错关系、旧段可删候选与修正后金额保护。",
+  "confidence": 0.84
+}

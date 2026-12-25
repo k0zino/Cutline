@@ -1,0 +1,39 @@
+#!/bin/sh
+# Locate the Cutline binary for the Codex plugin MCP server.
+# Resolution order: CUTLINE_BIN, PATH, repository target/debug/cutline,
+# repository target/release/cutline. No user-specific path is hard-coded.
+set -eu
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+plugin_dir=$(CDPATH= cd -- "$script_dir/.." && pwd)
+repo_root=$(CDPATH= cd -- "$plugin_dir/../../../.." 2>/dev/null && pwd || true)
+
+used_repo_binary=0
+if [ -n "${CUTLINE_BIN:-}" ]; then
+    cutline_bin=$CUTLINE_BIN
+elif command -v cutline >/dev/null 2>&1; then
+    cutline_bin=$(command -v cutline)
+elif [ -n "$repo_root" ] && [ -x "$repo_root/target/debug/cutline" ]; then
+    cutline_bin="$repo_root/target/debug/cutline"
+    used_repo_binary=1
+elif [ -n "$repo_root" ] && [ -x "$repo_root/target/release/cutline" ]; then
+    cutline_bin="$repo_root/target/release/cutline"
+    used_repo_binary=1
+else
+    echo "cutline-mcp: 找不到 cutline 可执行文件。安装态（CODEX_HOME 缓存）不会回退仓库 target；请设置 CUTLINE_BIN=/abs/path/to/cutline 或将 cutline 加入 PATH（本地仓库开发可运行 cargo build --locked）。" >&2
+    exit 127
+fi
+
+if [ ! -x "$cutline_bin" ]; then
+    echo "cutline-mcp: cutline 可执行文件不可用: $cutline_bin" >&2
+    exit 127
+fi
+
+if [ "$used_repo_binary" -eq 1 ] && [ -f "$repo_root/Cargo.toml" ]; then
+    cd "$repo_root"
+fi
+
+if [ "$#" -eq 0 ]; then
+    set -- mcp serve
+fi
+exec "$cutline_bin" "$@"

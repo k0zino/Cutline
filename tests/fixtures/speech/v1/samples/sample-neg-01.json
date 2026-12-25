@@ -1,0 +1,126 @@
+{
+  "schema_version": 1,
+  "id": "ann-neg-01",
+  "asset_code": "sample-neg-01",
+  "tag": "negation",
+  "language": "zh-CN",
+  "source_type": "synthetic_example_no_audio",
+  "split": "example",
+  "speaker_id_group": "anon-speaker-group-neg-01",
+  "source_group": "synthetic-source-neg-01",
+  "transcript_version": "synthetic-zh-neg-v1",
+  "duration_frames": 96,
+  "timebase": {
+    "fps_num": 25,
+    "fps_den": 1,
+    "unit": "frame",
+    "interval": "[start,end)"
+  },
+  "text": "不是三百元，呃，是不含运费的三百元。",
+  "words": [
+    { "id": "w01", "text": "不是", "start_frame": 10, "end_frame": 16 },
+    { "id": "w02", "text": "三百", "start_frame": 16, "end_frame": 25 },
+    { "id": "w03", "text": "元", "start_frame": 25, "end_frame": 29 },
+    { "id": "w04", "text": "呃", "start_frame": 32, "end_frame": 37 },
+    { "id": "w05", "text": "是", "start_frame": 42, "end_frame": 46 },
+    { "id": "w06", "text": "不", "start_frame": 46, "end_frame": 50 },
+    { "id": "w07", "text": "含", "start_frame": 50, "end_frame": 54 },
+    { "id": "w08", "text": "运费", "start_frame": 54, "end_frame": 64 },
+    { "id": "w09", "text": "的", "start_frame": 64, "end_frame": 68 },
+    { "id": "w10", "text": "三百", "start_frame": 68, "end_frame": 77 },
+    { "id": "w11", "text": "元", "start_frame": 77, "end_frame": 81 }
+  ],
+  "protected": [
+    {
+      "id": "p-neg-01",
+      "kind": "negation",
+      "quote": "不是",
+      "char_range": [0, 2],
+      "word_ids": ["w01"],
+      "frame_range": [10, 16],
+      "confidence": 0.98,
+      "reason": "句首否定词；误删会把它变成肯定金额“三百元”，语义反转。",
+      "deletion_policy": "forbid"
+    },
+    {
+      "id": "p-neg-02",
+      "kind": "number",
+      "quote": "三百元",
+      "char_range": [2, 5],
+      "word_ids": ["w02", "w03"],
+      "frame_range": [16, 29],
+      "confidence": 0.97,
+      "reason": "被否定的金额与单位，必须和前面的“不是”一起保护。",
+      "deletion_policy": "forbid"
+    },
+    {
+      "id": "p-neg-03",
+      "kind": "negation",
+      "quote": "不含",
+      "char_range": [9, 11],
+      "word_ids": ["w06", "w07"],
+      "frame_range": [46, 54],
+      "confidence": 0.96,
+      "reason": "运费修饰的否定词“不”；删去会变成“含运费的三百元”，价格含义反转。",
+      "deletion_policy": "forbid"
+    },
+    {
+      "id": "p-neg-04",
+      "kind": "number",
+      "quote": "三百元",
+      "char_range": [14, 17],
+      "word_ids": ["w10", "w11"],
+      "frame_range": [68, 81],
+      "confidence": 0.97,
+      "reason": "修正后的最终金额与单位，和“不含运费”同属必须保留的结论。",
+      "deletion_policy": "forbid"
+    }
+  ],
+  "deletable_ranges": [
+    {
+      "id": "d-neg-01",
+      "quote": "呃",
+      "char_range": [6, 7],
+      "word_ids": ["w04"],
+      "frame_range": [32, 37],
+      "decision": "allow",
+      "reason": "句中犹豫填充词，删除后保留“不是三百元，是不含运费的三百元”语义完整。"
+    }
+  ],
+  "cut_windows": [
+    {
+      "id": "cw-neg-01",
+      "start_frame": 29,
+      "end_frame": 42,
+      "fps_num": 25,
+      "fps_den": 1,
+      "unit": "frame",
+      "interval": "[start,end)",
+      "kind": "deletion_join",
+      "boundary": "word_boundary",
+      "between_word_ids": ["w03", "w05"],
+      "related_deletion": "d-neg-01",
+      "note": "删除“呃”后，接缝只允许落在“元”结束帧 29 到“是”开始帧 42 之间的词边界安全窗口。"
+    }
+  ],
+  "visual_dependencies": [],
+  "disputes": [
+    {
+      "id": "q-neg-01",
+      "category": "human_review",
+      "reason": "需人工确认“不含运费”作为整体否定修饰被保留；自动检测可能只保护数字而漏掉否定词，低置信时保留原句。",
+      "severity": "high",
+      "requires_human_review": true,
+      "word_ids": ["w06", "w07", "w10", "w11"]
+    }
+  ],
+  "annotator": {
+    "annotator_id": "anon-annotator-01",
+    "annotation_version": "t11a-v1",
+    "annotated_at": "2026-12-25",
+    "independent_judgment": true,
+    "method": "synthetic_example_authored"
+  },
+  "notes": "合成示例，不含真实人声或音频文件；用于固定否定保护标注项与词边界剪点窗口。",
+  "confidence": 0.9
+}

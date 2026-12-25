@@ -12,6 +12,10 @@ async fn main() -> anyhow::Result<()> {
     }
     let desktop = args.iter().any(|arg| arg == "--desktop");
     let open = args.iter().any(|arg| arg == "--open");
+    let startup_folder = args
+        .iter()
+        .find(|arg| !arg.starts_with('-'))
+        .map(|raw| cutline::workspace_sync::expand_user_path(raw));
     let port = if desktop {
         0
     } else {
@@ -31,9 +35,18 @@ async fn main() -> anyhow::Result<()> {
             }
         });
     let (server, handle) = cutline::start_server(data, port, shutdown(desktop)).await?;
+    let launch_url = if let Some(folder) = &startup_folder {
+        let pid = server
+            .bind_startup_workspace(folder)
+            .await
+            .with_context(|| format!("无法加载工作区目录：{}", folder.display()))?;
+        format!("{}/?project={pid}", server.url)
+    } else {
+        server.url.clone()
+    };
     println!("Cutline: {}", server.url);
     if open && !desktop {
-        cutline::platform::open_browser(&server.url);
+        cutline::platform::open_browser(&launch_url);
     }
     handle.await??;
     Ok(())

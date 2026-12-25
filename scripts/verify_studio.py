@@ -522,6 +522,44 @@ def main():
                 ET.fromstring(xml_mt_str)
                 assert 'lane="1"' in xml_mt_str and 'lane="2"' in xml_mt_str and 'lane="3"' in xml_mt_str, xml_mt_str
 
+                # Verify Codex-style Workspace Folder binding, directory listing, zero-copy MP4 + MKV/image/doc auto-scan & incremental sync!
+                ws_folder = work / "vlog_workspace"
+                (ws_folder / "broll").mkdir(parents=True)
+                (ws_folder / "01_main.mp4").write_bytes(clip1_base.read_bytes())
+                (ws_folder / "broll" / "02_obs.mkv").write_bytes(clip2_mkv.read_bytes())
+                (ws_folder / "logo.png").write_bytes(badge_png.read_bytes())
+                (ws_folder / "script.md").write_text("# 拍摄脚本\n第一段开场，第二段展示多轨。")
+
+                fs_list, _ = req(origin, "/api/fs/list", {"path": str(work)})
+                assert any(d["name"] == "vlog_workspace" for d in fs_list["dirs"]), fs_list
+                fs_inner, _ = req(origin, "/api/fs/list", {"path": str(ws_folder)})
+                assert fs_inner["counts"]["videos"] == 1 and fs_inner["counts"]["images"] == 1 and fs_inner["counts"]["docs"] == 1, fs_inner
+
+                ws_proj, _ = req(origin, "/api/projects", {}, expected=201)
+                ws_url = f"/api/projects/{ws_proj['id']}"
+                bound, _ = req(origin, f"{ws_url}/workspace", {"action": "bind", "path": str(ws_folder)})
+                assert bound["summary"]["added_videos"] == 2 and bound["summary"]["added_images"] == 1 and bound["summary"]["total_docs"] == 1, bound["summary"]
+                bp = bound["project"]
+                assert bp["name"] == "vlog_workspace", bp["name"]
+                assert len(bp["assets"]) == 2 and len(bp["artwork"]) == 1 and bp["workspace_files"] == ["script.md"], bp
+                # Clean MP4 must be zero-copy external_path pointing straight to workspace file!
+                a0 = next(a for a in bp["assets"] if "01_main.mp4" in a["name"])
+                assert a0.get("external_path", "").endswith("01_main.mp4"), a0
+                # Stream the zero-copy video over HTTP to prove /source serves external_path seamlessly!
+                streamed_bytes, _ = req(origin, f"{ws_url}/assets/{a0['id']}/source")
+                assert len(streamed_bytes) == clip1_base.stat().st_size
+
+                # Drop a new WAV sound into the workspace folder and verify incremental sync imports ONLY the new file!
+                extra_wav = ws_folder / "bgm.wav"
+                subprocess.run([
+                    FFMPEG, "-v", "error", "-nostdin", "-y",
+                    "-f", "lavfi", "-i", "sine=frequency=330:sample_rate=48000:duration=1.2",
+                    str(extra_wav),
+                ], check=True)
+                resynced, _ = req(origin, f"{ws_url}/workspace", {"action": "sync"})
+                assert resynced["summary"]["added_videos"] == 0 and resynced["summary"]["added_sounds"] == 1, resynced["summary"]
+                assert len(resynced["project"]["sounds"]) == 1, resynced["project"]["sounds"]
+
                 print(
                     "Cutline Studio multi-track E2E passed (zero FilmCraft): "
                     "rotated MKV auto-normalization (180x320), view_storyboard, transcribe_audio + cache, "

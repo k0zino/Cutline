@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useRef, useState, type DragEvent, type FormEvent } from "react";
 import { createRoot } from "react-dom/client";
 import * as Tooltip from "@radix-ui/react-tooltip";
-import { fcpxmlPath, moviePath, projectEntry, projectPath, request, srtPath, type Design, type EditAction, type Entry, type Health, type LibraryTab, type Mix, type Project, type Revision, type Selection, type UpdateProject } from "./api";
+import { fcpxmlPath, folderBasename, moviePath, projectEntry, projectPath, request, srtPath, type Design, type EditAction, type Entry, type Health, type LibraryTab, type Mix, type Project, type Revision, type Selection, type Turn, type UpdateProject, type WorkspaceSyncResponse } from "./api";
 import { newDesign } from "./CoverEditor";
 import { Conversation, selectionLabel } from "./Conversation";
 import { Icon, IconButton } from "./Icon";
@@ -24,6 +24,7 @@ function App() {
   const [project, setProject] = useState<Project | null>(null);
   const [opening, setOpening] = useState(true);
   const [writing, setWriting] = useState(false);
+  const [syncNotice, setSyncNotice] = useState<WorkspaceSyncResponse["summary"]>(null);
   const [importing, setImporting] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [error, setError] = useState("");
@@ -68,7 +69,15 @@ function App() {
     setPreviewTab("assets");
   }
 
+  function showScanIssues(next: Project) {
+    setSyncNotice(next.workspace_issues?.length && next.workspace_dir ? {
+      workspace_dir: next.workspace_dir, added_videos: 0, added_images: 0, added_sounds: 0,
+      total_docs: next.workspace_files?.length ?? 0, skipped_errors: next.workspace_issues,
+    } : null);
+  }
+
   function enter(next: Project) {
+    showScanIssues(next);
     setProject(next);
     setDraft(window.sessionStorage.getItem(`cutline-draft-${next.id}`) ?? "");
     setRedo([]);
@@ -149,7 +158,15 @@ function App() {
     const path = projectPath(id);
     let closed = false;
     let fallbackTimer: number | undefined;
-    const source = new EventSource(`${path}/events`);
+    const source = new EventSource(`${path}/events?delta=true`);
+    source.addEventListener("turn", event => {
+      if (closed) return;
+      const turn = JSON.parse(event.data) as Turn;
+      setProject(previous => {
+        if (previous?.id !== id || previous.turns.at(-1)?.id !== turn.id) return previous;
+        return { ...previous, turns: [...previous.turns.slice(0, -1), turn] };
+      });
+    });
     source.onmessage = (event) => {
       if (closed) return;
       try {
@@ -166,7 +183,7 @@ function App() {
         if (closed) return;
         try {
           const next = await request<Project>(path);
-          if (!closed) setProject((previous) => previous?.id === id ? next : previous);
+          if (!closed && source.readyState !== EventSource.OPEN) setProject((previous) => previous?.id === id ? next : previous);
         } catch {
           // EventSource reconnects automatically.
         }
@@ -224,6 +241,35 @@ function App() {
       setError(message(reason));
     } finally {
       setOpening(false);
+    }
+  }
+
+  function handleWorkspaceUpdated({ project: next, summary }: WorkspaceSyncResponse) {
+    setProject(next);
+    setSyncNotice(summary);
+    if (!summary || (project?.assets.length && !summary.added_videos)) return;
+    if (next.assets.length) {
+      setLibrary("video");
+      if (window.matchMedia(wideScreen).matches) setPreviewTab((tab) => tab ?? "monitor");
+      if (!next.current) openTarget({ kind: "asset", id: next.assets[0].id });
+    } else if (next.sounds.length) {
+      openLibrary("audio");
+    } else if (next.artwork.length) {
+      openLibrary("cover");
+    }
+  }
+
+  async function syncBoundWorkspace() {
+    if (!project?.workspace_dir || opening || writing || importing || busy) return;
+    setImporting(true);
+    setError("");
+    try {
+      const res = await request<WorkspaceSyncResponse>(`${projectPath(project.id)}/workspace`, { action: "sync" });
+      handleWorkspaceUpdated(res);
+    } catch (reason) {
+      setError(message(reason));
+    } finally {
+      setImporting(false);
     }
   }
 
@@ -342,6 +388,7 @@ function App() {
           JSON.stringify(mix) !== JSON.stringify(current.mix) ? { revision_id: current.id, mix } : undefined,
       });
       setProject(next);
+      showScanIssues(next);
       setDraft("");
       setSelection(null);
     } catch (reason) {
@@ -424,6 +471,21 @@ function App() {
     return () => window.removeEventListener("keydown", handler);
   }, []);
 
+  const issues = syncNotice?.skipped_errors ?? [];
+  const scanResult = syncNotice && <div className={`banner scan-result${issues.length ? " has-issues" : ""}`} role="status">
+    <div>
+      <span>{syncNotice.added_videos + syncNotice.added_sounds + syncNotice.added_images > 0
+        ? `新增 ${syncNotice.added_videos} 个视频、${syncNotice.added_sounds} 个音频、${syncNotice.added_images} 张图片`
+        : issues.length ? "工作区扫描" : "没有新增素材"} · {syncNotice.total_docs} 份文稿</span>
+      {issues.length > 0 && <details open={issues.length <= 2}>
+        <summary>{issues.length} 项需要处理</summary>
+        <ul>{issues.map((issue, i) => <li key={i}>{issue}</li>)}</ul>
+      </details>}
+    </div>
+    {issues.length > 0 && <button type="button" disabled={!canImport} onClick={() => void syncBoundWorkspace()}>重试</button>}
+    <IconButton icon="close" label="关闭扫描结果" onClick={() => setSyncNotice(null)} />
+  </div>;
+
   const editActions = <div className="top-actions">
     {project?.revisions.length ? <div className="version-actions">
       <IconButton label="撤销当前版本" icon="undo" shortcut="Ctrl Z" disabled={disabled || busy || !current}
@@ -437,7 +499,7 @@ function App() {
         title={`导出第 ${exportVersion.number} 版 SRT 字幕文件`}>SRT</a>}
       <a className="button plain fcpxml-export" aria-label="导出 FCPXML 工程"
         href={fcpxmlPath(project.id, exportVersion.id)}
-        title={`导出第 ${exportVersion.number} 版 FCPXML（DaVinci Resolve / Final Cut Pro / Premiere）`}>FCPXML</a>
+        title={`导出第 ${exportVersion.number} 版 FCPXML（DaVinci Resolve / Final Cut Pro）`}>FCPXML</a>
       <a className="button export" aria-label="导出 MP4"
         href={`${moviePath(project.id, exportVersion.id)}?download=true`}
         title={`下载第 ${exportVersion.number} 版 · MP4`}><Icon name="download" size={17} /><span>导出</span></a>
@@ -461,12 +523,23 @@ function App() {
       <section className={`chat${project?.turns.length ? "" : " empty"}`} aria-label="剪辑对话">
         <header className="chat-head">
           {!desktop && !sidebarOpen && <IconButton label="切换项目侧栏" icon="left" size={21} onClick={toggleSidebar} />}
-          <h1><button type="button" aria-label="重命名项目" title="重命名项目" disabled={!project || busy || disabled}
-            onClick={() => setPanel("rename")}><span>{project?.name ?? "Cutline"}</span><Icon name="edit" size={15} /></button></h1>
+          <div className="head-title-group">
+            <h1><button type="button" aria-label="重命名项目" title="重命名项目" disabled={!project || busy || disabled}
+              onClick={() => setPanel("rename")}><span>{project?.name ?? "Cutline"}</span><Icon name="edit" size={15} /></button></h1>
+            {project && <button type="button" className="head-workspace-pill" disabled={busy || disabled}
+              title={project.workspace_dir ? `工作区目录：${project.workspace_dir}（点击切换或重新扫描）` : "绑定本地文件夹，自动读取目录内素材与文稿"}
+              onClick={() => setPanel("workspace")}>
+              <Icon name="folder" size={14} />
+              <span>{project.workspace_dir ? folderBasename(project.workspace_dir) : "设置工作区"}</span>
+            </button>}
+            {project?.workspace_dir && <button type="button" className="head-sync-btn plain" disabled={busy || disabled}
+              title="重新扫描工作区目录中的新增文件" onClick={() => void syncBoundWorkspace()}>同步</button>}
+          </div>
           {!previewOpen && editActions}
           <IconButton label="切换预览侧栏" icon="panel" size={21} shortcut="Ctrl Shift B" aria-pressed={previewOpen}
             disabled={!project} onClick={togglePreview} />
         </header>
+        {(desktop || !previewOpen) && scanResult}
         {error && !previewOpen && <div className="banner error" role="alert">
           <span>{error}</span>
           {project
@@ -478,7 +551,7 @@ function App() {
         </div>}
         <div className="chat-body">
           <Conversation key={id ?? "initial"} project={project} opening={opening}
-            canImport={canImport} onImport={chooseFiles}
+            canImport={canImport} onImport={chooseFiles} onWorkspace={() => setPanel("workspace")}
             onAssets={openLibrary} onPlay={playVersion}
             onSelection={returnToSelection} />
           <div className="compose-area">
@@ -504,7 +577,9 @@ function App() {
                 }} />
               <div className="composer-actions">
                 <div className="composer-inputs">
-                  <IconButton label="导入素材" icon="add" size={23} disabled={!canImport} onClick={chooseFiles} />
+                  <IconButton label="导入单文件素材" icon="add" size={23} disabled={!canImport} onClick={chooseFiles} />
+                  <IconButton label={project?.workspace_dir ? `工作区：${project.workspace_dir}` : "设置工作区目录"}
+                    icon="folder" size={20} disabled={!canImport} onClick={() => setPanel("workspace")} />
                   {importing && <span role="status" className="model-name">正在读取素材…</span>}
                   {!importing && <button type="button" className="model-name" aria-label="模型设置"
                     title={health?.model_ready ? [health.pi_provider, health.model, health.thinking_level].filter(Boolean).join(" · ") : undefined}
@@ -530,7 +605,7 @@ function App() {
       </section>
 
       {previewOpen && project && <>
-        <Preview key={project.id} project={project} version={version} source={asset} cue={cue}
+        <Preview maxCaptions={health!.max_captions} key={project.id} project={project} version={version} source={asset} cue={cue}
           library={{ tab: library, onTab: setLibrary, design, onDesign: setCover, mix, onMix: setMix, update,
             model: health?.model_ready ? health.image_model : null, onSettings: () => setPanel("settings") }}
           tab={previewTab} onTab={setPreviewTab} playheads={playheads.current} onCueHandled={() => setCue(null)} actions={editActions}
@@ -540,6 +615,7 @@ function App() {
           onTarget={openTarget} onSelect={setSelection} onImport={chooseFiles} onCompose={focusComposer}
           onActivate={(id) => void activate(id)} />
         <ResizeHandle side="dock" />
+        {!desktop && syncNotice && !error && !manualRun && <div className="preview-notice scan-popup">{scanResult}</div>}
         {(manualRun || error || manualFailure) && <div className="preview-notice" role="status">
           {manualRun ? <><span className="status-dot working" />正在生成试看…
             <button className="plain" type="button" disabled={writing} onClick={() => void stop()}>停止</button></>
@@ -552,6 +628,7 @@ function App() {
       </>}
       {panel && project && health && <WorkspaceDialog panel={panel} project={project} health={health} onHealth={setHealth}
         onRename={setProject}
+        onWorkspaceUpdated={handleWorkspaceUpdated}
         onClose={() => setPanel(null)} />}
       {dragging && <div className="upload-overlay"><Icon name="upload" size={24} /><span>松开以导入素材</span></div>}
     </main>

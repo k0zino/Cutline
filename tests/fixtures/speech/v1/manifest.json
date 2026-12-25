@@ -1,0 +1,112 @@
+{
+  "schema_version": 1,
+  "schema_file": "schema.json",
+  "status": "template_only",
+  "dataset_count": 0,
+  "target_count": 30,
+  "reserved_holdout_count": 10,
+  "authorized_audio_included": false,
+  "note": "缺少授权真实素材：当前仅交付标注 schema、空数据表、问卷预留与 4 条合成示例，未达到 30 段目标，不能称语料已齐（0/30）。",
+  "reserved_split": {
+    "target_total": 30,
+    "development": 20,
+    "holdout_not_for_tuning": 10,
+    "split_field": "split",
+    "allowed_values": ["development", "holdout"],
+    "example_value": "example",
+    "grouping_fields": ["speaker_id_group", "source_group"],
+    "holdout_rule": "留出 10 段不参与调参（提示词、阈值、模型选择均不得使用）；只用于最终评测；迭代更换留出片段时保留原始票数。",
+    "leakage_prevention": "按 speaker_id_group 与 source_group 分组划分：同一说话人或同源片段、同一素材的所有样本只能落入一个 split，禁止跨 split 重复片段或完整私有转写。",
+    "leakage_checks": [
+      "holdout 与 development 的 speaker_id_group 集合无交集",
+      "holdout 与 development 的 source_group 集合无交集",
+      "同一 source_group 的样本不得拆到不同 split",
+      "holdout 片段不得进入调参或提示词迭代",
+      "按样本去重后 dataset_count 必须等于 30 且 holdout 等于 10"
+    ],
+    "per_sample_fields": ["asset_code", "speaker_id_group", "source_group", "split"]
+  },
+  "fields": {
+    "annotation_required": [
+      "schema_version",
+      "id",
+      "asset_code",
+      "tag",
+      "language",
+      "source_type",
+      "split",
+      "speaker_id_group",
+      "source_group",
+      "transcript_version",
+      "duration_frames",
+      "timebase",
+      "text",
+      "words",
+      "protected",
+      "deletable_ranges",
+      "cut_windows",
+      "visual_dependencies",
+      "disputes",
+      "annotator",
+      "notes",
+      "confidence"
+    ],
+    "sample_tags": ["negation", "correction", "repetition_emphasis", "demo_pause", "other"],
+    "timebase": {
+      "fps_num": 25,
+      "fps_den": 1,
+      "unit": "frame",
+      "interval": "[start,end)"
+    },
+    "protected_kinds": [
+      "negation",
+      "number",
+      "unit",
+      "corrected_amount",
+      "correction_marker",
+      "repetition_emphasis",
+      "conclusion",
+      "action_instruction",
+      "name",
+      "causal",
+      "quote",
+      "locked_region",
+      "other"
+    ],
+    "deletion_decisions": ["allow", "conditional_allow", "forbid"],
+    "cut_window_kinds": ["deletion_join", "silence_safe", "entry", "exit"],
+    "boundary_types": ["word_boundary", "silence_safe"],
+    "visual_dependency_types": ["screen_action", "screen_demo", "action_result", "action_pause", "other"],
+    "dispute_categories": ["ambiguity", "low_confidence", "human_review", "other"],
+    "severities": ["low", "medium", "high"]
+  },
+  "questionnaire": {
+    "schema_file": "questionnaire_schema.json",
+    "status": "reserved_for_t11_b",
+    "recorded_votes": 0
+  },
+  "examples": [
+    {
+      "asset_code": "sample-neg-01",
+      "path": "samples/sample-neg-01.json",
+      "focus": "negation_protection"
+    },
+    {
+      "asset_code": "sample-corr-01",
+      "path": "samples/sample-corr-01.json",
+      "focus": "correction_protection"
+    },
+    {
+      "asset_code": "sample-rep-01",
+      "path": "samples/sample-rep-01.json",
+      "focus": "repetition_emphasis_protection"
+    },
+    {
+      "asset_code": "sample-demo-01",
+      "path": "samples/sample-demo-01.json",
+      "focus": "demo_pause_visual_dependency"
+    }
+  ],
+  "empty_annotations": "annotations.jsonl",
+  "real_audio_or_transcripts_included": false
+}

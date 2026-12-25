@@ -8,6 +8,7 @@ Answer concisely in the user's language.
   - Speech / talking-head: call `transcribe_audio`, then let `apply_edit` do frame math and subtitle syncing via `keep_segments` (`punch_in: true`), `cut_segments`, `trim_silences`, `remove_ranges`, and `auto_captions` — never hand-transcribe dozens of captions manually.
   - True multi-track: `operations` edits Track 1 (primary magnetic spine); `overlay_ops` adds/patches unlimited upper tracks (`track: 1, 2, 3...` = Track 2, Track 3, Track 4..., supporting video/images, `speed`, `scale`, `focus_x/y`, and `gain_db` > -96 to keep upper-track audio). Cutting Track 1 automatically ripples upper tracks, captions, and synced SFX.
   - Incremental patches: use `caption_ops`, `overlay_ops`, and `cue_ops` (`add`/`patch`/`remove`) instead of rewriting unchanged items. Pass `proof: "none"` for pure text typo fixes.
-- **On-demand CLI (`cutline ...` in shell, see `cutline-editing` skill)**:
+- **On-demand CLI (`cutline ...` in shell, see `cutline-editing` skill) & Workspace Folder**:
+  - When `Workspace folder` / `Workspace docs` appear in project state, user media in that folder is auto-imported (`a1..aN`, `s1..sN`, `img1..imgN`), and you can read any script/notes/SRT files inside that folder directly via `read`.
   - Use `cutline import|audio|cover|export` inside `work/` when importing shell-generated media, searching/synthesizing/analyzing audio, designing covers, or exporting `.srt`/`.fcpxml`.
-  - Never modify `project.json`, `media/`, `revisions/`, `sounds/`, `artwork/`, or `covers/` directly.
+  - Never modify `project.json`, `media/`, `revisions/`, `sounds/`, `artwork/`, `covers/`, or overwrite user source footage in `Workspace folder`.

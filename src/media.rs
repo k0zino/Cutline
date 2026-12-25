@@ -121,7 +121,17 @@ pub async fn probe_or_normalize(
     {
         return Ok((incoming, info, extension.to_owned()));
     }
-    let raw_path = path_arg(incoming.path())?;
+    let (normalized, clean_info) = normalize_to_mp4(engines, incoming.path(), media_dir, preferred_rate).await?;
+    Ok((normalized, clean_info, "mp4".into()))
+}
+
+pub async fn normalize_to_mp4(
+    engines: &Engines,
+    source: &Path,
+    media_dir: &Path,
+    preferred_rate: Option<Rate>,
+) -> anyhow::Result<(tempfile::NamedTempFile, MediaInfo)> {
+    let raw_path = path_arg(source)?;
     let info = process::json(&engines.ffprobe, [
         "-v", "error", "-protocol_whitelist", "file",
         "-format_whitelist", "mov,matroska,webm",
@@ -178,7 +188,7 @@ pub async fn probe_or_normalize(
     args.extend(["-movflags".into(), "+faststart".into(), path_arg(normalized.path())?.to_owned()]);
     process::run(&engines.ffmpeg, args, Duration::from_secs(300)).await.context("无法规范化该视频素材")?;
     let clean_info = probe(engines, normalized.path()).await.context("规范化后的视频校验失败")?;
-    Ok((normalized, clean_info, "mp4".into()))
+    Ok((normalized, clean_info))
 }
 
 fn snap_fps(raw: Option<&str>) -> Option<Rate> {
@@ -318,19 +328,22 @@ async fn extract_jpegs(
 ) -> anyhow::Result<Vec<Vec<u8>>> {
     // Use fast input seeking when fetching sparse frames far into a video so long 4K clips never time out.
     let max_frame = frames.last().copied().unwrap_or(0);
-    if frames.len() <= 8 && max_frame > rate.max_frames(10).max(240) {
+    if (frames.len() <= 8 && max_frame > rate.max_frames(10).max(240))
+        || max_frame > rate.max_frames(5 * frames.len() as i64)
+    {
+        // Two seeks at a time, retaining the caller's exact frame order and
+        // falling back to the sequential decoder if any seek misses.
         let mut results = Vec::with_capacity(frames.len());
-        let mut ok = true;
-        for &frame in frames {
-            match extract_single_seek(engines, path, frame, rate, size).await {
-                Ok(jpg) => results.push(jpg),
-                Err(_) => {
-                    ok = false;
-                    break;
-                }
+        let get = |f| extract_single_seek(engines, path, f, rate, size);
+        for pair in frames.chunks(2) {
+            if let [a, b] = *pair {
+                let Ok((first, second)) = tokio::try_join!(get(a), get(b)) else { break };
+                results.extend([first, second]);
+            } else if let Ok(last) = get(pair[0]).await {
+                results.push(last);
             }
         }
-        if ok {
+        if results.len() == frames.len() {
             return Ok(results);
         }
     }
@@ -402,7 +415,7 @@ pub async fn timeline_preview(
     let count = total.min(16);
     let mut samples: Vec<_> = (0..count).map(|i| (2 * i + 1) * total / (2 * count)).collect();
     // Give even a one-frame insert its own image. Limit extra decoding on
-    // sources with many detected cuts; rendered timelines have at most 32 clips.
+    // sources with many detected cuts and timelines with many clips.
     let mut start = 0;
     for end in cuts.iter().copied().chain([total]) {
         if samples.len() < 48 && start < end && !samples.iter().any(|n| (start..end).contains(n)) {
@@ -426,22 +439,30 @@ pub async fn timeline_preview(
 }
 
 async fn audio_peaks(engines: &Engines, path: &Path, total: i64, rate: Rate) -> anyhow::Result<Vec<u8>> {
-    // Bin the signal by video time, including any lead-in and trailing silence.
-    let samples = (total * i64::from(rate.den) * 8000 / i64::from(rate.num)) as usize;
+    // FFmpeg reduces each time bin to one peak. An hour of audio used to
+    // stream 57.6 MB of PCM into a Vec to produce these 512 values.
+    let samples = total * i64::from(rate.den) * 8000 / i64::from(rate.num);
+    let step = ((samples + 511) / 512).max(1);
+    let filter = format!(
+        "aresample=8000:async=1:first_pts=0,aformat=channel_layouts=mono,atrim=end_sample={samples},\
+         asetnsamples=n={step},astats=metadata=1:reset=1:measure_perchannel=none:measure_overall=Peak_level,\
+         ametadata=mode=print:key=lavfi.astats.Overall.Peak_level:file=-"
+    );
     let output = process::run(&engines.ffmpeg, [
         "-v", "error", "-nostdin", "-protocol_whitelist", "file", "-format_whitelist", "mov",
         "-threads", "2", "-i", path_arg(path)?, "-map", "0:a:0", "-vn", "-sn", "-dn",
-        "-af", "aresample=8000:async=1:first_pts=0", "-ac", "1",
-        "-t", &MAX_SOURCE_SECONDS.to_string(), "-f", "s16le", "pipe:1",
-    ], Duration::from_secs(30)).await?;
-    let mut peaks = vec![0u16; 512];
-    for (i, pair) in output.stdout.chunks_exact(2).take(samples).enumerate() {
-        let value = i16::from_le_bytes([pair[0], pair[1]]).unsigned_abs();
-        let bin = i * peaks.len() / samples;
-        peaks[bin] = peaks[bin].max(value);
+        "-af", &filter, "-f", "null", "-",
+    ], Duration::from_secs(60)).await?;
+    let mut peaks = vec![0.0f64; 512];
+    for (i, db) in std::str::from_utf8(&output.stdout)?.lines()
+        .filter_map(|line| line.strip_prefix("lavfi.astats.Overall.Peak_level="))
+        .take(512).enumerate()
+    {
+        let bin = (i as i64 * step * 512 / samples.max(1)).min(511) as usize;
+        peaks[bin] = 10.0f64.powf(db.parse::<f64>()? / 20.0);
     }
-    let max = peaks.iter().copied().max().unwrap_or_default().max(1024);
-    Ok(peaks.into_iter().map(|peak| (255.0 * (peak as f64 / max as f64).sqrt()) as u8).collect())
+    let max = peaks.iter().copied().fold(1.0 / 32.0, f64::max);
+    Ok(peaks.into_iter().map(|peak| (255.0 * (peak / max).sqrt()) as u8).collect())
 }
 
 pub async fn verify_export(

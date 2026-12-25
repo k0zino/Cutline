@@ -387,6 +387,7 @@ fn blend_rgba(pixel: &mut Rgba<u8>, color: [u8; 3], alpha: f32) {
 }
 
 pub struct RenderedCaption {
+    pub height: u32,
     pub png: Vec<u8>,
     pub x: u32,
     pub y: u32,
@@ -394,6 +395,10 @@ pub struct RenderedCaption {
 
 /// Render a single timed caption into a tight transparent RGBA PNG and canvas `(x, y)` position.
 pub fn render_caption_png(caption: &Caption, canvas_w: u32, canvas_h: u32) -> anyhow::Result<RenderedCaption> {
+    render_card(caption, canvas_w, canvas_h, false)
+}
+
+pub(crate) fn render_card(caption: &Caption, canvas_w: u32, canvas_h: u32, strip: bool) -> anyhow::Result<RenderedCaption> {
     let slot = match caption.style {
         CaptionStyle::Title => FontSlot::Sans,
         CaptionStyle::Subtitle | CaptionStyle::Callout => FontSlot::Medium,
@@ -467,9 +472,26 @@ pub fn render_caption_png(caption: &Caption, canvas_w: u32, canvas_h: u32) -> an
         CaptionPosition::Bottom => canvas_h.saturating_sub(box_h).saturating_sub(margin_y),
     };
 
+    // Share one constant-sized PNG stream across many cards. Keep the same even
+    // placement as FFmpeg's yuv420p overlay and avoid rasterizing a full canvas.
+    let (img, x, y) = if strip {
+        let top = y / 64 * 64;
+        let bottom = (y + box_h).div_ceil(64).saturating_mul(64).min(canvas_h);
+        let mut pad = RgbaImage::new(canvas_w, bottom - top);
+        imageops::replace(&mut pad, &img, i64::from(x & !1), i64::from((y - top) & !1));
+        (pad, 0, top)
+    } else {
+        (img, x, y)
+    };
+    Ok(RenderedCaption { png: encode_strip(&img)?, x, y, height: img.height() })
+}
+
+pub(crate) fn encode_strip(img: &RgbaImage) -> anyhow::Result<Vec<u8>> {
+    use image::codecs::png::{CompressionType, FilterType};
     let mut png = Vec::new();
-    PngEncoder::new(&mut png).write_image(&img, box_w, box_h, image::ExtendedColorType::Rgba8)?;
-    Ok(RenderedCaption { png, x, y })
+    PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::NoFilter)
+        .write_image(img, img.width(), img.height(), image::ExtendedColorType::Rgba8)?;
+    Ok(png)
 }
 
 struct CaptionRow {

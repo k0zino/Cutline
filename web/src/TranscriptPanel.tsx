@@ -1,13 +1,14 @@
 import { useEffect, useMemo, useState } from "react";
 import {
-  assetPath, clipEnd, request, stamp, transcriptPath,
-  type Asset, type Caption, type EditAction, type Project, type Revision, type Selection, type Transcript,
+  assetPath, request, stamp, transcriptPath,
+  type Asset, type EditAction, type Project, type Revision, type Selection, type Transcript,
 } from "./api";
 import { Icon } from "./Icon";
 import type { PreviewTab, Target } from "./Preview";
 
 interface Props {
   project: Project;
+  maxCaptions: number;
   source?: Asset;
   version?: Revision;
   disabled: boolean;
@@ -20,7 +21,7 @@ interface Props {
 }
 
 export function TranscriptPanel({
-  project, source, version, disabled, onTarget, onSelect, onCompose, onEdit, onManualEdit, onTab,
+  project, maxCaptions, source, version, disabled, onTarget, onSelect, onCompose, onEdit, onManualEdit, onTab,
 }: Props) {
   const defaultAsset = source?.id
     ?? version?.clips[0]?.asset_id
@@ -28,6 +29,7 @@ export function TranscriptPanel({
     ?? project.assets[0]?.id
     ?? "";
   const [assetId, setAssetId] = useState(defaultAsset);
+  const [mode, setMode] = useState("merge");
   const [language, setLanguage] = useState("");
   const [query, setQuery] = useState("");
   const [transcript, setTranscript] = useState<Transcript | null>(null);
@@ -48,6 +50,8 @@ export function TranscriptPanel({
     }
     const controller = new AbortController();
     setLoading(true);
+    setTranscript(null);
+    setMode("merge");
     setNotice("");
     void request<Transcript | null>(transcriptPath(project.id, assetId), undefined, controller.signal)
       .then((data) => { if (!controller.signal.aborted) setTranscript(data); })
@@ -85,42 +89,9 @@ export function TranscriptPanel({
   }
 
   function applySubtitles() {
-    if (!currentRev || !transcript || !asset) return;
-    const captions: Caption[] = [];
-    for (const clip of currentRev.clips) {
-      if (clip.asset_id !== asset.id) continue;
-      const speed = clip.speed ?? 1;
-      for (const seg of transcript.segments) {
-        const ovStart = Math.max(clip.in_frame, seg.start_frame);
-        const ovEnd = Math.min(clip.out_frame, seg.end_frame);
-        if (ovEnd <= ovStart) continue;
-        const tlStart = Math.max(0, clip.start_frame + Math.round((ovStart - clip.in_frame) / speed));
-        const tlEnd = Math.min(
-          currentRev.frames,
-          clipEnd(clip),
-          Math.max(tlStart + 1, clip.start_frame + Math.round((ovEnd - clip.in_frame) / speed)),
-        );
-        const text = seg.text.trim();
-        if (!text || tlEnd <= tlStart) continue;
-        captions.push({
-          start_frame: tlStart,
-          end_frame: tlEnd,
-          text,
-          style: "subtitle",
-          position: "bottom",
-          color: "white",
-          size: 100,
-        });
-        if (captions.length >= 256) break;
-      }
-      if (captions.length >= 256) break;
-    }
-    if (!captions.length) {
-      setNotice("当前成片时间线中未使用这段素材的对白片段");
-      return;
-    }
+    if (!currentRev || !transcript || !asset || loading) return;
     setNotice("");
-    onManualEdit({ action: "captions", captions });
+    onManualEdit({ action: "generate_captions", asset_id: asset.id, caption_mode: mode });
   }
 
   if (!project.assets.length) {
@@ -132,7 +103,7 @@ export function TranscriptPanel({
 
   return <div className="transcript-panel">
     <div className="transcript-bar">
-      <select aria-label="选择素材" value={assetId} onChange={(e) => setAssetId(e.target.value)}>
+      <select aria-label="选择素材" disabled={running} value={assetId} onChange={(e) => setAssetId(e.target.value)}>
         {project.assets.map(a => <option key={a.id} value={a.id}>
           {a.name}{a.has_audio ? "" : "（无原声）"}
         </option>)}
@@ -144,7 +115,7 @@ export function TranscriptPanel({
         <option value="ja">日本語</option>
       </select>
       <button type="button" className={transcript ? "plain" : "studio-primary"}
-        disabled={disabled || running || !asset?.has_audio}
+        disabled={disabled || loading || running || !asset?.has_audio}
         onClick={() => void runTranscribe(!!transcript)}>
         {running ? "转写中…" : transcript ? "重新转写" : "转写对白"}
       </button>
@@ -169,10 +140,26 @@ export function TranscriptPanel({
           <input value={query} aria-label="搜索台词" placeholder="搜索台词关键词…"
             onChange={(e) => setQuery(e.target.value)} />
         </div>
-        {currentRev && <button type="button" disabled={disabled || running} onClick={applySubtitles}>
-          <Icon name="captions" size={16} />一键生成字幕轨
-        </button>}
+        {currentRev && <div className="caption-mode">
+          <button type="button" disabled={disabled || running || loading} onClick={applySubtitles}>
+            <Icon name="captions" size={16} />{mode === "merge" ? (currentRev.captions?.length ? "补充字幕" : "一键生成字幕轨")
+              : mode === "replace" ? "更新本素材字幕" : "重建全部对白字幕"}
+          </button>
+          <select aria-label="字幕生成方式" value={mode} disabled={disabled || running}
+            onChange={e => setMode(e.target.value)}>
+            <option value="merge">仅补充缺失字幕</option>
+            <option value="replace">替换本素材自动字幕</option>
+            <option value="rebuild">从全部台词重建对白字幕</option>
+          </select>
+          <Icon name="down" size={13} />
+        </div>}
       </div>
+      {currentRev && mode !== "merge" && <p className="studio-note">
+        {mode === "replace" ? "将替换本素材自动生成的字幕，包括之后的修改。"
+          : "将使用所有素材的已缓存台词替换全片对白字幕，保留标题和标注。"}
+      </p>}
+      {currentRev && transcript.segments.length + (currentRev.captions?.length ?? 0) >= 256 &&
+        <p className="studio-note">长字幕将分批处理，每版最多 {maxCaptions} 条。超出上限会停止生成并保留原版。</p>}
       <div className="transcript-meta">
         <span>{transcript.segments.length} 句对白</span>
         {transcript.language && <><span className="separator">·</span><span>{transcript.language}</span></>}

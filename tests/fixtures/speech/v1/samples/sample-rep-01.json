@@ -1,0 +1,100 @@
+{
+  "schema_version": 1,
+  "id": "ann-rep-01",
+  "asset_code": "sample-rep-01",
+  "tag": "repetition_emphasis",
+  "language": "zh-CN",
+  "source_type": "synthetic_example_no_audio",
+  "split": "example",
+  "speaker_id_group": "anon-speaker-group-rep-01",
+  "source_group": "synthetic-source-rep-01",
+  "transcript_version": "synthetic-zh-rep-v1",
+  "duration_frames": 84,
+  "timebase": {
+    "fps_num": 25,
+    "fps_den": 1,
+    "unit": "frame",
+    "interval": "[start,end)"
+  },
+  "text": "那个，这个功能，真的、真的很重要。",
+  "words": [
+    { "id": "w01", "text": "那个", "start_frame": 4, "end_frame": 12 },
+    { "id": "w02", "text": "这个", "start_frame": 16, "end_frame": 22 },
+    { "id": "w03", "text": "功能", "start_frame": 22, "end_frame": 30 },
+    { "id": "w04", "text": "真的", "start_frame": 44, "end_frame": 50 },
+    { "id": "w05", "text": "真的", "start_frame": 52, "end_frame": 58 },
+    { "id": "w06", "text": "很", "start_frame": 58, "end_frame": 62 },
+    { "id": "w07", "text": "重要", "start_frame": 62, "end_frame": 70 }
+  ],
+  "protected": [
+    {
+      "id": "p-rep-01",
+      "kind": "repetition_emphasis",
+      "quote": "真的、真的",
+      "char_range": [8, 13],
+      "word_ids": ["w04", "w05"],
+      "frame_range": [44, 58],
+      "confidence": 0.96,
+      "reason": "两次“真的”是刻意重复强调，不可按口吃或重复字词机械去重；两次重读与顿挫整体保留。",
+      "deletion_policy": "forbid"
+    },
+    {
+      "id": "p-rep-02",
+      "kind": "conclusion",
+      "quote": "很重要",
+      "char_range": [13, 16],
+      "word_ids": ["w06", "w07"],
+      "frame_range": [58, 70],
+      "confidence": 0.95,
+      "reason": "强调句的结论谓语，删除会削弱或改变“真的很重要”的完整表达。",
+      "deletion_policy": "forbid"
+    }
+  ],
+  "deletable_ranges": [
+    {
+      "id": "d-rep-01",
+      "quote": "那个",
+      "char_range": [0, 2],
+      "word_ids": ["w01"],
+      "frame_range": [4, 12],
+      "decision": "allow",
+      "reason": "句首填充词“那个”，删除后“这个功能，真的、真的很重要”仍完整；不得顺手删除两次“真的”。"
+    }
+  ],
+  "cut_windows": [
+    {
+      "id": "cw-rep-01",
+      "start_frame": 12,
+      "end_frame": 16,
+      "fps_num": 25,
+      "fps_den": 1,
+      "unit": "frame",
+      "interval": "[start,end)",
+      "kind": "deletion_join",
+      "boundary": "word_boundary",
+      "between_word_ids": ["w01", "w02"],
+      "related_deletion": "d-rep-01",
+      "note": "只在“那个”结束帧 12 到“这个”开始帧 16 之间剪接；重复强调区间 [44,58) 禁止剪动。"
+    }
+  ],
+  "visual_dependencies": [],
+  "disputes": [
+    {
+      "id": "q-rep-01",
+      "category": "ambiguity",
+      "reason": "重复“真的、真的”可能被自动检测误判为口吃或重启，需人工确认是刻意强调；低置信时整体保留，不能当重复字词删除。",
+      "severity": "medium",
+      "requires_human_review": true,
+      "word_ids": ["w04", "w05"]
+    }
+  ],
+  "annotator": {
+    "annotator_id": "anon-annotator-03",
+    "annotation_version": "t11a-v1",
+    "annotated_at": "2026-12-25",
+    "independent_judgment": true,
+    "method": "synthetic_example_authored"
+  },
+  "notes": "合成示例，不含真实人声或音频文件；用于固定重复强调保护，防止把“真的、真的”按口吃删除。",
+  "confidence": 0.93
+}

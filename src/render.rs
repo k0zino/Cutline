@@ -2,7 +2,7 @@
 //! Supports unlimited video/graphic tracks (zoom/focus/speed/audio gain/transitions/PiP/split-screen),
 //! CJK RGBA caption overlays, de-clicked & crossfaded audio stems, and exact frame verification.
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     env,
     fmt::Write as _,
     path::Path,
@@ -13,14 +13,17 @@ use anyhow::Context;
 
 use crate::{
     audio,
-    cover,
     filmcraft,
     media::{self, Engines, path_arg},
     process,
-    project::{Clip, Overlay, OverlayMode, OverlaySource, Project, Revision, TransitionKind},
+    project::{Caption, Clip, Overlay, OverlayMode, OverlaySource, Project, Revision, TransitionKind},
     store::Workspace,
     time::Rate,
 };
+
+mod captions;
+mod reuse;
+use captions::Layer;
 
 const SINGLE_PASS_MAX_INPUTS: usize = 80;
 
@@ -43,7 +46,7 @@ pub async fn stage(
         return filmcraft::stage(engines, workspace, project, revision).await;
     }
 
-    stage_ffmpeg(engines, workspace, project, revision).await
+    reuse::stage(engines, workspace, project, revision).await
 }
 
 async fn stage_ffmpeg(
@@ -67,16 +70,8 @@ async fn stage_ffmpeg(
     let mut ordered_rev = revision.clone();
     ordered_rev.overlays.sort_by_key(|o| (o.track.max(1), o.start_frame, o.end_frame));
 
-    // Pre-render all timed captions to compact transparent RGBA PNGs using our cross-platform font engine.
-    let mut caption_files = Vec::with_capacity(ordered_rev.captions.len());
-    for (i, cap) in ordered_rev.captions.iter().enumerate() {
-        let cap_clone = cap.clone();
-        let (w, h) = (ordered_rev.width, ordered_rev.height);
-        let rendered = tokio::task::spawn_blocking(move || cover::render_caption_png(&cap_clone, w, h)).await??;
-        let path = staged.path().join(format!("cap-{i:04}.png"));
-        tokio::fs::write(&path, &rendered.png).await?;
-        caption_files.push((path, rendered.x, rendered.y, cap.start_frame, cap.end_frame));
-    }
+    let scratch = tempfile::Builder::new().prefix("cards-").tempdir_in(staged.path())?;
+    let caption_files = captions::prepare(&ordered_rev, scratch.path()).await?;
 
     let total_inputs = ordered_rev.clips.len() + ordered_rev.overlays.len() + caption_files.len();
     if total_inputs <= SINGLE_PASS_MAX_INPUTS {
@@ -94,7 +89,7 @@ async fn stage_ffmpeg(
         )
         .await?;
     } else {
-        // Chunked render for very large timelines (up to 256 clips + 128 multi-track overlays + 256 captions).
+        // Chunked render for very large timelines (up to 256 clips + 128 multi-track overlays + timed caption layers).
         let base_video = staged.path().join("v1-base.mp4");
         render_v1_chunked(engines, workspace, project, &ordered_rev, has_spine_audio, staged.path(), &base_video).await?;
         if ordered_rev.overlays.is_empty() && caption_files.is_empty() {
@@ -117,9 +112,7 @@ async fn stage_ffmpeg(
         }
     }
 
-    for (path, _, _, _, _) in caption_files {
-        let _ = tokio::fs::remove_file(path).await;
-    }
+    drop(scratch);
 
     audio::finish_movie(engines, workspace, project, &ordered_rev, staged.path()).await?;
     let needs_audio = has_timeline_audio || !ordered_rev.mix.cues.is_empty();
@@ -138,7 +131,7 @@ async fn render_single_pass(
     revision: &Revision,
     has_spine_audio: bool,
     has_timeline_audio: bool,
-    captions: &[(std::path::PathBuf, u32, u32, i64, i64)],
+    captions: &[Layer],
     staged_dir: &Path,
     output: &Path,
 ) -> anyhow::Result<()> {
@@ -294,7 +287,7 @@ async fn composite_layers(
     has_base_audio: bool,
     _has_timeline_audio: bool,
     base_video: &Path,
-    captions: &[(std::path::PathBuf, u32, u32, i64, i64)],
+    captions: &[Layer],
     staged_dir: &Path,
     output: &Path,
 ) -> anyhow::Result<()> {
@@ -360,7 +353,7 @@ async fn run_layer_pass(
     output_has_audio: bool,
     crf: u8,
     input_video: &Path,
-    captions: &[(std::path::PathBuf, u32, u32, i64, i64)],
+    captions: &[Layer],
     staged_dir: &Path,
     output: &Path,
 ) -> anyhow::Result<()> {
@@ -738,7 +731,7 @@ fn append_overlays_and_captions(
     project: &Project,
     revision: &Revision,
     base_v: &str,
-    captions: &[(std::path::PathBuf, u32, u32, i64, i64)],
+    captions: &[Layer],
     args: &mut Vec<String>,
     graph: &mut String,
     next_input: &mut usize,
@@ -874,10 +867,14 @@ fn append_overlays_and_captions(
         current = out_label;
     }
 
-    for (idx, (png_path, x, y, start_frame, end_frame)) in captions.iter().enumerate() {
+    for (idx, Layer { path, x, y, start_frame, end_frame, sequence }) in captions.iter().enumerate() {
         let in_idx = *next_input;
         *next_input += 1;
-        args.extend(["-i".into(), path_arg(png_path)?.to_owned()]);
+        if *sequence {
+            args.extend(["-f".into(), "concat".into(), "-safe".into(), "0".into(),
+                "-protocol_whitelist".into(), "file".into()]);
+        }
+        args.extend(["-threads".into(), "1".into(), "-i".into(), path_arg(path)?.to_owned()]);
         let out_label = format!("[vcap{idx}]");
         let _ = writeln!(
             graph,
@@ -964,6 +961,368 @@ fn overlay_rect(ov: &Overlay, src_w: u32, src_h: u32, cw: u32, ch: u32) -> (u32,
     }
 }
 
+fn gcd_i128(a: i128, b: i128) -> i128 {
+    let mut a = a.unsigned_abs();
+    let mut b = b.unsigned_abs();
+    while b != 0 {
+        let rem = a % b;
+        a = b;
+        b = rem;
+    }
+    i128::try_from(a.max(1)).unwrap_or(i128::MAX)
+}
+
+fn rational_frames_time_checked(num_frames: i128, den_frames: i128, rate: Rate) -> Option<String> {
+    if den_frames <= 0 || rate.num == 0 || rate.den == 0 {
+        return None;
+    }
+    if num_frames == 0 {
+        return Some("0s".to_owned());
+    }
+    if num_frames % den_frames == 0 {
+        let frames = num_frames / den_frames;
+        let numerator = frames.checked_mul(i128::from(rate.den))?;
+        return Some(format!("{numerator}/{}s", rate.num));
+    }
+    let mut num = num_frames.checked_mul(i128::from(rate.den))?;
+    let mut den = den_frames.checked_mul(i128::from(rate.num))?;
+    if den < 0 {
+        num = num.checked_neg()?;
+        den = den.checked_neg()?;
+    }
+    let g = gcd_i128(num, den);
+    num /= g;
+    den /= g;
+    if den == 1 { Some(format!("{num}s")) } else { Some(format!("{num}/{den}s")) }
+}
+
+/// Format a rational frame count as an exact FCPXML rational time.
+/// Integer frame counts keep the existing `frames/fps s` spelling; fractional
+/// frame counts (for example a retimed source in-point) are reduced exactly.
+fn rational_frames_time(num_frames: i128, den_frames: i128, rate: Rate) -> String {
+    rational_frames_time_checked(num_frames, den_frames, rate).unwrap_or_else(|| "0s".to_owned())
+}
+
+fn rational_seconds_time(num: i128, den: i128) -> String {
+    if num == 0 || den == 0 {
+        return "0s".to_owned();
+    }
+    let mut num = num;
+    let mut den = den;
+    if den < 0 {
+        let Some(neg_num) = num.checked_neg() else { return "0s".to_owned(); };
+        let Some(neg_den) = den.checked_neg() else { return "0s".to_owned(); };
+        num = neg_num;
+        den = neg_den;
+    }
+    let g = gcd_i128(num, den);
+    num /= g;
+    den /= g;
+    if den == 1 { format!("{num}s") } else { format!("{num}/{den}s") }
+}
+
+fn frames_time(frames: i128, rate: Rate) -> String {
+    match frames.checked_mul(i128::from(rate.den)) {
+        Some(numerator) => format!("{numerator}/{}s", rate.num),
+        None => rational_frames_time(frames, 1, rate),
+    }
+}
+
+/// FCPXML retime mapping for a clip whose local timeline and duration index
+/// the retimed clock. `start` is `source_in / effective_speed`, and the
+/// `timeMap` is anchored at the media origin (`0s -> 0s`) and ends at the
+/// exact source out-point, so the visible range `[start, start+duration]`
+/// maps to `[source_in, source_out]` without boundary drift.
+fn speed_time_map(
+    source_in: i64,
+    source_out: i64,
+    timeline_duration: i128,
+    rate: Rate,
+) -> Option<(String, String)> {
+    if source_in < 0
+        || source_out <= source_in
+        || timeline_duration <= 0
+        || rate.num == 0
+        || rate.den == 0
+    {
+        return None;
+    }
+    let source_span = i128::from(source_out) - i128::from(source_in);
+    let start_num = i128::from(source_in).checked_mul(timeline_duration)?;
+    let end_num = i128::from(source_out).checked_mul(timeline_duration)?;
+    let start_time = rational_frames_time_checked(start_num, source_span, rate)?;
+    let end_time = rational_frames_time_checked(end_num, source_span, rate)?;
+    let end_value_num = i128::from(source_out).checked_mul(i128::from(rate.den))?;
+    let end_value = format!("{end_value_num}/{}s", rate.num);
+    let time_map = format!(
+        "<timeMap><timept time=\"0s\" value=\"0s\" interp=\"linear\"/><timept time=\"{end_time}\" value=\"{end_value}\" interp=\"linear\"/></timeMap>"
+    );
+    Some((start_time, time_map))
+}
+
+// The project validator only accepts speeds in 0.25..=4.0; rejecting values
+// outside that finite positive range also keeps malformed revisions from
+// producing saturated/absurd durations or time maps.
+fn export_speed_supported(speed: f32) -> bool {
+    speed.is_finite() && (0.25..=4.0).contains(&speed)
+}
+
+fn retimed_duration(span: i128, speed: f32) -> Option<i128> {
+    if span <= 0 || !export_speed_supported(speed) {
+        return None;
+    }
+    let duration = if (speed - 1.0).abs() < 1e-4 {
+        span
+    } else {
+        let value = (span as f64 / f64::from(speed)).round();
+        if !value.is_finite() || value < 0.0 || value > i64::MAX as f64 {
+            return None;
+        }
+        (value as i128).max(1)
+    };
+    (duration > 0 && duration <= i128::from(i64::MAX)).then_some(duration)
+}
+
+fn clip_duration_checked(clip: &Clip) -> Option<i128> {
+    if clip.in_frame < 0 || clip.out_frame <= clip.in_frame {
+        return None;
+    }
+    let span = i128::from(clip.out_frame) - i128::from(clip.in_frame);
+    retimed_duration(span, clip.speed)
+}
+
+fn overlay_duration_checked(ov: &Overlay) -> Option<i128> {
+    if ov.start_frame < 0 || ov.end_frame <= ov.start_frame || !export_speed_supported(ov.speed) {
+        return None;
+    }
+    let duration = i128::from(ov.end_frame) - i128::from(ov.start_frame);
+    (duration > 0 && duration <= i128::from(i64::MAX)).then_some(duration)
+}
+
+fn overlay_required_source_frames(ov: &Overlay, duration: i128) -> Option<i128> {
+    if duration <= 0 || !export_speed_supported(ov.speed) {
+        return None;
+    }
+    let needed = if (ov.speed - 1.0).abs() < 1e-4 {
+        duration
+    } else {
+        let value = (duration as f64 * f64::from(ov.speed)).round();
+        if !value.is_finite() || value < 0.0 || value > i64::MAX as f64 {
+            return None;
+        }
+        (value as i128).max(1)
+    };
+    (needed > 0 && needed <= i128::from(i64::MAX)).then_some(needed)
+}
+
+struct ClipEmit<'a> {
+    clip: &'a Clip,
+    original_index: usize,
+    start: i128,
+    end: i128,
+    duration: i128,
+    start_time: String,
+    speed_map: Option<String>,
+}
+
+enum SlotBody<'a> {
+    Clip(ClipEmit<'a>),
+    Gap,
+}
+
+struct SpineSlot<'a> {
+    start: i128,
+    end: i128,
+    body: SlotBody<'a>,
+}
+
+struct OverlayEmit<'a> {
+    ov: &'a Overlay,
+    slot_index: usize,
+    anchor_offset: i128,
+    duration: i128,
+    start_time: Option<String>,
+    speed_map: Option<String>,
+}
+
+struct CaptionEmit<'a> {
+    caption: &'a Caption,
+    caption_index: usize,
+    slot_index: usize,
+    anchor_offset: i128,
+    duration: i128,
+}
+
+struct CueEmit<'a> {
+    cue: &'a audio::Cue,
+    lane_index: usize,
+    slot_index: usize,
+    offset: String,
+}
+
+fn plan_clip<'a>(
+    clip: &'a Clip,
+    original_index: usize,
+    project: &Project,
+    rate: Rate,
+) -> Option<ClipEmit<'a>> {
+    if clip.start_frame < 0 || project.asset(clip.asset_id).is_err() {
+        return None;
+    }
+    let duration = clip_duration_checked(clip)?;
+    let (start_time, speed_map) = if (clip.speed - 1.0).abs() < 1e-4 {
+        (frames_time(i128::from(clip.in_frame), rate), None)
+    } else {
+        let (start, time_map) = speed_time_map(clip.in_frame, clip.out_frame, duration, rate)?;
+        (start, Some(time_map))
+    };
+    let start = i128::from(clip.start_frame);
+    let end = start.checked_add(duration)?;
+    Some(ClipEmit { clip, original_index, start, end, duration, start_time, speed_map })
+}
+
+fn push_gap_slot<'a>(slots: &mut Vec<SpineSlot<'a>>, start: i128, end: i128) {
+    if start >= end {
+        return;
+    }
+    if let Some(last) = slots.last_mut()
+        && matches!(last.body, SlotBody::Gap)
+        && last.end == start
+    {
+        last.end = end;
+        return;
+    }
+    slots.push(SpineSlot { start, end, body: SlotBody::Gap });
+}
+
+fn build_spine_slots<'a>(revision: &'a Revision, project: &Project, rate: Rate) -> Vec<SpineSlot<'a>> {
+    enum Entry<'a> {
+        Clip(ClipEmit<'a>),
+        MissingInterval { start: i128, end: i128 },
+    }
+    let mut entries: Vec<(i128, u8, usize, Entry<'a>)> = Vec::new();
+    for (index, clip) in revision.clips.iter().enumerate() {
+        if let Some(emit) = plan_clip(clip, index, project, rate) {
+            entries.push((emit.start, 0, index, Entry::Clip(emit)));
+            continue;
+        }
+        // A clip whose asset is missing still occupies its original timeline
+        // interval. Invalid source ranges or invalid speeds have no reliable
+        // duration to reserve; neighboring gaps and the sequence tail cover
+        // whatever part of the timeline they leave uncovered.
+        if clip.start_frame >= 0 && project.asset(clip.asset_id).is_err() {
+            if let Some(duration) = clip_duration_checked(clip) {
+                let start = i128::from(clip.start_frame);
+                if let Some(end) = start.checked_add(duration) {
+                    entries.push((start, 1, index, Entry::MissingInterval { start, end }));
+                }
+            }
+        }
+    }
+    if !entries.iter().any(|(_, _, _, entry)| matches!(entry, Entry::Clip(_))) {
+        return Vec::new();
+    }
+    entries.sort_by_key(|(start, priority, order, _)| (*start, *priority, *order));
+    let mut slots = Vec::new();
+    let mut cursor = 0i128;
+    for (_, _, _, entry) in entries {
+        match entry {
+            Entry::Clip(emit) => {
+                if emit.start > cursor {
+                    push_gap_slot(&mut slots, cursor, emit.start);
+                }
+                let end = emit.end;
+                slots.push(SpineSlot { start: emit.start, end, body: SlotBody::Clip(emit) });
+                if end > cursor {
+                    cursor = end;
+                }
+            }
+            Entry::MissingInterval { start, end } => {
+                if end <= cursor {
+                    continue;
+                }
+                if start > cursor {
+                    push_gap_slot(&mut slots, cursor, start);
+                }
+                let gap_start = start.max(cursor);
+                push_gap_slot(&mut slots, gap_start, end);
+                if end > cursor {
+                    cursor = end;
+                }
+            }
+        }
+    }
+    if revision.frames > 0 {
+        let timeline_end = i128::from(revision.frames);
+        if timeline_end > cursor {
+            push_gap_slot(&mut slots, cursor, timeline_end);
+        }
+    }
+    slots
+}
+
+fn anchor_slot_index(slots: &[SpineSlot], target_frame: i64) -> Option<(usize, i128)> {
+    if slots.is_empty() || target_frame < 0 {
+        return None;
+    }
+    let target = i128::from(target_frame);
+    if let Some((index, slot)) = slots
+        .iter()
+        .enumerate()
+        .find(|(_, slot)| slot.start <= target && target < slot.end)
+    {
+        return Some((index, target - slot.start));
+    }
+    // Targets beyond the covered timeline keep their exact absolute time by
+    // extending past the last preceding slot instead of clamping to offset 0.
+    slots
+        .iter()
+        .enumerate()
+        .filter(|(_, slot)| slot.start <= target)
+        .max_by_key(|(_, slot)| slot.start)
+        .map(|(index, slot)| (index, target - slot.start))
+}
+
+fn anchor_slot_cue(slots: &[SpineSlot], at_ms: u32, rate: Rate) -> Option<(usize, String)> {
+    if slots.is_empty() || rate.num == 0 || rate.den == 0 {
+        return None;
+    }
+    let target = i128::from(at_ms) * i128::from(rate.num);
+    let scale = i128::from(1000) * i128::from(rate.den);
+    let scaled_start = |slot: &SpineSlot| slot.start.checked_mul(scale);
+    let scaled_end = |slot: &SpineSlot| slot.end.checked_mul(scale);
+    let (index, slot) = slots
+        .iter()
+        .enumerate()
+        .find(|(_, slot)| {
+            matches!(
+                (scaled_start(slot), scaled_end(slot)),
+                (Some(start), Some(end)) if start <= target && target < end
+            )
+        })
+        .or_else(|| {
+            slots
+                .iter()
+                .enumerate()
+                .filter(|(_, slot)| scaled_start(slot).is_some_and(|start| start <= target))
+                .max_by_key(|(_, slot)| slot.start)
+        })?;
+    let offset = if slot.start == 0 {
+        format!("{at_ms}/1000s")
+    } else {
+        let Some(start_scaled) = scaled_start(slot) else {
+            return Some((index, "0s".to_owned()));
+        };
+        let relative_ms = target - start_scaled;
+        if relative_ms <= 0 {
+            "0s".to_owned()
+        } else {
+            rational_seconds_time(relative_ms, i128::from(1000) * i128::from(rate.num))
+        }
+    };
+    Some((index, offset))
+}
+
 /// Export a Cutline revision to SubRip (`.srt`) timed subtitles.
 pub fn export_srt(revision: &Revision) -> String {
     let fps = revision.rate.native_fps();
@@ -985,11 +1344,10 @@ pub fn export_srt(revision: &Revision) -> String {
 }
 
 /// Export a Cutline revision to FCPXML 1.10 (with valid text-style-def, multi-track video/image lanes,
-/// speed retiming, and sound mix lanes) for DaVinci Resolve, Final Cut Pro, and Premiere Pro.
+/// speed retiming, and sound mix lanes) for DaVinci Resolve and Final Cut Pro.
 pub fn export_fcpxml(workspace: &Workspace, project: &Project, revision: &Revision) -> String {
     let rate = revision.rate;
     let frame_dur = format!("{}/{}s", rate.den, rate.num);
-    let dur = |frames: i64| format!("{}/{}s", frames * i64::from(rate.den), rate.num);
     let ms_time = |ms: u32| format!("{ms}/1000s");
     let mut xml = String::new();
     let _ = writeln!(xml, "<?xml version=\"1.0\" encoding=\"UTF-8\"?>");
@@ -1001,53 +1359,200 @@ pub fn export_fcpxml(workspace: &Workspace, project: &Project, revision: &Revisi
         "    <format id=\"r1\" name=\"CutlineFormat\" frameDuration=\"{frame_dur}\" width=\"{}\" height=\"{}\"/>",
         revision.width, revision.height
     );
-    let _ = writeln!(
-        xml,
-        "    <effect id=\"r_title\" name=\"Basic Title\" uid=\".../Titles.localized/Bumper:Opener.localized/Basic Title.localized/Basic Title.moti\"/>"
-    );
+
+    // Unified spine slots: valid asset clips plus gaps covering missing media
+    // intervals, leading/inter-clip holes, and the tail up to revision.frames.
+    let slots = build_spine_slots(revision, project, rate);
+
+    let mut overlay_emits: Vec<OverlayEmit> = Vec::new();
+    for ov in &revision.overlays {
+        let Some(duration) = overlay_duration_checked(ov) else { continue };
+        let Some((slot_index, anchor_offset)) = anchor_slot_index(&slots, ov.start_frame) else { continue };
+        match &ov.source {
+            OverlaySource::Asset { id, in_frame } => {
+                if *in_frame < 0 || project.asset(*id).is_err() {
+                    continue;
+                }
+                let (start_time, speed_map) = if (ov.speed - 1.0).abs() < 1e-4 {
+                    (frames_time(i128::from(*in_frame), rate), None)
+                } else {
+                    let Some(needed) = overlay_required_source_frames(ov, duration) else { continue };
+                    let Some(source_out) = i128::from(*in_frame).checked_add(needed) else { continue };
+                    let Ok(source_out) = i64::try_from(source_out) else { continue };
+                    let Some((start, time_map)) = speed_time_map(*in_frame, source_out, duration, rate) else {
+                        continue;
+                    };
+                    (start, Some(time_map))
+                };
+                overlay_emits.push(OverlayEmit {
+                    ov,
+                    slot_index,
+                    anchor_offset,
+                    duration,
+                    start_time: Some(start_time),
+                    speed_map,
+                });
+            }
+            OverlaySource::Image { id } => {
+                if !project.artwork.iter().any(|art| art.id == *id) {
+                    continue;
+                }
+                overlay_emits.push(OverlayEmit {
+                    ov,
+                    slot_index,
+                    anchor_offset,
+                    duration,
+                    start_time: None,
+                    speed_map: None,
+                });
+            }
+        }
+    }
+
+    let mut caption_emits: Vec<CaptionEmit> = Vec::new();
+    for (caption_index, caption) in revision.captions.iter().enumerate() {
+        if caption.start_frame < 0 || caption.end_frame <= caption.start_frame {
+            continue;
+        }
+        let duration = i128::from(caption.end_frame) - i128::from(caption.start_frame);
+        if duration <= 0 || duration > i128::from(i64::MAX) {
+            continue;
+        }
+        let Some((slot_index, anchor_offset)) = anchor_slot_index(&slots, caption.start_frame) else {
+            continue;
+        };
+        caption_emits.push(CaptionEmit { caption, caption_index, slot_index, anchor_offset, duration });
+    }
+
+    let cue_candidates: Vec<Option<(usize, String)>> = revision
+        .mix
+        .cues
+        .iter()
+        .map(|cue| anchor_slot_cue(&slots, cue.at_ms, rate))
+        .collect();
+
+    // Only emit media that the exported timeline actually references.
+    let mut used_asset_ids = HashSet::new();
+    for slot in &slots {
+        if let SlotBody::Clip(emit) = &slot.body {
+            used_asset_ids.insert(emit.clip.asset_id);
+        }
+    }
+    for emit in &overlay_emits {
+        if let OverlaySource::Asset { id, .. } = &emit.ov.source {
+            used_asset_ids.insert(*id);
+        }
+    }
+    let mut used_art_ids = HashSet::new();
+    for emit in &overlay_emits {
+        if let OverlaySource::Image { id } = &emit.ov.source {
+            used_art_ids.insert(*id);
+        }
+    }
+    let mut used_sound_ids = HashSet::new();
+    for (cue, anchor) in revision.mix.cues.iter().zip(cue_candidates.iter()) {
+        if anchor.is_some() && project.sound(cue.sound_id).is_ok() {
+            used_sound_ids.insert(cue.sound_id);
+        }
+    }
+    let has_emitted_titles = !caption_emits.is_empty();
+    if has_emitted_titles {
+        let _ = writeln!(
+            xml,
+            "    <effect id=\"r_title\" name=\"Basic Title\" uid=\".../Titles.localized/Bumper:Opener.localized/Basic Title.localized/Basic Title.moti\"/>"
+        );
+    }
 
     let mut asset_refs = HashMap::new();
     let mut art_refs = HashMap::new();
     let mut sound_refs = HashMap::new();
+    // Deduplicate within each media category. Repeated references and different
+    // project entries that resolve to the same file reuse that category's
+    // resource/format, while a video, artwork or sound pointing at the same
+    // physical path must keep their distinct resource semantics.
+    let mut asset_bindings: HashMap<String, (String, Option<String>)> = HashMap::new();
+    let mut art_bindings: HashMap<String, (String, Option<String>)> = HashMap::new();
+    let mut sound_bindings: HashMap<String, String> = HashMap::new();
     let mut res_id = 2usize;
 
+    // Asset has no source-frame-rate field, so source formats carry Asset
+    // width/height but inherit the sequence frameDuration for now.
     for asset in &project.assets {
-        let rid = format!("r{res_id}");
-        res_id += 1;
+        if !used_asset_ids.contains(&asset.id) {
+            continue;
+        }
         let path = workspace.source_path(asset);
         let uri = file_uri(&path);
+        if let Some((rid, _)) = asset_bindings.get(&uri) {
+            asset_refs.insert(asset.id, rid.clone());
+            continue;
+        }
+        let width = if asset.width > 0 { asset.width } else { revision.width };
+        let height = if asset.height > 0 { asset.height } else { revision.height };
+        let format_id = format!("r{res_id}");
+        res_id += 1;
         let _ = writeln!(
             xml,
-            "    <asset id=\"{rid}\" name=\"{}\" start=\"0s\" duration=\"{}\" hasVideo=\"1\" hasAudio=\"{}\" format=\"r1\">",
+            "    <format id=\"{format_id}\" name=\"SourceFormat-{format_id}\" frameDuration=\"{frame_dur}\" width=\"{width}\" height=\"{height}\"/>"
+        );
+        let rid = format!("r{res_id}");
+        res_id += 1;
+        let _ = writeln!(
+            xml,
+            "    <asset id=\"{rid}\" name=\"{}\" start=\"0s\" duration=\"{}\" hasVideo=\"1\" hasAudio=\"{}\" format=\"{format_id}\">",
             xml_escape(&asset.name),
-            dur(asset.frames),
+            frames_time(i128::from(asset.frames), rate),
             if asset.has_audio { 1 } else { 0 }
         );
         let _ = writeln!(xml, "      <media-rep kind=\"original-media\" src=\"{}\"/>", xml_escape(&uri));
         let _ = writeln!(xml, "    </asset>");
+        asset_bindings.insert(uri, (rid.clone(), Some(format_id)));
         asset_refs.insert(asset.id, rid);
     }
 
     for art in &project.artwork {
-        let rid = format!("r{res_id}");
-        res_id += 1;
+        if !used_art_ids.contains(&art.id) {
+            continue;
+        }
         let path = workspace.dir.join("artwork").join(format!("{}.jpg", art.id));
         let uri = file_uri(&path);
+        if let Some((rid, _)) = art_bindings.get(&uri) {
+            art_refs.insert(art.id, rid.clone());
+            continue;
+        }
+        let width = if art.width > 0 { art.width } else { revision.width };
+        let height = if art.height > 0 { art.height } else { revision.height };
+        let format_id = format!("r{res_id}");
+        res_id += 1;
         let _ = writeln!(
             xml,
-            "    <asset id=\"{rid}\" name=\"{}\" start=\"0s\" duration=\"0s\" hasVideo=\"1\" hasAudio=\"0\">",
+            "    <format id=\"{format_id}\" name=\"ImageFormat-{format_id}\" frameDuration=\"{frame_dur}\" width=\"{width}\" height=\"{height}\"/>"
+        );
+        let rid = format!("r{res_id}");
+        res_id += 1;
+        let _ = writeln!(
+            xml,
+            "    <asset id=\"{rid}\" name=\"{}\" start=\"0s\" duration=\"0s\" hasVideo=\"1\" hasAudio=\"0\" format=\"{format_id}\">",
             xml_escape(&art.name)
         );
         let _ = writeln!(xml, "      <media-rep kind=\"original-media\" src=\"{}\"/>", xml_escape(&uri));
         let _ = writeln!(xml, "    </asset>");
+        art_bindings.insert(uri, (rid.clone(), Some(format_id)));
         art_refs.insert(art.id, rid);
     }
 
     for sound in &project.sounds {
-        let rid = format!("r{res_id}");
-        res_id += 1;
+        if !used_sound_ids.contains(&sound.id) {
+            continue;
+        }
         let path = workspace.sound_path(sound.id);
         let uri = file_uri(&path);
+        if let Some(rid) = sound_bindings.get(&uri) {
+            sound_refs.insert(sound.id, rid.clone());
+            continue;
+        }
+        let rid = format!("r{res_id}");
+        res_id += 1;
         let _ = writeln!(
             xml,
             "    <asset id=\"{rid}\" name=\"{}\" start=\"0s\" duration=\"{}\" hasVideo=\"0\" hasAudio=\"1\">",
@@ -1056,6 +1561,7 @@ pub fn export_fcpxml(workspace: &Workspace, project: &Project, revision: &Revisi
         );
         let _ = writeln!(xml, "      <media-rep kind=\"original-media\" src=\"{}\"/>", xml_escape(&uri));
         let _ = writeln!(xml, "    </asset>");
+        sound_bindings.insert(uri, rid.clone());
         sound_refs.insert(sound.id, rid);
     }
 
@@ -1063,55 +1569,94 @@ pub fn export_fcpxml(workspace: &Workspace, project: &Project, revision: &Revisi
     let _ = writeln!(xml, "  <library>");
     let _ = writeln!(xml, "    <event name=\"{}\">", xml_escape(&project.name));
     let _ = writeln!(xml, "      <project name=\"{} v{}\">", xml_escape(&project.name), revision.number);
-    let _ = writeln!(xml, "        <sequence format=\"r1\" duration=\"{}\" tcStart=\"0s\" tcFormat=\"NDF\">", dur(revision.frames));
+    let _ = writeln!(
+        xml,
+        "        <sequence format=\"r1\" duration=\"{}\" tcStart=\"0s\" tcFormat=\"NDF\">",
+        frames_time(i128::from(revision.frames), rate)
+    );
     let _ = writeln!(xml, "          <spine>");
 
-    let max_ov_track = revision.overlays.iter().map(|o| o.track.max(1)).max().unwrap_or(0);
+    let max_ov_track = overlay_emits
+        .iter()
+        .map(|emit| emit.ov.track.max(1))
+        .max()
+        .unwrap_or(0);
     let caption_lane = max_ov_track + 1;
 
-    for (idx, clip) in revision.clips.iter().enumerate() {
-        let Some(rid) = asset_refs.get(&clip.asset_id) else { continue };
-        let name = project.asset(clip.asset_id).map(|a| a.name.as_str()).unwrap_or("Clip");
-        let _ = writeln!(
-            xml,
-            "            <asset-clip ref=\"{rid}\" name=\"{} #{}\" offset=\"{}\" start=\"{}\" duration=\"{}\">",
-            xml_escape(name),
-            idx + 1,
-            dur(clip.start_frame),
-            dur(clip.in_frame),
-            dur(clip.duration())
-        );
-        if (clip.scale - 1.0).abs() >= 1e-4 {
-            let _ = writeln!(xml, "              <adjust-transform scale=\"{:.3} {:.3}\"/>", clip.scale, clip.scale);
+    let mut cue_emits: Vec<CueEmit> = Vec::new();
+    for (cue, anchor) in revision.mix.cues.iter().zip(cue_candidates.into_iter()) {
+        let Some((slot_index, offset)) = anchor else { continue };
+        if !sound_refs.contains_key(&cue.sound_id) {
+            continue;
         }
-        if clip.gain_db.abs() >= 1e-4 {
-            let _ = writeln!(xml, "              <adjust-volume amount=\"{:.1}dB\"/>", clip.gain_db);
-        }
-        if (clip.speed - 1.0).abs() >= 1e-4 {
-            let _ = writeln!(
-                xml,
-                "              <timeMap><timept time=\"0s\" value=\"{}\" interp=\"linear\"/><timept time=\"{}\" value=\"{}\" interp=\"linear\"/></timeMap>",
-                dur(clip.in_frame),
-                dur(clip.duration()),
-                dur(clip.out_frame)
-            );
-        }
+        let lane_index = cue_emits.len();
+        cue_emits.push(CueEmit { cue, lane_index, slot_index, offset });
+    }
 
-        // Attach multi-track overlays anchored within this spine clip on their explicit upper track lanes (`1..=N`).
-        for ov in revision.overlays.iter().filter(|o| o.start_frame >= clip.start_frame && o.start_frame < clip.end_frame()) {
-            let anchor_offset = dur(clip.in_frame + (ov.start_frame - clip.start_frame));
-            let ov_dur = dur(ov.duration());
+    let mut gap_index = 0usize;
+    for (slot_index, slot) in slots.iter().enumerate() {
+        let is_gap = match &slot.body {
+            SlotBody::Clip(emit) => {
+                let Some(rid) = asset_refs.get(&emit.clip.asset_id) else { continue };
+                let clip = emit.clip;
+                let name = project.asset(clip.asset_id).map(|a| a.name.as_str()).unwrap_or("Clip");
+                let _ = writeln!(
+                    xml,
+                    "            <asset-clip ref=\"{rid}\" name=\"{} #{}\" offset=\"{}\" start=\"{}\" duration=\"{}\">",
+                    xml_escape(name),
+                    emit.original_index + 1,
+                    frames_time(slot.start, rate),
+                    emit.start_time,
+                    frames_time(emit.duration, rate)
+                );
+                // DTD timing-params (timeMap) must precede intrinsic-params.
+                if let Some(time_map) = &emit.speed_map {
+                    let _ = writeln!(xml, "              {time_map}");
+                }
+                if (clip.scale - 1.0).abs() >= 1e-4 {
+                    let _ = writeln!(
+                        xml,
+                        "              <adjust-transform scale=\"{:.3} {:.3}\"/>",
+                        clip.scale, clip.scale
+                    );
+                }
+                if clip.gain_db.abs() >= 1e-4 {
+                    let _ = writeln!(xml, "              <adjust-volume amount=\"{:.1}dB\"/>", clip.gain_db);
+                }
+                false
+            }
+            SlotBody::Gap => {
+                gap_index += 1;
+                let _ = writeln!(
+                    xml,
+                    "            <gap name=\"Gap {gap_index}\" offset=\"{}\" duration=\"{}\">",
+                    frames_time(slot.start, rate),
+                    frames_time(slot.end - slot.start, rate)
+                );
+                true
+            }
+        };
+
+        // Anchored items use offsets relative to their containing slot
+        // (asset clip or gap); full duration is kept across slot/cut boundaries.
+        for emit in overlay_emits.iter().filter(|emit| emit.slot_index == slot_index) {
+            let ov = emit.ov;
+            let anchor_offset = frames_time(emit.anchor_offset, rate);
+            let ov_dur = frames_time(emit.duration, rate);
             let lane = ov.track.max(1);
             match &ov.source {
-                OverlaySource::Asset { id, in_frame } => {
+                OverlaySource::Asset { id, .. } => {
                     if let Some(ov_ref) = asset_refs.get(id) {
                         let ov_name = project.asset(*id).map(|a| a.name.as_str()).unwrap_or("TrackClip");
+                        let ov_start_time = emit.start_time.as_deref().unwrap_or("0s");
                         let _ = writeln!(
                             xml,
-                            "              <asset-clip ref=\"{ov_ref}\" lane=\"{lane}\" name=\"{}\" offset=\"{anchor_offset}\" start=\"{}\" duration=\"{ov_dur}\">",
-                            xml_escape(ov_name),
-                            dur(*in_frame)
+                            "              <asset-clip ref=\"{ov_ref}\" lane=\"{lane}\" name=\"{}\" offset=\"{anchor_offset}\" start=\"{ov_start_time}\" duration=\"{ov_dur}\">",
+                            xml_escape(ov_name)
                         );
+                        if let Some(time_map) = &emit.speed_map {
+                            let _ = writeln!(xml, "                {time_map}");
+                        }
                         if ov.mode == OverlayMode::Pip {
                             let s = f32::from(ov.width_pct) / 100.0;
                             let _ = writeln!(xml, "                <adjust-transform scale=\"{s:.3} {s:.3}\"/>");
@@ -1135,20 +1680,17 @@ pub fn export_fcpxml(workspace: &Workspace, project: &Project, revision: &Revisi
             }
         }
 
-        // Attach captions with spec-valid `<text-style-def id="ts1">`.
-        for (ci, cap) in revision
-            .captions
-            .iter()
-            .enumerate()
-            .filter(|(_, c)| c.start_frame >= clip.start_frame && c.start_frame < clip.end_frame())
-        {
+        // Editable captions stay titles on the shared caption lane.
+        for emit in caption_emits.iter().filter(|emit| emit.slot_index == slot_index) {
+            let cap = emit.caption;
+            let ci = emit.caption_index;
             let ts_id = format!("ts{}", ci + 1);
             let _ = writeln!(
                 xml,
                 "              <title ref=\"r_title\" lane=\"{caption_lane}\" name=\"Caption {}\" offset=\"{}\" duration=\"{}\">",
                 ci + 1,
-                dur(clip.in_frame + (cap.start_frame - clip.start_frame)),
-                dur(cap.end_frame - cap.start_frame),
+                frames_time(emit.anchor_offset, rate),
+                frames_time(emit.duration, rate),
             );
             let _ = writeln!(
                 xml,
@@ -1162,30 +1704,32 @@ pub fn export_fcpxml(workspace: &Workspace, project: &Project, revision: &Revisi
             let _ = writeln!(xml, "              </title>");
         }
 
-        // Attach sound mix cues anchored to the first clip on negative audio lanes (`-1`, `-2`, ...).
-        if idx == 0 {
-            for (si, cue) in revision.mix.cues.iter().enumerate() {
-                if let Some(s_ref) = sound_refs.get(&cue.sound_id) {
-                    let s_name = project.sound(cue.sound_id).map(|s| s.name.as_str()).unwrap_or("Sound");
-                    let anchor_ms = ((clip.in_frame as f64 / rate.native_fps()) * 1000.0).round() as u32 + cue.at_ms;
-                    let _ = writeln!(
-                        xml,
-                        "              <asset-clip ref=\"{s_ref}\" lane=\"-{}\" name=\"{}\" offset=\"{}\" start=\"{}\" duration=\"{}\">",
-                        si + 1,
-                        xml_escape(s_name),
-                        ms_time(anchor_ms),
-                        ms_time(cue.in_ms),
-                        ms_time(cue.duration_ms)
-                    );
-                    if cue.gain_db.abs() >= 1e-4 {
-                        let _ = writeln!(xml, "                <adjust-volume amount=\"{:.1}dB\"/>", cue.gain_db);
-                    }
-                    let _ = writeln!(xml, "              </asset-clip>");
+        // Sound mix cues use consecutive negative audio lanes (`-1`, `-2`, ...).
+        for emit in cue_emits.iter().filter(|emit| emit.slot_index == slot_index) {
+            let cue = emit.cue;
+            if let Some(s_ref) = sound_refs.get(&cue.sound_id) {
+                let s_name = project.sound(cue.sound_id).map(|s| s.name.as_str()).unwrap_or("Sound");
+                let _ = writeln!(
+                    xml,
+                    "              <asset-clip ref=\"{s_ref}\" lane=\"-{}\" name=\"{}\" offset=\"{}\" start=\"{}\" duration=\"{}\">",
+                    emit.lane_index + 1,
+                    xml_escape(s_name),
+                    emit.offset,
+                    ms_time(cue.in_ms),
+                    ms_time(cue.duration_ms)
+                );
+                if cue.gain_db.abs() >= 1e-4 {
+                    let _ = writeln!(xml, "                <adjust-volume amount=\"{:.1}dB\"/>", cue.gain_db);
                 }
+                let _ = writeln!(xml, "              </asset-clip>");
             }
         }
 
-        let _ = writeln!(xml, "            </asset-clip>");
+        if is_gap {
+            let _ = writeln!(xml, "            </gap>");
+        } else {
+            let _ = writeln!(xml, "            </asset-clip>");
+        }
     }
 
     let _ = writeln!(xml, "          </spine>");
@@ -1197,19 +1741,384 @@ pub fn export_fcpxml(workspace: &Workspace, project: &Project, revision: &Revisi
     xml
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PathFlavor {
+    Posix,
+    Windows,
+}
+
 fn file_uri(path: &Path) -> String {
-    let raw = path.to_string_lossy().replace('\\', "/");
-    if raw.starts_with('/') {
-        format!("file://{raw}")
-    } else {
-        format!("file:///{raw}")
+    let flavor = if cfg!(windows) { PathFlavor::Windows } else { PathFlavor::Posix };
+    let base = std::env::current_dir().ok();
+    file_uri_with_context(path, flavor, base.as_deref())
+}
+
+/// Convert a local path into an absolute `file:` URI using explicit path
+/// semantics. Keeping the flavor and base directory as parameters lets tests
+/// verify Windows and POSIX behavior on any host.
+fn file_uri_with_context(path: &Path, flavor: PathFlavor, base: Option<&Path>) -> String {
+    let raw = path.to_string_lossy();
+    match flavor {
+        PathFlavor::Posix => {
+            // POSIX paths treat only `/` as a separator. Backslashes and colons
+            // are legitimate filename characters and must be percent-encoded.
+            let absolute = if raw.starts_with('/') {
+                normalize_absolute_path(&raw, 0)
+            } else {
+                let base_raw = base.map(|dir| dir.to_string_lossy().into_owned());
+                match base_raw.as_deref().filter(|dir| dir.starts_with('/')) {
+                    Some(dir) => join_absolute_tail(dir, &raw, 0),
+                    // Explicit fallback when no absolute base is available: root the relative path.
+                    None => normalize_absolute_path(&format!("/{}", raw.trim_start_matches('/')), 0),
+                }
+            };
+            format!("file://{}", encode_uri_path(&absolute))
+        }
+        PathFlavor::Windows => {
+            let slash = raw.replace('\\', "/");
+            let folded = fold_windows_extended_prefix(&slash);
+            if let Some((host, tail)) = split_windows_unc(&folded) {
+                return format!("file://{}{}", encode_uri_path(&host), encode_uri_path(&tail));
+            }
+            if let Some((drive, tail, absolute)) = split_windows_drive(&folded) {
+                if absolute {
+                    return format!("file:///{drive}:{}", encode_uri_path(&tail));
+                }
+                // `C:relative\file.mov` is relative to the current directory on
+                // drive C. Use a same-drive base when available; otherwise fall
+                // back explicitly to that drive's root instead of emitting a
+                // relative/non-absolute URI.
+                let tail = match windows_base(base) {
+                    Some(WindowsBase::Drive(base_drive, base_tail))
+                        if base_drive.eq_ignore_ascii_case(&drive) =>
+                    {
+                        join_absolute_tail(&base_tail, &tail, 0)
+                    }
+                    _ => normalize_absolute_path(&format!("/{tail}"), 0),
+                };
+                return format!("file:///{drive}:{}", encode_uri_path(&tail));
+            }
+            if folded.starts_with('/') {
+                // Root-relative Windows path (`\foo`): anchor to the base drive if known.
+                if let Some(WindowsBase::Drive(drive, _)) = windows_base(base) {
+                    let tail = normalize_absolute_path(&folded, 0);
+                    return format!("file:///{drive}:{}", encode_uri_path(&tail));
+                }
+                return format!("file://{}", encode_uri_path(&normalize_absolute_path(&folded, 0)));
+            }
+            match windows_base(base) {
+                Some(WindowsBase::Drive(drive, base_tail)) => {
+                    let tail = join_absolute_tail(&base_tail, &folded, 0);
+                    format!("file:///{drive}:{}", encode_uri_path(&tail))
+                }
+                Some(WindowsBase::Unc(host, base_tail)) => {
+                    let tail = join_absolute_tail(&base_tail, &folded, 1);
+                    format!("file://{}{}", encode_uri_path(&host), encode_uri_path(&tail))
+                }
+                // Explicit fallback without a base: canonical separators, no platform lookup.
+                None => format!("file:///{}", encode_uri_path(&folded)),
+            }
+        }
     }
 }
 
+enum WindowsBase {
+    Drive(char, String),
+    Unc(String, String),
+}
+
+fn windows_base(base: Option<&Path>) -> Option<WindowsBase> {
+    let base = base?;
+    let slash = base.to_string_lossy().replace('\\', "/");
+    let folded = fold_windows_extended_prefix(&slash);
+    if let Some((host, tail)) = split_windows_unc(&folded) {
+        return Some(WindowsBase::Unc(host, tail));
+    }
+    match split_windows_drive(&folded) {
+        Some((drive, tail, true)) => Some(WindowsBase::Drive(drive, tail)),
+        _ => None,
+    }
+}
+
+fn fold_windows_extended_prefix(raw: &str) -> String {
+    let Some(rest) = raw.strip_prefix("//?/") else {
+        return raw.to_string();
+    };
+    if let Some(unc) = strip_ascii_prefix_ci(rest, "UNC/") {
+        return format!("//{unc}");
+    }
+    rest.to_string()
+}
+
+fn strip_ascii_prefix_ci<'a>(raw: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = raw.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix).then(|| &raw[prefix.len()..])
+}
+
+fn split_windows_unc(raw: &str) -> Option<(String, String)> {
+    let rest = raw.strip_prefix("//")?;
+    if rest.is_empty() {
+        return None;
+    }
+    let (host, tail) = match rest.split_once('/') {
+        Some((host, tail)) => (host, format!("/{tail}")),
+        None => (rest, String::new()),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((host.to_string(), normalize_absolute_path(&tail, 1)))
+}
+
+fn split_windows_drive(raw: &str) -> Option<(char, String, bool)> {
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let drive = char::from(bytes[0]);
+        let rest = &raw[2..];
+        if rest.starts_with('/') {
+            Some((drive, normalize_absolute_path(rest, 0), true))
+        } else {
+            Some((drive, rest.to_string(), false))
+        }
+    } else {
+        None
+    }
+}
+
+fn normalize_absolute_path(raw: &str, min_depth: usize) -> String {
+    let mut segments: Vec<&str> = Vec::new();
+    for segment in raw.split('/') {
+        match segment {
+            "" | "." => {}
+            ".." => {
+                if segments.len() > min_depth {
+                    segments.pop();
+                }
+            }
+            other => segments.push(other),
+        }
+    }
+    if segments.is_empty() {
+        "/".to_string()
+    } else {
+        format!("/{}", segments.join("/"))
+    }
+}
+
+fn join_absolute_tail(base_tail: &str, relative: &str, min_depth: usize) -> String {
+    let mut joined = base_tail.trim_end_matches('/').to_string();
+    if joined.is_empty() {
+        joined.push('/');
+    }
+    if !relative.is_empty() {
+        if !joined.ends_with('/') {
+            joined.push('/');
+        }
+        joined.push_str(relative);
+    }
+    normalize_absolute_path(&joined, min_depth)
+}
+
+/// Percent-encode a URI path using only RFC 3986 unreserved bytes and `/`.
+/// Non-ASCII characters are encoded as UTF-8; `%`, `#`, `?`, `&`, quotes and
+/// other reserved/sub-delimiter characters are encoded too so the original
+/// filename round-trips without XML escaping interfering with the URI layer.
+fn encode_uri_path(raw: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(raw.len());
+    for &byte in raw.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
+            out.push(char::from(byte));
+        } else {
+            out.push('%');
+            out.push(char::from(HEX[usize::from(byte >> 4)]));
+            out.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+    }
+    out
+}
+
 fn xml_escape(s: &str) -> String {
-    s.replace('&', "&amp;")
-        .replace('<', "&lt;")
-        .replace('>', "&gt;")
-        .replace('"', "&quot;")
-        .replace('\'', "&apos;")
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\n' => out.push_str("&#10;"),
+            '\t' => out.push_str("&#9;"),
+            '\r' => out.push_str("&#13;"),
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod fcpxml_uri_tests {
+    use super::{PathFlavor, encode_uri_path, file_uri, file_uri_with_context, xml_escape};
+    use std::path::Path;
+
+    fn windows_uri(raw: &str, base: Option<&str>) -> String {
+        file_uri_with_context(Path::new(raw), PathFlavor::Windows, base.map(Path::new))
+    }
+
+    fn posix_uri(raw: &str, base: Option<&str>) -> String {
+        file_uri_with_context(Path::new(raw), PathFlavor::Posix, base.map(Path::new))
+    }
+
+    #[test]
+    fn file_uri_percent_encodes_utf8_reserved_and_xml_characters() {
+        let raw = "/tmp/素材 100% #1 & 'q' \"dq\" ?.mov";
+        let expected = "file:///tmp/%E7%B4%A0%E6%9D%90%20100%25%20%231%20%26%20%27q%27%20%22dq%22%20%3F.mov";
+        assert_eq!(posix_uri(raw, None), expected);
+        assert_eq!(file_uri(Path::new(raw)), expected);
+        let uri = posix_uri(raw, None);
+        assert_eq!(xml_escape(&uri), uri);
+        assert_eq!(
+            xml_escape("name & <tag> \"q\" 'p' 中文"),
+            "name &amp; &lt;tag&gt; &quot;q&quot; &apos;p&apos; 中文"
+        );
+    }
+
+    #[test]
+    fn file_uri_handles_windows_drive_extended_unc_and_drive_relative_paths() {
+        let expected_drive = "file:///C:/Users/A%20B/%E4%B8%AD%E6%96%87%20%231.mov";
+        assert_eq!(windows_uri(r"C:\Users\A B\中文 #1.mov", None), expected_drive);
+        assert_eq!(windows_uri(r"C:/Users/A B/中文 #1.mov", None), expected_drive);
+        assert_eq!(windows_uri(r"\\?\C:\Users\A B\中文 #1.mov", None), expected_drive);
+        assert_eq!(
+            windows_uri(r"\\?\c:\Users\A B\中文 #1.mov", None),
+            "file:///c:/Users/A%20B/%E4%B8%AD%E6%96%87%20%231.mov"
+        );
+
+        let expected_unc = "file://server/share/A%20B/%E4%B8%AD%E6%96%87.mov";
+        assert_eq!(windows_uri(r"\\server\share\A B\中文.mov", None), expected_unc);
+        assert_eq!(windows_uri(r"\\?\UNC\server\share\A B\中文.mov", None), expected_unc);
+        assert_eq!(windows_uri(r"\\?\unc\server\share\A B\中文.mov", None), expected_unc);
+
+        assert_eq!(
+            windows_uri(r"C:relative\file.mov", Some(r"C:\work\project")),
+            "file:///C:/work/project/relative/file.mov"
+        );
+        // Explicit fallback when the current base is on another drive or unknown.
+        assert_eq!(
+            windows_uri(r"C:relative\file.mov", Some(r"D:\other")),
+            "file:///C:/relative/file.mov"
+        );
+        assert_eq!(windows_uri(r"C:relative\file.mov", None), "file:///C:/relative/file.mov");
+        assert_eq!(
+            windows_uri(r"sub\file.mov", Some(r"C:\work\project")),
+            "file:///C:/work/project/sub/file.mov"
+        );
+        assert_eq!(
+            windows_uri(r"sub\file.mov", Some(r"\\server\share\dir")),
+            "file://server/share/dir/sub/file.mov"
+        );
+        assert_eq!(encode_uri_path("/a:b"), "/a%3Ab");
+    }
+
+    #[test]
+    fn posix_colon_and_backslash_are_not_windows_syntax() {
+        assert_eq!(posix_uri("a:b.mov", Some("/work")), "file:///work/a%3Ab.mov");
+        assert_eq!(posix_uri("a\\b #1.mov", Some("/work")), "file:///work/a%5Cb%20%231.mov");
+        assert_eq!(posix_uri("/tmp/a\\b #1.mov", None), "file:///tmp/a%5Cb%20%231.mov");
+        assert_eq!(posix_uri("/tmp/a:b.mov", None), "file:///tmp/a%3Ab.mov");
+        // The same backslash string uses separator semantics only in Windows flavor.
+        assert_eq!(
+            windows_uri(r"a\b #1.mov", Some(r"C:\work")),
+            "file:///C:/work/a/b%20%231.mov"
+        );
+    }
+
+    #[test]
+    fn xml_escape_preserves_newlines_tabs_and_carriage_returns() {
+        assert_eq!(
+            xml_escape("a\nb\tc\rd&<>\"'中文"),
+            "a&#10;b&#9;c&#13;d&amp;&lt;&gt;&quot;&apos;中文"
+        );
+    }
+}
+
+#[cfg(test)]
+mod fcpxml_anchor_tests {
+    use super::{
+        frames_time, rational_frames_time, rational_frames_time_checked, retimed_duration, speed_time_map,
+    };
+    use crate::time::Rate;
+
+    #[test]
+    fn retime_time_maps_keep_exact_source_and_timeline_boundaries() {
+        let rate = Rate { num: 25, den: 1 };
+        let (start, map) = speed_time_map(50, 550, 400, rate).expect("1.25x map");
+        assert_eq!(start, "40/25s");
+        assert_eq!(
+            map,
+            "<timeMap><timept time=\"0s\" value=\"0s\" interp=\"linear\"/><timept time=\"440/25s\" value=\"550/25s\" interp=\"linear\"/></timeMap>"
+        );
+        let (start, map) = speed_time_map(100, 300, 100, rate).expect("2x map");
+        assert_eq!(start, "50/25s");
+        assert_eq!(
+            map,
+            "<timeMap><timept time=\"0s\" value=\"0s\" interp=\"linear\"/><timept time=\"150/25s\" value=\"300/25s\" interp=\"linear\"/></timeMap>"
+        );
+        // Rounded 2x duration (101 source frames -> 51 timeline frames) ends
+        // at the exact source out 101, not 102.
+        let (start, map) = speed_time_map(0, 101, 51, rate).expect("rounded map");
+        assert_eq!(start, "0s");
+        assert_eq!(
+            map,
+            "<timeMap><timept time=\"0s\" value=\"0s\" interp=\"linear\"/><timept time=\"51/25s\" value=\"101/25s\" interp=\"linear\"/></timeMap>"
+        );
+        // Fractional retimed in-point is reduced exactly.
+        let (start, map) = speed_time_map(51, 151, 80, rate).expect("fractional map");
+        assert_eq!(start, "204/125s");
+        assert_eq!(rational_frames_time(604, 5, rate), "604/125s");
+        assert!(map.contains("time=\"604/125s\" value=\"151/25s\""));
+        assert!(speed_time_map(10, 10, 10, rate).is_none());
+        assert!(speed_time_map(10, 20, 0, rate).is_none());
+    }
+
+    #[test]
+    fn malformed_speeds_and_extreme_frames_are_rejected_or_formatted_without_overflow() {
+        assert_eq!(retimed_duration(100, 0.5), Some(200));
+        assert_eq!(retimed_duration(100, 1.25), Some(80));
+        assert_eq!(retimed_duration(101, 2.0), Some(51));
+        assert_eq!(retimed_duration(1, 4.0), Some(1));
+        for speed in [0.0, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.1, 4.5] {
+            assert_eq!(retimed_duration(100, speed), None, "speed {speed} must be rejected");
+        }
+        assert_eq!(retimed_duration(0, 1.0), None);
+        assert_eq!(retimed_duration(-5, 1.0), None);
+
+        let ntsc = Rate { num: 30_000, den: 1001 };
+        let expected_max = format!("{}/30000s", i128::from(i64::MAX) * 1001);
+        assert_eq!(frames_time(i128::from(i64::MAX), ntsc), expected_max);
+        assert_eq!(
+            frames_time(i128::from(i64::MAX), Rate { num: 25, den: 1 }),
+            format!("{}/25s", i128::from(i64::MAX))
+        );
+        assert_eq!(frames_time(0, Rate { num: 25, den: 1 }), "0/25s");
+        assert_eq!(frames_time(75, Rate { num: 25, den: 1 }), "75/25s");
+        assert_eq!(frames_time(75, Rate { num: 30_000, den: 1001 }), "75075/30000s");
+
+        let huge_timeline = i128::from(1i64 << 62);
+        assert!(speed_time_map(1, i64::MAX, huge_timeline, ntsc).is_none());
+        assert!(speed_time_map(0, 100, 100, Rate { num: 0, den: 1 }).is_none());
+        assert!(speed_time_map(0, 100, 100, Rate { num: 25, den: 0 }).is_none());
+        assert!(speed_time_map(-1, 100, 100, Rate { num: 25, den: 1 }).is_none());
+        assert!(rational_frames_time_checked(
+            i128::MAX - 1,
+            3,
+            Rate { num: 30_000, den: 1001 }
+        )
+        .is_none());
+        assert_eq!(
+            rational_frames_time(i128::MAX - 1, 3, Rate { num: 30_000, den: 1001 }),
+            "0s",
+            "overflowing rational fallback must not panic"
+        );
+    }
 }

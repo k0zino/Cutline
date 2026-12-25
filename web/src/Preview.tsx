@@ -1,16 +1,26 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState, type ReactNode } from "react";
 import * as Menu from "@radix-ui/react-dropdown-menu";
 import * as Tabs from "@radix-ui/react-tabs";
-import { assetPath, moviePath, posterPath, stamp, type Asset, type Design, type EditAction, type LibraryTab, type Mix, type Project, type Rate, type Revision, type Selection, type UpdateProject } from "./api";
+import { assetPath, comparisonFrame, fetchPreviewStatus, moviePath, posterPath, stamp, type Asset, type Design, type EditAction, type LibraryTab, type Mix, type Project, type Rate, type Revision, type Selection, type UpdateProject } from "./api";
 import { CoverActions, CoverEditor } from "./CoverEditor";
 import { SoundLibrary } from "./SoundLibrary";
 import { TranscriptPanel } from "./TranscriptPanel";
 import { Icon, IconButton } from "./Icon";
 import { Timeline, previewKey } from "./Timeline";
+import { createPreviewStore, describePreviewEntry, previewMediaPath, previewPollInterval, previewReducer, type PreviewUiState } from "./previewState";
+import { summarizeRevisionChanges } from "./revisionSummary";
 
 export type Target = { kind: "version" | "asset"; id: string };
 export type Cue = { id: string; frame: number; play: boolean };
 export type PreviewTab = "monitor" | "transcript" | "assets" | "versions";
+
+interface RevisionPreview {
+  view: PreviewUiState;
+  loading: boolean;
+  reloadToken: number;
+  onReload: () => void;
+  onVideoError: (token: number, message: string) => void;
+}
 
 interface Props {
   library: {
@@ -25,6 +35,7 @@ interface Props {
     onSettings: () => void;
   };
   project: Project;
+  maxCaptions: number;
   version?: Revision;
   source?: Asset;
   cue: Cue | null;
@@ -48,8 +59,63 @@ interface Props {
 export function Preview(props: Props) {
   const { project, version, source, disabled, actions, onTarget, onImport, tab, onTab, library } = props;
   const [muted, setMuted] = useState(false);
+  const [previewStore, dispatchPreview] = useReducer(previewReducer, undefined, createPreviewStore);
+  const requestSeq = useRef(0);
+  const [previewReload, setPreviewReload] = useState(0);
+  const revisionKey = version?.id ?? null;
   const media = version ?? source;
   const studio = { ...library, project, disabled, playheads: props.playheads };
+
+  useEffect(() => {
+    dispatchPreview({ type: "select", key: revisionKey });
+  }, [revisionKey]);
+
+  // Key the request by immutable revision id, abort on switch/unmount, and let
+  // the reducer reject late responses from an older request sequence.
+  useEffect(() => {
+    if (!revisionKey) return;
+    const requestId = ++requestSeq.current;
+    dispatchPreview({ type: "request", key: revisionKey, requestId });
+    const controller = new AbortController();
+    let active = true;
+    void fetchPreviewStatus(project.id, revisionKey, controller.signal).then((status) => {
+      if (active) dispatchPreview({ type: "resolve", key: revisionKey, requestId, status });
+    }).catch((reason) => {
+      if (!active || controller.signal.aborted) return;
+      dispatchPreview({
+        type: "reject",
+        key: revisionKey,
+        requestId,
+        message: reason instanceof Error ? reason.message : "无法读取预览状态",
+      });
+    });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [project.id, revisionKey, previewReload]);
+
+  const activePreview = revisionKey ? previewStore.entries[revisionKey] : undefined;
+
+  // Poll only while the current revision is Pending/Generating and no request
+  // is in flight or failing; Playable/Failed/Saved stop automatically.
+  useEffect(() => {
+    if (!revisionKey || !activePreview) return;
+    const interval = previewPollInterval(activePreview.status, activePreview);
+    if (interval === null) return;
+    const timer = window.setTimeout(() => setPreviewReload((value) => value + 1), interval);
+    return () => window.clearTimeout(timer);
+  }, [revisionKey, activePreview]);
+
+  const reloadRevisionPreview = useCallback(() => setPreviewReload((value) => value + 1), []);
+  const previewUi = revisionKey ? describePreviewEntry(activePreview) : undefined;
+  const revisionPreview: RevisionPreview | undefined = version && previewUi ? {
+    view: previewUi,
+    loading: activePreview?.loading ?? false,
+    reloadToken: activePreview?.reloadToken ?? 0,
+    onReload: reloadRevisionPreview,
+    onVideoError: (token, message) => dispatchPreview({ type: "video_error", key: version.id, token, message }),
+  } : undefined;
 
   return <aside className="preview" aria-label="预览侧栏">
     <Tabs.Root className="preview-tabs" value={tab} onValueChange={(value) => onTab(value as PreviewTab)}>
@@ -68,15 +134,25 @@ export function Preview(props: Props) {
       </div>
       <Tabs.Content className="dock-body" value="monitor">
         {media && project.rate ? <Monitor {...props} key={media.id} media={media} rate={version?.rate ?? project.rate}
-          muted={muted} onMute={() => setMuted(!muted)} /> : (
-          <div className="monitor-empty">
-            <Icon name="video" size={22} />尚无可播放的画面
-            <button type="button" onClick={onImport} disabled={disabled}>导入素材</button>
+          muted={muted} onMute={() => setMuted(!muted)} preview={revisionPreview} /> : (
+          <div className="monitor-empty-wrap">
+            <div className="monitor-empty">
+              <Icon name="video" size={22} />尚无可播放的画面
+              <button type="button" onClick={onImport} disabled={disabled}>导入素材</button>
+            </div>
+            <div className="empty-tracks" aria-label="轨道占位概览">
+              <div className="timeline-header"><h2>轨道</h2><span className="timeline-info">导入或绑定工作区后显示多轨时间线</span></div>
+              <div className="track-stack is-placeholder">
+                <div className="track-row"><span className="subtrack-label">字幕</span><div className="subtrack-lane" /></div>
+                <div className="track-row"><span className="subtrack-label">画面 1</span><div className="subtrack-lane placeholder-primary" /></div>
+                <div className="track-row"><span className="subtrack-label">音轨</span><div className="subtrack-lane" /></div>
+              </div>
+            </div>
           </div>
         )}
       </Tabs.Content>
       <Tabs.Content className="dock-body transcript" value="transcript">
-        <TranscriptPanel project={project} source={source} version={version} disabled={disabled}
+        <TranscriptPanel maxCaptions={props.maxCaptions} project={project} source={source} version={version} disabled={disabled}
           onTarget={onTarget} onSelect={props.onSelect} onCompose={props.onCompose}
           onEdit={props.onEdit} onManualEdit={props.onManualEdit} onTab={(next) => onTab(next)} />
       </Tabs.Content>
@@ -120,7 +196,8 @@ export function Preview(props: Props) {
             if (version?.id !== item.id) onTarget({ kind: "version", id: item.id });
             onTab("monitor");
           }}>
-            <img src={posterPath(project.id, item.id)} alt="" loading="lazy" />
+            <img src={posterPath(project.id, item.id)} alt="" loading="lazy"
+              onError={(event) => { event.currentTarget.style.visibility = "hidden"; }} />
             <span className="history-copy">
               <strong>第 {item.number} 版{item.id === project.current && <span className="current-label">当前</span>}</strong>
               <small>{turn?.user}</small>
@@ -135,8 +212,8 @@ export function Preview(props: Props) {
 }
 
 function Monitor({ project, version, source, media, rate, cue, playheads, onCueHandled, selection, disabled, muted,
-  onMute, onTarget, onSelect, onEdit, onManualEdit, onCompose, onActivate }: Props & {
-    media: Asset | Revision; rate: Rate; muted: boolean; onMute: () => void;
+  onMute, onTarget, onSelect, onEdit, onManualEdit, onCompose, onActivate, preview }: Props & {
+    media: Asset | Revision; rate: Rate; muted: boolean; onMute: () => void; preview?: RevisionPreview;
   }) {
   const player = useRef<HTMLVideoElement>(null);
   const shell = useRef<HTMLDivElement>(null);
@@ -145,22 +222,34 @@ function Monitor({ project, version, source, media, rate, cue, playheads, onCueH
   const [unreadable, setUnreadable] = useState(false);
   const [playing, setPlaying] = useState(false);
   const { id, frames: total } = media;
-  const path = version ? moviePath(project.id, id) : `${assetPath(project.id, id)}/source`;
-  const poster = version ? posterPath(project.id, id) : `${assetPath(project.id, id)}/poster`;
+  const showPlayer = !preview || preview.view.showPlayer;
+  const reloadToken = version && preview ? preview.reloadToken : 0;
+  const path = previewMediaPath(version ? moviePath(project.id, id) : `${assetPath(project.id, id)}/source`, reloadToken);
+  const poster = previewMediaPath(version ? posterPath(project.id, id) : `${assetPath(project.id, id)}/poster`, reloadToken);
   const fps = rate.num / rate.den;
+  const summary = useMemo(() => version
+    ? summarizeRevisionChanges(project.revisions, version, project.turns.find((turn) => turn.id === version.turn_id)?.user)
+    : null, [project.revisions, version, project.turns]);
   useEffect(() => { playheads.set(id, frame); }, [id, frame, playheads]);
+  useEffect(() => {
+    setUnreadable(false);
+    if (!showPlayer) setPlaying(false);
+  }, [id, showPlayer, preview?.reloadToken]);
 
-  function seek(frameNumber: number, play = false, end: number | null = null) {
+  const seek = useCallback((frameNumber: number, play = false, end: number | null = null) => {
     const video = player.current;
-    if (!video || unreadable) return;
+    const target = Math.max(0, Math.min(total - 1, frameNumber));
+    if (!video || unreadable || !showPlayer) {
+      setFrame(target);
+      return;
+    }
     playUntil.current = end;
     if (!play) video.pause();
-    const target = Math.max(0, Math.min(total - 1, frameNumber));
     setFrame(target);
     // Seek just inside the frame, avoiding the preceding sample at rounded boundaries.
     video.currentTime = (target + .01) / fps;
     if (play) void video.play().catch(() => {});
-  }
+  }, [fps, total, unreadable, showPlayer]);
 
   function applyCue() {
     if (cue?.id !== id || (player.current?.readyState ?? 0) < 1) return;
@@ -171,7 +260,7 @@ function Monitor({ project, version, source, media, rate, cue, playheads, onCueH
 
   function togglePlayback() {
     const video = player.current;
-    if (!video || unreadable) return;
+    if (!video || unreadable || !showPlayer) return;
     playUntil.current = null;
     if (video.paused) void video.play().catch(() => {});
     else video.pause();
@@ -216,24 +305,46 @@ function Monitor({ project, version, source, media, rate, cue, playheads, onCueH
 
   const selectedId = selection && ("revision_id" in selection ? selection.revision_id : selection.asset_id);
   const history = !!version && project.current !== version.id;
-  const comparison = version && (history ? project.current : version.parent);
+  const comparison = version && project.revisions.find(r => r.id === (history ? project.current : version.parent));
   return <>
     <div className="monitor-bar">
       <SourceMenu project={project} version={version} source={source} onTarget={onTarget} />
       <span className="media-spec">{media.width} × {media.height}<span className="separator">·</span>{fps.toFixed(rate.den === 1 ? 0 : 2)} fps</span>
       {comparison && <button type="button" className="plain compare"
-        onClick={() => onTarget({ kind: "version", id: comparison }, frame)}><Icon name="versions" size={16} />{history ? "回到当前版" : "对比上一版"}</button>}
+        onClick={() => onTarget({ kind: "version", id: comparison.id }, comparisonFrame(version!, comparison, frame))}><Icon name="versions" size={16} />{history ? "回到当前版" : "对比上一版"}</button>}
       {history && <button type="button" className="continue" disabled={disabled}
         onClick={() => onActivate(version.id)}>以此版继续</button>}
       {source && project.current && <button className="plain compare" type="button"
         onClick={() => onTarget({ kind: "version", id: project.current! })}>回到当前版</button>}
     </div>
-    <div className="player-shell" ref={shell}>
+    {summary && <section className="revision-summary" aria-label="版本变更摘要">
+      <div className="revision-summary-head">
+        <strong>{summary.heading}</strong>
+        <span className="revision-summary-tag">变更摘要</span>
+      </div>
+      {summary.instruction && <p className="revision-instruction" title={summary.instruction}>本轮要求：{summary.instruction}</p>}
+      {summary.items.length > 0 && <ul className="revision-summary-list">
+        {summary.items.map((item, index) => <li key={index}>{item}</li>)}
+      </ul>}
+      {summary.note && <p className="revision-note">{summary.note}</p>}
+    </section>}
+    {preview && !preview.view.showPlayer ? (
+      <PreviewStatePanel view={preview.view} version={version} loading={preview.loading} onReload={preview.onReload} />
+    ) : <>
+      {preview?.view.fetchError && <div className="preview-state-notice" role="status">
+        <span>状态刷新失败：{preview.view.fetchError}</span>
+        {preview.view.canRetry && <button type="button" className="plain" disabled={preview.loading} onClick={preview.onReload}>重试刷新</button>}
+      </div>}
+      <div className="player-shell" ref={shell}>
       <div className="monitor">
-        <video ref={player} aria-label={version ? `第 ${version.number} 版播放器` : "素材播放器"}
+        <video key={`${project.id}:${id}:${preview?.reloadToken ?? 0}`} ref={player}
+          aria-label={version ? `第 ${version.number} 版播放器` : "素材播放器"}
           src={path} poster={poster} muted={muted} playsInline preload="metadata"
           style={{ aspectRatio: `${media.width} / ${media.height}` }}
-          onError={() => setUnreadable(true)} onClick={togglePlayback}
+          onError={() => {
+            setUnreadable(true);
+            preview?.onVideoError(preview.reloadToken, "预览视频加载失败");
+          }} onClick={togglePlayback}
           onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)}
           onEnded={() => { setPlaying(false); setFrame(total - 1); playUntil.current = null; }}
           onLoadedMetadata={() => {
@@ -262,12 +373,42 @@ function Monitor({ project, version, source, media, rate, cue, playheads, onCueH
           <IconButton icon="fullscreen" label="全屏播放" size={20} disabled={unreadable} onClick={toggleFullscreen} />
         </div>
       </div>
-    </div>
+      </div>
+    </>}
     <Timeline media={media} assets={project.assets} sounds={project.sounds} projectId={project.id} rate={rate} playhead={frame}
       selection={selectedId === id ? selection : null} disabled={disabled} history={history}
       onSeek={seek} onSelect={onSelect} onEdit={onEdit} onManualEdit={onManualEdit} onCompose={onCompose}
       onPlay={(range) => seek(range.start_frame, true, range.end_frame)} />
   </>;
+}
+
+function PreviewStatePanel({ view, version, loading, onReload }: {
+  view: PreviewUiState; version?: Revision; loading: boolean; onReload: () => void;
+}) {
+  const action = view.canRetry || view.canRefresh
+    ? view.actionLabel ?? (view.canRetry ? "重试" : "刷新状态")
+    : null;
+  const context = version ? `第 ${version.number} 版预览状态` : "预览状态";
+  const role = view.tone === "error" ? "alert" : "status";
+  return <div className={`preview-state-panel tone-${view.tone}`} role={role} aria-live="polite" aria-label={context}>
+    <div className="preview-state-card">
+      <div className="preview-state-heading">
+        <span className={`preview-state-label tone-${view.tone}`}>{view.label}</span>
+        <Icon name="preview" size={18} />
+      </div>
+      <h3>{view.title}</h3>
+      {view.errorMessage && <p className="preview-state-message">{view.errorMessage}</p>}
+      {view.errorCode && <p className="preview-state-code">错误代码：<code>{view.errorCode}</code></p>}
+      {view.fetchError && <p className="preview-state-message">
+        {view.kind === "load_error" ? "读取失败：" : "状态刷新失败："}{view.fetchError}
+      </p>}
+      <p className="preview-state-desc">{view.description}</p>
+      {action && <div className="preview-state-actions">
+        <button type="button" className={view.canRetry ? "primary" : ""} disabled={loading} onClick={onReload}
+          aria-label={`${action}（${context}）`}>{loading ? "正在检查…" : action}</button>
+      </div>}
+    </div>
+  </div>;
 }
 
 function SourceMenu({ project, version, source, onTarget }: {

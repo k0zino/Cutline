@@ -1,0 +1,20 @@
+{
+  "name": "cutline-local",
+  "interface": {
+    "displayName": "Cutline Local"
+  },
+  "plugins": [
+    {
+      "name": "cutline",
+      "source": {
+        "source": "local",
+        "path": "./plugins/cutline"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Productivity"
+    }
+  ]
+}

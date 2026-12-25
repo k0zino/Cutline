@@ -534,6 +534,7 @@ impl PiSession {
             cmd.arg("--thinking").arg(thinking);
         }
 
+        let user_ws = workspace.snapshot().await.workspace_dir;
         cmd.current_dir(&work_dir)
             .env("CUTLINE_URL", format!("http://127.0.0.1:{port}"))
             .env("CUTLINE_PROJECT_ID", project_id.to_string())
@@ -542,6 +543,9 @@ impl PiSession {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        if let Some(ws_dir) = user_ws {
+            cmd.env("CUTLINE_WORKSPACE_DIR", ws_dir);
+        }
         let base_path = crate::platform::augmented_path()
             .or_else(|| env::var_os("PATH"))
             .unwrap_or_default();

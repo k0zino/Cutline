@@ -1,0 +1,35 @@
+{
+  "schema_version": 1,
+  "id": null,
+  "asset_code": null,
+  "tag": null,
+  "language": null,
+  "source_type": null,
+  "split": null,
+  "speaker_id_group": null,
+  "source_group": null,
+  "transcript_version": null,
+  "duration_frames": null,
+  "timebase": {
+    "fps_num": 25,
+    "fps_den": 1,
+    "unit": "frame",
+    "interval": "[start,end)"
+  },
+  "text": null,
+  "words": [],
+  "protected": [],
+  "deletable_ranges": [],
+  "cut_windows": [],
+  "visual_dependencies": [],
+  "disputes": [],
+  "annotator": {
+    "annotator_id": null,
+    "annotation_version": "t11a-v1",
+    "annotated_at": null,
+    "independent_judgment": null,
+    "method": null
+  },
+  "notes": null,
+  "confidence": null
+}

@@ -1,6 +1,6 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import Markdown from "react-markdown";
-import { assetPath, coverPath, moviePath, posterPath, stamp, type Design, type LibraryTab, type Mix, type Project, type Revision, type Selection, type Turn, type TurnUsage } from "./api";
+import { assetPath, clipEnd, coverPath, folderBasename, moviePath, posterPath, stamp, type Design, type LibraryTab, type Mix, type Project, type Revision, type Selection, type Turn, type TurnUsage } from "./api";
 import { Icon, IconButton, Mark } from "./Icon";
 
 interface Props {
@@ -8,12 +8,13 @@ interface Props {
   opening: boolean;
   canImport: boolean;
   onImport: () => void;
+  onWorkspace: () => void;
   onPlay: (revision: Revision, frame?: number) => void;
   onSelection: (selection: Selection) => void;
   onAssets: (tab: LibraryTab, draft?: Design | Mix) => void;
 }
 
-export function Conversation({ project, opening, canImport, onImport, onPlay, onSelection, onAssets }: Props) {
+export function Conversation({ project, opening, canImport, onImport, onWorkspace, onPlay, onSelection, onAssets }: Props) {
   const log = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
   const [away, setAway] = useState(false);
@@ -40,13 +41,30 @@ export function Conversation({ project, opening, canImport, onImport, onPlay, on
         onSelection={onSelection} onAssets={onAssets} />)}
     </div> : <div className="reading-column start">
       <Mark size={38} />
-      <h2>{opening ? "正在打开…" : project?.assets.length ? "想怎么剪？" : "开始一段新剪辑"}</h2>
-      {!opening && (project?.assets.length ? <button className="ready-assets" type="button" onClick={() => onAssets("video")}>
-        <span>{project.assets.slice(0, 3).map((asset) => <img key={asset.id} src={`${assetPath(project.id, asset.id)}/poster`} alt="" />)}</span>
-        {project.assets.length} 个素材<Icon name="right" size={14} />
-      </button> : <p><button className="import-link" type="button" disabled={!canImport} onClick={onImport}>
-        <Icon name="upload" size={16} />导入素材
-      </button>或将视频、声音、图片拖到这里</p>)}
+      <h2>{opening ? "正在打开…" : project?.assets.length || project?.sounds.length || project?.artwork.length ? "想怎么剪？" : "开始一段新剪辑"}</h2>
+      {!opening && (project?.assets.length || project?.sounds.length || project?.artwork.length ? <div className="start-ready">
+        {project.assets.length > 0 && <button className="ready-assets" type="button" onClick={() => onAssets("video")}>
+          <span>{project.assets.slice(0, 3).map((asset) => <img key={asset.id} src={`${assetPath(project.id, asset.id)}/poster`} alt="" />)}</span>
+          {project.assets.length} 段视频{project.sounds.length ? ` · ${project.sounds.length} 音频` : ""}{project.artwork.length ? ` · ${project.artwork.length} 图片` : ""}<Icon name="right" size={14} />
+        </button>}
+        <button className="import-link workspace-chip" type="button" disabled={!canImport} onClick={onWorkspace}
+          title={project.workspace_dir ?? "绑定本地素材工作区目录"}>
+          <Icon name="folder" size={15} />
+          {project.workspace_dir
+            ? `${folderBasename(project.workspace_dir)}${project.workspace_files?.length ? ` · ${project.workspace_files.length} 份文稿` : ""}`
+            : "绑定工作区目录"}
+        </button>
+      </div> : <div className="start-actions">
+        <p className="start-buttons">
+          <button className="import-link primary-action" type="button" disabled={!canImport} onClick={onWorkspace}>
+            <Icon name="folder" size={16} />设置工作区目录
+          </button>
+          <button className="import-link" type="button" disabled={!canImport} onClick={onImport}>
+            <Icon name="upload" size={16} />导入素材
+          </button>
+        </p>
+        <p className="start-hint">绑定文件夹即可自动读取里面的视频、音频、图片与脚本，也可直接把文件拖到这里</p>
+      </div>)}
     </div>}
   </div>
     {away && <div className="jump"><IconButton icon="latest" label="回到最新消息" onClick={jumpToLast} /></div>}
@@ -197,10 +215,33 @@ function VersionResult({ project, revision, onPlay }: {
           ? `${revision.mix.cues.length} 段混音` : `${revision.clips.length} 个片段`}
         {(revision.overlays?.length ?? 0) > 0 && <><span className="separator">·</span>{1 + new Set((revision.overlays ?? []).map(o => o.track ?? 1)).size} 轨画面</>}
         {(revision.captions?.length ?? 0) > 0 && <><span className="separator">·</span>{revision.captions!.length} 字幕</>}</small>
+      <MiniTrackBars revision={revision} />
     </span>
     <Icon name="open" size={17} />
   </button>;
 }
+
+const MiniTrackBars = memo(function MiniTrackBars({ revision }: { revision: Revision }) {
+  const total = Math.max(1, revision.frames);
+  const totalMs = Math.max(1, Math.round(total * 1000 * revision.rate.den / revision.rate.num));
+  const overlays = revision.overlays ?? [];
+  const captions = revision.captions ?? [];
+  const cues = revision.mix.cues ?? [];
+  return <span className="mini-tracks" aria-hidden="true">
+    {captions.length > 0 && <span className="mini-lane">
+      {captions.map((c, i) => <i key={i} className="mini-seg cap" style={{ left: `${c.start_frame * 100 / total}%`, width: `${Math.max(1.5, (c.end_frame - c.start_frame) * 100 / total)}%` }} />)}
+    </span>}
+    {overlays.length > 0 && <span className="mini-lane">
+      {overlays.map((o, i) => <i key={i} className="mini-seg ov" style={{ left: `${o.start_frame * 100 / total}%`, width: `${Math.max(1.5, (o.end_frame - o.start_frame) * 100 / total)}%` }} />)}
+    </span>}
+    <span className="mini-lane">
+      {revision.clips.map((c, i) => <i key={i} className="mini-seg spine" style={{ left: `${c.start_frame * 100 / total}%`, width: `${Math.max(1.5, (clipEnd(c) - c.start_frame) * 100 / total - (revision.clips.length > 1 ? 0.6 : 0))}%` }} />)}
+    </span>
+    {cues.length > 0 && <span className="mini-lane">
+      {cues.map((c, i) => <i key={i} className="mini-seg aud" style={{ left: `${Math.min(99, c.at_ms * 100 / totalMs)}%`, width: `${Math.max(1.5, Math.min(100, c.duration_ms * 100 / totalMs))}%` }} />)}
+    </span>}
+  </span>;
+});
 
 export function selectionLabel(project: Project, selection: Selection) {
   if ("asset_id" in selection) {
@@ -210,6 +251,14 @@ export function selectionLabel(project: Project, selection: Selection) {
   }
   const revision = project.revisions.find((entry) => entry.id === selection.revision_id);
   if (!revision) return "时间线选区";
+  if ("caption_id" in selection) {
+    const text = revision.captions?.find(c => c.id === selection.caption_id)?.text ?? "";
+    return `第 ${revision.number} 版 · 字幕「${text.slice(0, 28)}${text.length > 28 ? "…" : ""}」 · ${stamp(selection.start_frame, revision.rate, true)}`;
+  }
+  if ("overlay_id" in selection) {
+    const index = revision.overlays?.findIndex(o => o.id === selection.overlay_id) ?? -1;
+    return `第 ${revision.number} 版 · 叠画 ${index + 1} · ${stamp(selection.start_frame, revision.rate, true)}`;
+  }
   const index = revision.clips.findIndex((clip) => clip.id === selection.clip_id);
   return `第 ${revision.number} 版${index >= 0 ? ` · 片段 ${index + 1}` : ""} · ${stamp(selection.start_frame, revision.rate, true)}–${stamp(selection.end_frame, revision.rate, true)}`;
 }

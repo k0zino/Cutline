@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "status": "reserved_for_t11_b",
+  "note": "T11-B 预留问卷契约：尚无授权真实素材、真实听者或投票数据；本文件只固定字段、随机化与统计口径，不包含任何伪造结果。",
+  "independent_judgment": {
+    "enabled": false,
+    "description": "隐藏版本，逐段独立询问：愿意在这一版上继续微调，还是宁愿重剪。",
+    "holdout_segments": 10,
+    "voters_per_segment": 3,
+    "native_speaker_required": true,
+    "blind_versions": true,
+    "choices": ["continue_refining", "rather_reselect"],
+    "reason_required_if_rather_reselect": true,
+    "human_reference_mixins": "separate_statistics",
+    "recommended_threshold": {
+      "segments_with_at_least_2_continue_refining": 8,
+      "total_holdout_segments": 10
+    }
+  },
+  "randomized_pairwise": {
+    "enabled": false,
+    "description": "完成独立判断后，再将当前剪法与新版按随机顺序配对呈现，记录原始票数。",
+    "randomize_order": true,
+    "order_options": ["current_first", "candidate_first"],
+    "outcomes": ["candidate_better", "current_better", "tie"],
+    "target_candidate_win_rate": 0.7,
+    "win_rate_denominator": "all_votes_including_ties",
+    "ties_reported_separately": true,
+    "keep_raw_votes": true,
+    "semantic_error_blocks_release": true
+  },
+  "vote_record_required_fields": [
+    "vote_id",
+    "sample_id",
+    "pair_id",
+    "stage",
+    "presentation_order",
+    "outcome",
+    "voter_id_anon",
+    "voted_at",
+    "reason",
+    "semantic_error_observed"
+  ],
+  "recorded_votes": []
+}

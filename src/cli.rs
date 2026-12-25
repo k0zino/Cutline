@@ -1,16 +1,40 @@
-//! Thin local CLI client (`cutline import|audio|cover|export|tool ...`) used inside Pi's shell
-//! so low-frequency capabilities (cover design, Openverse audio search, synth SFX, media import,
-//! audio signal measurement, SRT/FCPXML export) require zero persistent tool-schema tokens.
-use std::{env, path::PathBuf, time::Duration};
+//! Cutline CLI: thin local helper (`cutline import|audio|cover|export|tool ...`) used inside Pi's
+//! shell for low-frequency capabilities (cover design, Openverse audio search, synth SFX, media
+//! import, audio signal measurement, SRT/FCPXML export), plus standalone project commands
+//! (`cutline project open|locate ...`, `cutline inspect ...`, T09-A) that never read the Pi
+//! session environment (`CUTLINE_URL` / `CUTLINE_INTERNAL_TOKEN` / `CUTLINE_PROJECT_ID`).
+use std::{
+    env,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use anyhow::Context;
 use reqwest::Client;
+use serde::Serialize;
 use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::application::{
+    ApplicationError,
+    inspect::InspectProjectContent,
+    locate::{self, InspectOptions, ProjectSummary},
+};
 
 pub fn is_subcommand(first_arg: &str) -> bool {
     matches!(
         first_arg,
-        "help" | "--help" | "-h" | "import" | "audio" | "cover" | "export" | "tool"
+        "help"
+            | "--help"
+            | "-h"
+            | "import"
+            | "audio"
+            | "cover"
+            | "export"
+            | "tool"
+            | "project"
+            | "inspect"
+            | "mcp"
     )
 }
 
@@ -21,6 +45,9 @@ pub async fn run_cli(args: &[String]) -> anyhow::Result<()> {
             print_help();
             Ok(())
         }
+        "project" => run_project_cli(&args[1..]).await,
+        "inspect" => run_inspect_cli(&args[1..]).await,
+        "mcp" => run_mcp_cli(&args[1..]).await,
         "import" => cmd_import(&args[1..]).await,
         "audio" => cmd_audio(&args[1..]).await,
         "cover" => cmd_cover(&args[1..]).await,
@@ -36,7 +63,19 @@ fn print_help() {
 Cutline CLI (Pi shell helper & local server)
 
 Server mode:
-  cutline [--open] [--desktop]
+  cutline [workspace_folder] [--open] [--desktop]
+
+Standalone project commands (no running Cutline/Pi session required):
+  cutline project open <folder> [--data <dir>]
+  cutline project locate <folder> [--data <dir>]
+  cutline inspect <folder> [--data <dir>] [--compact] [--detail json] [--project <uuid>]
+  Output is one JSON object on stdout (success) or one JSON error object on stderr (failure).
+  Exit codes: 0 success, 2 arguments/unauthorized directory, 3 project not found/mismatch, 1 other errors.
+
+Standalone MCP stdio server (no running Cutline/Pi session required):
+  cutline mcp serve [--data <dir>] [--verbose]
+  cutline mcp --help
+  Newline-delimited JSON-RPC 2.0 on stdin/stdout (stdout protocol only). EOF exits 0.
 
 Project commands (inside Cutline Pi work/ shell):
   cutline import <video|sound|artwork> <path> [--name <title>]
@@ -289,4 +328,434 @@ async fn cmd_raw_tool(args: &[String]) -> anyhow::Result<()> {
     let res = invoke_internal(tool, arguments).await?;
     print_text_blocks(&res);
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Standalone project commands (T09-A)
+//
+// Arguments:
+//   cutline project open <folder> [--data <dir>]
+//   cutline project locate <folder> [--data <dir>]
+//   cutline inspect <folder> [--data <dir>] [--compact] [--detail json] [--project <uuid>]
+// Only the `--flag value` form is accepted; duplicate value flags, unknown
+// flags, extra positional arguments, blank folders, malformed UUIDs, and
+// `--detail` values other than `json` fail with `invalid_arguments`. A folder
+// whose name begins with `-` must be passed as `./-name`. Folder and `--data`
+// paths keep their original bytes (leading/trailing spaces are significant);
+// `trim()` is used only to decide whether an argument is blank.
+// `--detail json` turns on JSON detail (and forces JSON content even if
+// `--compact` is also present, mirroring `application::inspect::inspect_project`).
+//
+// Success (exit 0, stderr empty, stdout exactly one newline-terminated JSON line):
+//   project.open:
+//     {"ok":true,"command":"project.open","project":{"id","name","workspace_dir",
+//      "version_count","current_revision","created"},"data_dir":"..."}
+//   project.locate:
+//     {"ok":true,"command":"project.locate","project":{"id","name","workspace_dir",
+//      "version_count","current_revision"},"data_dir":"..."}
+//   inspect:
+//     {"ok":true,"command":"inspect","project":{"id","name","workspace_dir",
+//      "version_count","current_revision"},"data_dir":"...","summary":"...",
+//      "content":<project_view JSON object | compact digest string>}
+//   `current_revision` is {"id":"<uuid>","number":N} or null. Keys are emitted
+//   in the declaration order of the response structs above.
+//
+// Failure (exit code by category, stdout empty, stderr exactly one JSON line):
+//   {"ok":false,"error":{"code":"<snake_case>","message":"..."}}
+//   2 = invalid_arguments / unauthorized_directory
+//   3 = project_not_found / project_mismatch
+//   1 = store_locked / store_open / workspace_sync / workspace_busy / internal
+// Messages are fixed strings; only unknown/duplicate argument errors echo the
+// offending argument token (deterministic for the same input).
+//
+// These commands never call `invoke_internal`, never read `CUTLINE_URL`,
+// `CUTLINE_INTERNAL_TOKEN`, or `CUTLINE_PROJECT_ID`, and never start a server.
+// ---------------------------------------------------------------------------
+
+#[derive(Serialize)]
+struct CliErrorEnvelope {
+    ok: bool,
+    error: CliErrorBody,
+}
+
+#[derive(Serialize)]
+struct CliErrorBody {
+    code: &'static str,
+    message: String,
+}
+
+#[derive(Serialize)]
+struct ProjectEnvelope<'a> {
+    ok: bool,
+    command: &'static str,
+    project: &'a ProjectSummary,
+    data_dir: &'a Path,
+}
+
+#[derive(Serialize)]
+struct InspectEnvelope<'a> {
+    ok: bool,
+    command: &'static str,
+    project: &'a ProjectSummary,
+    data_dir: &'a Path,
+    summary: &'a str,
+    content: InspectContent,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum InspectContent {
+    Json(Value),
+    Compact(String),
+}
+
+fn invalid_arguments(message: impl Into<String>) -> ApplicationError {
+    ApplicationError::new(locate::ERR_INVALID_ARGUMENTS, message)
+}
+
+fn exit_code_for(code: &str) -> i32 {
+    match code {
+        locate::ERR_INVALID_ARGUMENTS | locate::ERR_UNAUTHORIZED_DIRECTORY => 2,
+        locate::ERR_PROJECT_NOT_FOUND | locate::ERR_PROJECT_MISMATCH => 3,
+        _ => 1,
+    }
+}
+
+/// Write one JSON error line to stderr (stdout stays empty) and exit with the category code.
+fn exit_with_error(error: &ApplicationError) -> ! {
+    let payload = CliErrorEnvelope {
+        ok: false,
+        error: CliErrorBody {
+            code: error.code,
+            message: error.message.clone(),
+        },
+    };
+    match serde_json::to_string(&payload) {
+        Ok(text) => eprintln!("{text}"),
+        Err(_) => eprintln!(
+            r#"{{"ok":false,"error":{{"code":"internal","message":"无法序列化错误输出"}}}}"#
+        ),
+    }
+    std::process::exit(exit_code_for(error.code));
+}
+
+fn print_json<T: Serialize>(payload: &T) {
+    match serde_json::to_string(payload) {
+        Ok(text) => println!("{text}"),
+        Err(_) => exit_with_error(&ApplicationError::new(
+            locate::ERR_INTERNAL,
+            "无法序列化 JSON 输出",
+        )),
+    }
+}
+
+struct FolderDataArgs {
+    folder: String,
+    data: Option<String>,
+}
+
+struct InspectArgs {
+    folder: String,
+    data: Option<String>,
+    compact: bool,
+    detail: Option<String>,
+    project: Option<Uuid>,
+}
+
+fn take_flag_value(
+    args: &[String],
+    index: &mut usize,
+    flag: &str,
+) -> Result<String, ApplicationError> {
+    let value = args
+        .get(*index + 1)
+        .ok_or_else(|| invalid_arguments(format!("{flag} 缺少参数值")))?;
+    if value.trim().is_empty() || value.starts_with("--") {
+        return Err(invalid_arguments(format!("{flag} 缺少参数值")));
+    }
+    let value = value.clone();
+    *index += 2;
+    Ok(value)
+}
+
+fn parse_folder_data(args: &[String]) -> Result<FolderDataArgs, ApplicationError> {
+    let mut folder: Option<String> = None;
+    let mut data: Option<String> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        if arg == "--data" {
+            if data.is_some() {
+                return Err(invalid_arguments("参数重复: --data"));
+            }
+            data = Some(take_flag_value(args, &mut index, "--data")?);
+        } else if arg.starts_with('-') {
+            return Err(invalid_arguments(format!("未知参数: {arg}")));
+        } else if arg.trim().is_empty() {
+            return Err(invalid_arguments("缺少工作区目录参数"));
+        } else if folder.is_some() {
+            return Err(invalid_arguments("多余的位置参数"));
+        } else {
+            folder = Some(arg.clone());
+            index += 1;
+        }
+    }
+    let folder = folder.ok_or_else(|| invalid_arguments("缺少工作区目录参数"))?;
+    Ok(FolderDataArgs { folder, data })
+}
+
+fn parse_inspect_args(args: &[String]) -> Result<InspectArgs, ApplicationError> {
+    let mut folder: Option<String> = None;
+    let mut data: Option<String> = None;
+    let mut compact = false;
+    let mut detail: Option<String> = None;
+    let mut project: Option<Uuid> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = &args[index];
+        match arg.as_str() {
+            "--data" => {
+                if data.is_some() {
+                    return Err(invalid_arguments("参数重复: --data"));
+                }
+                data = Some(take_flag_value(args, &mut index, "--data")?);
+            }
+            "--compact" => {
+                compact = true;
+                index += 1;
+            }
+            "--detail" => {
+                if detail.is_some() {
+                    return Err(invalid_arguments("参数重复: --detail"));
+                }
+                let value = take_flag_value(args, &mut index, "--detail")?;
+                if value.trim() != "json" {
+                    return Err(invalid_arguments("--detail 仅支持 json"));
+                }
+                detail = Some("json".into());
+            }
+            "--project" => {
+                if project.is_some() {
+                    return Err(invalid_arguments("参数重复: --project"));
+                }
+                let value = take_flag_value(args, &mut index, "--project")?;
+                let id = value
+                    .trim()
+                    .parse::<Uuid>()
+                    .map_err(|_| invalid_arguments("--project 需要有效的项目 UUID"))?;
+                project = Some(id);
+            }
+            _ if arg.starts_with('-') => {
+                return Err(invalid_arguments(format!("未知参数: {arg}")));
+            }
+            _ if arg.trim().is_empty() => {
+                return Err(invalid_arguments("缺少工作区目录参数"));
+            }
+            _ => {
+                if folder.is_some() {
+                    return Err(invalid_arguments("多余的位置参数"));
+                }
+                folder = Some(arg.clone());
+                index += 1;
+            }
+        }
+    }
+    let folder = folder.ok_or_else(|| invalid_arguments("缺少工作区目录参数"))?;
+    Ok(InspectArgs {
+        folder,
+        data,
+        compact,
+        detail,
+        project,
+    })
+}
+
+async fn run_project_cli(args: &[String]) -> anyhow::Result<()> {
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    let rest = if args.is_empty() { &[][..] } else { &args[1..] };
+    match sub {
+        "open" => {
+            let parsed = parse_folder_data(rest).unwrap_or_else(|error| exit_with_error(&error));
+            let data_dir = locate::resolve_data_dir(parsed.data.as_deref())
+                .unwrap_or_else(|error| exit_with_error(&error));
+            let outcome = locate::open_project(&parsed.folder, &data_dir)
+                .await
+                .unwrap_or_else(|error| exit_with_error(&error));
+            print_json(&ProjectEnvelope {
+                ok: true,
+                command: "project.open",
+                project: &outcome.project,
+                data_dir: &outcome.data_dir,
+            });
+            Ok(())
+        }
+        "locate" => {
+            let parsed = parse_folder_data(rest).unwrap_or_else(|error| exit_with_error(&error));
+            let data_dir = locate::resolve_data_dir(parsed.data.as_deref())
+                .unwrap_or_else(|error| exit_with_error(&error));
+            let outcome = locate::locate_project(&parsed.folder, &data_dir)
+                .await
+                .unwrap_or_else(|error| exit_with_error(&error));
+            print_json(&ProjectEnvelope {
+                ok: true,
+                command: "project.locate",
+                project: &outcome.project,
+                data_dir: &outcome.data_dir,
+            });
+            Ok(())
+        }
+        "" | "help" | "--help" | "-h" => exit_with_error(&invalid_arguments(
+            "用法: cutline project <open|locate> <folder> [--data <dir>]",
+        )),
+        other => exit_with_error(&invalid_arguments(format!(
+            "未知 project 子命令: {other}（支持 open、locate）"
+        ))),
+    }
+}
+
+async fn run_inspect_cli(args: &[String]) -> anyhow::Result<()> {
+    let parsed = parse_inspect_args(args).unwrap_or_else(|error| exit_with_error(&error));
+    let data_dir = locate::resolve_data_dir(parsed.data.as_deref())
+        .unwrap_or_else(|error| exit_with_error(&error));
+    let options = InspectOptions {
+        compact: parsed.compact,
+        detail: parsed.detail,
+        expected_project: parsed.project,
+    };
+    let outcome = locate::inspect_project_at(&parsed.folder, &data_dir, &options)
+        .await
+        .unwrap_or_else(|error| exit_with_error(&error));
+    let content = match outcome.content {
+        InspectProjectContent::Json(value) => InspectContent::Json(value),
+        InspectProjectContent::CompactText(text) => InspectContent::Compact(text),
+    };
+    print_json(&InspectEnvelope {
+        ok: true,
+        command: "inspect",
+        project: &outcome.project,
+        data_dir: &outcome.data_dir,
+        summary: &outcome.summary,
+        content,
+    });
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Standalone MCP stdio server (T09-B)
+//
+// Usage:
+//   cutline mcp serve [--data <dir>] [--verbose]
+//   cutline mcp --help
+//
+// The data directory is resolved once at startup with the same precedence as
+// T09-A (`--data`, non-empty CUTLINE_DATA, ./data) and is never overridden by
+// tool arguments. stdout carries only newline-delimited JSON-RPC protocol
+// messages; diagnostics go to stderr and are silent unless --verbose is used.
+// ---------------------------------------------------------------------------
+
+struct McpServeArgs {
+    data: Option<String>,
+    verbose: bool,
+}
+
+fn parse_mcp_serve_args(args: &[String]) -> Result<McpServeArgs, ApplicationError> {
+    let mut data: Option<String> = None;
+    let mut verbose = false;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--data" => {
+                if data.is_some() {
+                    return Err(invalid_arguments("参数重复: --data"));
+                }
+                data = Some(take_flag_value(args, &mut index, "--data")?);
+            }
+            "--verbose" => {
+                verbose = true;
+                index += 1;
+            }
+            other => return Err(invalid_arguments(format!("未知参数: {other}"))),
+        }
+    }
+    Ok(McpServeArgs { data, verbose })
+}
+
+fn print_mcp_help() {
+    println!(
+        "{}",
+        "\
+Cutline MCP stdio server
+
+Usage:
+  cutline mcp serve [--data <dir>] [--verbose]
+  cutline mcp --help
+
+Transport:
+  Newline-delimited JSON-RPC 2.0 on stdin/stdout (MCP stdio, UTF-8).
+  stdout carries only protocol JSON; diagnostics go to stderr and are silent unless --verbose.
+  EOF on stdin waits for received requests, cancels active jobs and exits with status 0.
+  Notifications (objects without id, including malformed params/method) never receive a response.
+  JSON parse errors return -32700 id:null; invalid requests with id return -32600/-32602.
+  JSON-RPC batch arrays are accepted only after initialize negotiates 2025-03-26 or 2024-11-05;
+  2025-06-18, uninitialized and unknown versions reject arrays with -32600 id:null.
+
+Data directory (fixed for the server session):
+  --data <dir>  >  non-empty CUTLINE_DATA  >  ./data
+  Tool arguments cannot override the data directory; workspace folders inside it are rejected.
+
+Methods:
+  initialize, notifications/initialized, ping, tools/list, tools/call,
+  notifications/cancelled (cancels an in-flight request id)
+
+Tools:
+  project_open { folder }
+    Creates/binds a project and syncs its workspace; may import/normalize media and generate
+    poster/cover files (not pure read-only; creates no timeline revision).
+  project_locate { folder }
+    Read-only lookup of an already-bound project; never scans or creates data/projects.
+  inspect_project { folder, compact?, detail?, project_id? }
+    Read-only timeline inspection (Store lock and interrupted running-turn recovery still apply).
+  export_timeline { folder, format: \"fcpxml\"|\"srt\", version?, project_id?, job? }
+    Read-only FCPXML 1.10 / SRT text export (no files written, no new revision); job=true returns
+    a queryable job id. FCPXML output is not verified by importing into Final Cut Pro.
+  job_status { job_id }
+  job_cancel { job_id }
+
+Contracts and limits:
+  Optional string fields (detail, project_id, version) are omitted or strings; explicit null is
+  rejected with -32602. Unknown fields are rejected with -32602.
+  Default limits: stdin line 2 MiB, output JSON value 32 MiB, job result 8 MiB, max 64 jobs.
+  Output limits count compact JSON value bytes, not including the trailing newline.
+  Oversized input lines return -32600 id:null; oversized output/tool results become structured
+  errors; oversized job results fail as result_too_large; the job table evicts the oldest
+  terminal job first and rejects new jobs with job_limit_exceeded when all 64 are active.
+
+Current coverage: the six tools above only. Dedicated import_media, transcription, editing,
+preview, cover/audio helpers and export-to-disk are not registered yet; FCPXML text output has
+not been validated by importing into Final Cut Pro."
+    );
+}
+
+async fn run_mcp_cli(args: &[String]) -> anyhow::Result<()> {
+    let sub = args.first().map(String::as_str).unwrap_or("");
+    let rest = if args.is_empty() { &[][..] } else { &args[1..] };
+    match sub {
+        "help" | "--help" | "-h" => {
+            print_mcp_help();
+            Ok(())
+        }
+        "serve" => {
+            let parsed = parse_mcp_serve_args(rest).unwrap_or_else(|error| exit_with_error(&error));
+            let data_dir = locate::resolve_data_dir(parsed.data.as_deref())
+                .unwrap_or_else(|error| exit_with_error(&error));
+            let server = std::sync::Arc::new(crate::mcp::McpServer::new(data_dir));
+            server.serve_stdio(parsed.verbose).await
+        }
+        "" => exit_with_error(&invalid_arguments(
+            "用法: cutline mcp serve [--data <dir>] [--verbose]（或 cutline mcp --help）",
+        )),
+        other => exit_with_error(&invalid_arguments(format!(
+            "未知 mcp 子命令: {other}（支持 serve；cutline mcp --help 查看用法）"
+        ))),
+    }
 }

@@ -1,3 +1,6 @@
+import { adaptPreviewStatus, type PreviewStatus } from "./previewState";
+export type { PreviewError, PreviewState, PreviewStatus } from "./previewState";
+
 export interface Rate {
   num: number;
   den: number;
@@ -189,9 +192,11 @@ export type UpdateProject = (path: string, data: object, signal?: AbortSignal) =
 export type Selection = {
   start_frame: number;
   end_frame: number;
-} & ({ revision_id: string; clip_id: string | null } | { asset_id: string });
+} & ({ asset_id: string } | ({ revision_id: string } & (
+  | { clip_id: string | null } | { caption_id: string } | { overlay_id: string }
+)));
 
-export type EditAction = "append" | "remove_range" | "keep_range";
+export type EditAction = "remove_caption" | "remove_overlay" | "append" | "remove_range" | "keep_range";
 
 export interface TimelinePreview {
   frames: number[];
@@ -236,6 +241,7 @@ export interface Entry extends ProjectIdentity {
   cover_asset: string | null;
   asset_count: number;
   version_count: number;
+  workspace_dir?: string | null;
 }
 
 export function projectEntry(project: Project): Entry {
@@ -245,7 +251,35 @@ export function projectEntry(project: Project): Entry {
     cover_asset: project.assets[0]?.id ?? null,
     asset_count: project.assets.length + project.artwork.length + project.sounds.length,
     version_count: project.revisions.length,
+    workspace_dir: project.workspace_dir ?? null,
   };
+}
+
+export function folderBasename(raw?: string | null): string {
+  if (!raw) return "";
+  const trimmed = raw.replace(/[\\/]+$/, "");
+  const idx = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
+  return idx >= 0 ? trimmed.slice(idx + 1) || trimmed : trimmed;
+}
+
+export interface DirListing {
+  current: string;
+  parent: string | null;
+  roots: { label: string; path: string }[];
+  dirs: { name: string; path: string; media_count: number }[];
+  counts: { videos: number; sounds: number; images: number; docs: number };
+}
+
+export interface WorkspaceSyncResponse {
+  project: Project;
+  summary: {
+    workspace_dir: string;
+    added_videos: number;
+    added_sounds: number;
+    added_images: number;
+    total_docs: number;
+    skipped_errors: string[];
+  } | null;
 }
 
 export interface Project extends ProjectIdentity {
@@ -253,13 +287,18 @@ export interface Project extends ProjectIdentity {
   assets: Asset[];
   revisions: Revision[];
   current: string | null;
+  previews?: Record<string, PreviewStatus>;
   turns: Turn[];
   covers: Cover[];
   artwork: { id: string; name: string; model: string | null; width: number; height: number }[];
   sounds: Sound[];
+  workspace_dir?: string | null;
+  workspace_files?: string[];
+  workspace_issues?: string[];
 }
 
 export interface Health {
+  max_captions: number;
   runtime?: "pi" | "responses";
   model: string;
   pi_provider?: string;
@@ -316,12 +355,18 @@ export async function request<T>(path: string, body?: object, signal?: AbortSign
 
 export const projectPath = (id: string) => `/api/projects/${id}`;
 export const moviePath = (project: string, version: string) => `${projectPath(project)}/versions/${version}/video`;
+export const previewStatusPath = (project: string, version: string) => `${projectPath(project)}/versions/${version}/preview`;
 export const fcpxmlPath = (project: string, version: string) => `${projectPath(project)}/versions/${version}/fcpxml`;
 export const srtPath = (project: string, version: string) => `${projectPath(project)}/versions/${version}/srt`;
 export const posterPath = (project: string, version: string) => `${projectPath(project)}/versions/${version}/poster`;
 export const assetPath = (project: string, asset: string) => `${projectPath(project)}/assets/${asset}`;
 export const transcriptPath = (project: string, asset: string) => `${assetPath(project, asset)}/transcript`;
 export const coverPath = (project: string, cover: string) => `${projectPath(project)}/covers/${cover}`;
+
+export async function fetchPreviewStatus(project: string, version: string, signal?: AbortSignal): Promise<PreviewStatus> {
+  const raw = await request<unknown>(previewStatusPath(project, version), undefined, signal);
+  return adaptPreviewStatus(raw);
+}
 
 export function clipDuration(clip: Clip) {
   const src = clip.out_frame - clip.in_frame;
@@ -331,6 +376,31 @@ export function clipDuration(clip: Clip) {
 
 export function clipEnd(clip: Clip) {
   return clip.start_frame + clipDuration(clip);
+}
+
+// Match the same occurrence of a source frame across trims, splits, moves and speed changes.
+// For a deleted frame use the closest surviving frame, or the nearest timeline time if the asset is gone.
+export function comparisonFrame(from: Revision, to: Revision, frame: number) {
+  const origin = from.clips.find(c => c.start_frame <= frame && frame < clipEnd(c));
+  const fallback = Math.min(to.frames - 1, Math.max(0, frame));
+  if (!origin) return fallback;
+  const src = Math.min(origin.out_frame - 1, origin.in_frame + (frame - origin.start_frame) * (origin.speed ?? 1));
+  let best = fallback;
+  let distance = Infinity;
+  let same = false;
+  for (const clip of to.clips) {
+    if (clip.asset_id !== origin.asset_id) continue;
+    const at = Math.max(clip.in_frame, Math.min(clip.out_frame - 1, src));
+    const delta = Math.abs(at - src);
+    const mapped = Math.min(clipEnd(clip) - 1, clip.start_frame + Math.round((at - clip.in_frame) / (clip.speed ?? 1)));
+    const exact = clip.id === origin.id;
+    if (delta < distance || (delta === distance && (exact !== same ? exact : Math.abs(mapped - frame) < Math.abs(best - frame)))) {
+      best = mapped;
+      same = exact;
+      distance = delta;
+    }
+  }
+  return best;
 }
 
 export function stamp(frames: number, rate: Rate, precise = false) {

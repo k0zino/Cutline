@@ -2,7 +2,7 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
-    body::Body,
+    body::{Body, Bytes},
     extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
@@ -20,17 +20,25 @@ use uuid::Uuid;
 
 use crate::{
     agent::{self, Provider},
+    application::speech::{
+        SpeechApplicationError, SpeechApplicationErrorCode, SpeechIndexRegistrationOutcome,
+        SpeechRevisionRecord, SpeechSubmitOutcome, load_revision_speech_records,
+        parse_speech_index_registration_body, parse_speech_request_body, register_speech_index,
+        submit_speech_edit_value,
+    },
     audio::{self, Mix, catalog},
     cover::{self, Design, Generation},
     media::{self, EngineStatus, Engines},
     pi::{PiModelsSnapshot, PiRuntime},
     project::{
         self, Canvas, Caption, Edit, FrameSpan, MAX_ASSETS, MixInput, Operation, OverlayInput,
-        Project, Selection, Transition, Turn,
+        PreviewState, PreviewStatus, Project, Selection, Transition, Turn,
     },
     render,
     store::{ProjectEntry, Store, Workspace},
+    subtitles,
     transcribe,
+    workspace_sync,
 };
 
 const MAX_UPLOAD: usize = 2 * 1024 * 1024 * 1024;
@@ -43,9 +51,30 @@ pub struct App {
     pub pi: Option<Arc<PiRuntime>>,
 }
 
+fn versioned_index_html() -> &'static str {
+    static HTML: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HTML.get_or_init(|| {
+        let raw = include_str!("../web/dist/index.html");
+        let mut hash: u64 = 0xcbf29ce484222325;
+        for chunk in [
+            include_str!("../web/dist/assets/app.js").as_bytes(),
+            include_str!("../web/dist/assets/ui.js").as_bytes(),
+            include_str!("../web/dist/assets/app.css").as_bytes(),
+        ] {
+            for &b in chunk {
+                hash ^= u64::from(b);
+                hash = hash.wrapping_mul(0x100000001b3);
+            }
+        }
+        let tag = format!("{hash:012x}");
+        raw.replace("/assets/app.js", &format!("/assets/app.js?v={tag}"))
+            .replace("/assets/app.css", &format!("/assets/app.css?v={tag}"))
+    })
+}
+
 pub fn routes(app: Arc<App>, port: u16) -> Router {
     Router::new()
-        .route("/", get(|| async { Html(include_str!("../web/dist/index.html")) }))
+        .route("/", get(|| async { Html(versioned_index_html()) }))
         .route("/assets/app.js", get(|| async {
             ([("content-type", "text/javascript; charset=utf-8")], include_str!("../web/dist/assets/app.js"))
         }))
@@ -65,11 +94,14 @@ pub fn routes(app: Arc<App>, port: u16) -> Router {
         .route("/api/status", get(status))
         .route("/api/models", get(models))
         .route("/api/model", post(configure))
+        .route("/api/fs/list", post(list_fs))
+        .route("/api/fs/pick", post(pick_fs))
         .route("/api/projects", get(projects).post(create))
         .route("/api/projects/{id}", get(project))
         .route("/api/projects/{id}/events", get(project_events))
         .route("/api/projects/{id}/internal/tool", post(internal_tool))
         .route("/api/projects/{id}/name", post(rename))
+        .route("/api/projects/{id}/workspace", post(manage_workspace))
         .route("/api/projects/{id}/assets", post(import).layer(DefaultBodyLimit::max(MAX_UPLOAD + 64 * 1024)))
         .route("/api/projects/{id}/assets/{asset}/source", get(source))
         .route("/api/projects/{id}/assets/{asset}/poster", get(poster))
@@ -88,8 +120,15 @@ pub fn routes(app: Arc<App>, port: u16) -> Router {
         .route("/api/projects/{id}/timeline/{kind}/{item}", get(timeline))
         .route("/api/projects/{id}/turns", post(prompt))
         .route("/api/projects/{id}/edits", post(edit))
+        .route("/api/projects/{id}/speech/indexes", post(speech_register_index))
+        .route("/api/projects/{id}/speech/edits", post(speech_submit_edit))
+        .route(
+            "/api/projects/{id}/speech/revisions/{version}/records",
+            get(speech_revision_records),
+        )
         .route("/api/projects/{id}/turns/{turn}/stop", post(stop))
         .route("/api/projects/{id}/current", post(activate))
+        .route("/api/projects/{id}/versions/{version}/preview", get(version_preview))
         .route("/api/projects/{id}/versions/{version}/video", get(movie))
         .route("/api/projects/{id}/versions/{version}/fcpxml", get(fcpxml))
         .route("/api/projects/{id}/versions/{version}/srt", get(srt))
@@ -160,6 +199,7 @@ struct Health {
     model_ready: bool,
     model_origin: String,
     engines: EngineStatus,
+    max_captions: usize,
 }
 
 async fn status(State(app): State<Arc<App>>) -> Json<Health> {
@@ -175,6 +215,7 @@ async fn status(State(app): State<Arc<App>>) -> Json<Health> {
             model_ready: st.ready,
             model_origin: st.origin,
             engines: app.health.clone(),
+        max_captions: project::MAX_CAPTIONS,
         });
     }
     Json(Health {
@@ -186,6 +227,7 @@ async fn status(State(app): State<Arc<App>>) -> Json<Health> {
         image_model: provider.image_model.clone(),
         model_origin: provider.origin(),
         engines: app.health.clone(),
+        max_captions: project::MAX_CAPTIONS,
     })
 }
 
@@ -277,9 +319,132 @@ impl Name {
     }
 }
 
-async fn create(State(app): State<Arc<App>>, Json(body): Json<Name>) -> ApiResult<(StatusCode, Json<Project>)> {
-    let project = app.store.create(body.checked()?.into()).await.map_err(ApiError::internal)?;
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CreateProject {
+    #[serde(default)]
+    name: String,
+    workspace_dir: Option<String>,
+}
+
+async fn create(State(app): State<Arc<App>>, Json(body): Json<CreateProject>) -> ApiResult<(StatusCode, Json<Project>)> {
+    let checked_name = Name { name: body.name }.checked()?.to_owned();
+    if let Some(raw_ws) = body.workspace_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let expanded = workspace_sync::expand_user_path(raw_ws);
+        let valid = workspace_sync::validate_workspace_dir(&expanded, app.store.data_dir()).map_err(ApiError::bad)?;
+        if let Some(existing) = app.store.find_by_workspace_dir(&valid).await {
+            let _guard = existing.acquire().map_err(ApiError::conflict)?;
+            workspace_sync::sync_workspace_locked(&app.engines, &existing, app.store.data_dir(), None)
+                .await
+                .map_err(ApiError::bad)?;
+            return Ok((StatusCode::OK, Json(existing.snapshot().await)));
+        }
+        let created = app.store.create(checked_name).await.map_err(ApiError::internal)?;
+        let ws = workspace(&app, created.id).await?;
+        let _guard = ws.acquire().map_err(ApiError::conflict)?;
+        workspace_sync::sync_workspace_locked(&app.engines, &ws, app.store.data_dir(), Some(valid))
+            .await
+            .map_err(ApiError::bad)?;
+        return Ok((StatusCode::CREATED, Json(ws.snapshot().await)));
+    }
+    let project = app.store.create(checked_name).await.map_err(ApiError::internal)?;
     Ok((StatusCode::CREATED, Json(project)))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FsListRequest {
+    path: Option<String>,
+}
+
+async fn list_fs(State(app): State<Arc<App>>, Json(body): Json<FsListRequest>) -> ApiResult<Json<workspace_sync::DirListing>> {
+    let data_dir = app.store.data_dir().to_path_buf();
+    let raw = body.path;
+    let listing = tokio::time::timeout(
+        Duration::from_secs(4),
+        tokio::task::spawn_blocking(move || workspace_sync::list_directory(raw.as_deref(), &data_dir)),
+    )
+    .await
+    .map_err(|_| ApiError::bad("读取该目录超时（若系统弹出了文件夹访问权限提示，请允许后重试）"))?
+    .map_err(ApiError::internal)?
+    .map_err(ApiError::bad)?;
+    Ok(Json(listing))
+}
+
+#[derive(Serialize)]
+struct PickedFolder {
+    path: Option<String>,
+}
+
+async fn pick_fs() -> ApiResult<Json<PickedFolder>> {
+    let chosen = workspace_sync::pick_system_folder().await.map_err(ApiError::bad)?;
+    Ok(Json(PickedFolder {
+        path: chosen.map(|p| p.to_string_lossy().into_owned()),
+    }))
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum WorkspaceAction {
+    Bind { path: String },
+    Sync,
+    Clear,
+}
+
+#[derive(Serialize)]
+struct WorkspaceResponse {
+    project: Project,
+    summary: Option<workspace_sync::SyncSummary>,
+}
+
+async fn manage_workspace(
+    State(app): State<Arc<App>>,
+    Path(id): Path<Uuid>,
+    Json(action): Json<WorkspaceAction>,
+) -> ApiResult<Json<WorkspaceResponse>> {
+    let ws = workspace(&app, id).await?;
+    let _write = ws.acquire().map_err(ApiError::conflict)?;
+    match action {
+        WorkspaceAction::Bind { path } => {
+            let trimmed = path.trim();
+            if trimmed.is_empty() {
+                return Err(ApiError::bad("请选择或输入工作区目录路径"));
+            }
+            let expanded = workspace_sync::expand_user_path(trimmed);
+            let summary = workspace_sync::sync_workspace_locked(
+                &app.engines,
+                &ws,
+                app.store.data_dir(),
+                Some(expanded),
+            )
+            .await
+            .map_err(ApiError::bad)?;
+            Ok(Json(WorkspaceResponse {
+                project: ws.snapshot().await,
+                summary: Some(summary),
+            }))
+        }
+        WorkspaceAction::Sync => {
+            let summary = workspace_sync::sync_workspace_locked(
+                &app.engines,
+                &ws,
+                app.store.data_dir(),
+                None,
+            )
+            .await
+            .map_err(ApiError::bad)?;
+            Ok(Json(WorkspaceResponse {
+                project: ws.snapshot().await,
+                summary: Some(summary),
+            }))
+        }
+        WorkspaceAction::Clear => {
+            let project = workspace_sync::clear_workspace_locked(&ws)
+                .await
+                .map_err(ApiError::internal)?;
+            Ok(Json(WorkspaceResponse { project, summary: None }))
+        }
+    }
 }
 
 async fn rename(State(app): State<Arc<App>>, Path(id): Path<Uuid>, Json(body): Json<Name>) -> ApiResult<Json<Project>> {
@@ -299,20 +464,19 @@ async fn project(State(app): State<Arc<App>>, Path(id): Path<Uuid>) -> ApiResult
     Ok(Json(workspace(&app, id).await?.snapshot().await))
 }
 
-async fn project_events(State(app): State<Arc<App>>, Path(id): Path<Uuid>) -> ApiResult<Response> {
+#[derive(Deserialize)]
+struct EventQuery {
+    #[serde(default)]
+    delta: bool,
+}
+
+async fn project_events(State(app): State<Arc<App>>, Path(id): Path<Uuid>, Query(q): Query<EventQuery>) -> ApiResult<Response> {
     let workspace = workspace(&app, id).await?;
     let mut rx = workspace.subscribe();
     let (mut writer, reader) = tokio::io::duplex(64 * 1024);
     tokio::spawn(async move {
-        let send_snapshot = async |writer: &mut tokio::io::DuplexStream| -> bool {
-            let project = workspace.snapshot().await;
-            let Ok(json) = serde_json::to_string(&project) else { return false };
-            let payload = format!("data: {json}\n\n");
-            writer.write_all(payload.as_bytes()).await.is_ok()
-        };
-        if !send_snapshot(&mut writer).await {
-            return;
-        }
+        let Ok((mut generation, initial)) = workspace.stream_event(None).await else { return };
+        if writer.write_all(initial.as_bytes()).await.is_err() { return; }
         let mut last_sent = tokio::time::Instant::now();
         loop {
             tokio::select! {
@@ -325,9 +489,9 @@ async fn project_events(State(app): State<Arc<App>>, Path(id): Path<Uuid>) -> Ap
                         tokio::time::sleep(Duration::from_millis(35) - elapsed).await;
                     }
                     let _ = rx.borrow_and_update();
-                    if !send_snapshot(&mut writer).await {
-                        break;
-                    }
+                    let Ok((next, payload)) = workspace.stream_event(q.delta.then_some(generation)).await else { break };
+                    generation = next;
+                    if writer.write_all(payload.as_bytes()).await.is_err() { break; }
                     last_sent = tokio::time::Instant::now();
                 }
                 _ = tokio::time::sleep(Duration::from_secs(15)) => {
@@ -446,7 +610,7 @@ async fn import_sound(State(app): State<Arc<App>>, Path(id): Path<Uuid>, mut bod
     let name = file.file_name().unwrap_or("本地音频").rsplit(['/', '\\']).next().unwrap_or_default()
         .chars().filter(|c| !c.is_control()).take(120).collect();
     let bytes = file.bytes().await.map_err(|_| ApiError::bad("音频上传不完整或超过 64 MiB"))?.to_vec();
-    let input = audio::Input { name, bytes, credit: None, synth: None };
+    let input = audio::Input { name, bytes, credit: None, synth: None, workspace_rel: None };
     audio::import(&app.engines, &workspace, input, None).await.map_err(ApiError::bad)?;
     Ok(Json(workspace.snapshot().await))
 }
@@ -462,7 +626,7 @@ async fn collect_sound(
 
 async fn sound_file(State(app): State<Arc<App>>, Path((id, key)): Path<(Uuid, Uuid)>, request: Request) -> ApiResult<Response> {
     let workspace = workspace(&app, id).await?;
-    workspace.snapshot().await.sound(key).map_err(ApiError::missing)?;
+    workspace.read(|p| p.sound(key).map(|_| ())).await.map_err(ApiError::missing)?;
     serve_file(workspace.sound_path(key), request).await
 }
 
@@ -566,6 +730,14 @@ async fn prompt(State(app): State<Arc<App>>, Path(id): Path<Uuid>, Json(body): J
     if text.is_empty() || text.chars().count() > 4000 {
         return Err(ApiError::bad("请输入 1–4000 字的剪辑要求"));
     }
+    if workspace.read(|p| p.workspace_dir.is_some()).await
+        && let Err(err) = workspace_sync::sync_workspace_locked(&app.engines, &workspace, app.store.data_dir(), None).await
+    {
+        workspace.update(|p| {
+            p.workspace_issues = vec![err.to_string()];
+            Ok(())
+        }).await.map_err(ApiError::internal)?;
+    }
     let model_name = if let Some(pi) = &app.pi {
         let st = pi.status().await;
         if !st.ready {
@@ -634,6 +806,9 @@ struct ManualEdit {
     clear_transition: bool,
     canvas: Option<Canvas>,
     captions: Option<Vec<Caption>>,
+    asset_id: Option<Uuid>,
+    #[serde(default)]
+    caption_mode: subtitles::Mode,
     overlays: Option<Vec<OverlayInput>>,
 }
 
@@ -642,6 +817,8 @@ struct ManualEdit {
 enum Action {
     Append,
     RemoveRange,
+    RemoveCaption,
+    RemoveOverlay,
     RemoveRanges,
     KeepRange,
     Mix,
@@ -651,6 +828,7 @@ enum Action {
     SetClip,
     Canvas,
     Captions,
+    GenerateCaptions,
     Overlays,
 }
 
@@ -671,6 +849,8 @@ async fn edit(State(app): State<Arc<App>>, Path(id): Path<Uuid>, Json(body): Jso
     let mut edit_captions = None;
     let mut edit_overlays = None;
     let mut edit_mix = None;
+    let mut caption_ops = Vec::new();
+    let mut overlay_ops = Vec::new();
     let (description, operations) = match body.action {
         Action::Append => match (body.selection, body.mix.is_some()) {
             (Some(Selection::Source { asset_id, start_frame, end_frame }), false) => (
@@ -682,6 +862,20 @@ async fn edit(State(app): State<Arc<App>>, Path(id): Path<Uuid>, Json(body): Jso
             ),
             _ => return Err(ApiError::bad("操作与选区类型不符")),
         },
+        Action::RemoveCaption => {
+            let Some(Selection::Caption { caption_id, .. }) = body.selection else {
+                return Err(ApiError::bad("请选择要删除的字幕"));
+            };
+            caption_ops.push(project::CaptionOp::Remove { id: caption_id.to_string() });
+            ("删除字幕", Vec::new())
+        }
+        Action::RemoveOverlay => {
+            let Some(Selection::Overlay { overlay_id, .. }) = body.selection else {
+                return Err(ApiError::bad("请选择要删除的叠画"));
+            };
+            overlay_ops.push(project::OverlayOp::Remove { id: overlay_id.to_string() });
+            ("删除叠画", Vec::new())
+        }
         Action::RemoveRange => match (body.selection, body.mix.is_some()) {
             (Some(Selection::Timeline { start_frame, end_frame, .. }), false) =>
                 ("删除选区", vec![Operation::RemoveRange { start_frame, end_frame }]),
@@ -740,6 +934,17 @@ async fn edit(State(app): State<Arc<App>>, Path(id): Path<Uuid>, Json(body): Jso
             edit_canvas = Some(body.canvas.ok_or_else(|| ApiError::bad("请指定画幅"))?);
             ("切换画幅", Vec::new())
         }
+        Action::GenerateCaptions => {
+            let asset = body.asset_id.ok_or_else(|| ApiError::bad("请选择已转写的素材"))?;
+            edit_captions = Some(subtitles::from_cache(&workspace, &project, asset, body.caption_mode)
+                .await.map_err(ApiError::bad)?);
+            let label = match body.caption_mode {
+                subtitles::Mode::Merge => "补充字幕",
+                subtitles::Mode::Replace => "更新素材字幕",
+                subtitles::Mode::Rebuild => "重新生成全部对白字幕",
+            };
+            (label, Vec::new())
+        }
         Action::Captions => {
             edit_captions = Some(body.captions.ok_or_else(|| ApiError::bad("请提供字幕列表"))?);
             ("更新字幕", Vec::new())
@@ -759,9 +964,9 @@ async fn edit(State(app): State<Arc<App>>, Path(id): Path<Uuid>, Json(body): Jso
         duck_music: None,
         canvas: edit_canvas,
         overlays: edit_overlays,
-        overlay_ops: Vec::new(),
+        overlay_ops,
         captions: edit_captions,
-        caption_ops: Vec::new(),
+        caption_ops,
     }).map_err(ApiError::bad)?;
     let cancel = CancellationToken::new();
     let started = workspace.begin(turn.clone(), cancel.clone()).await.map_err(ApiError::internal)?;
@@ -771,6 +976,82 @@ async fn edit(State(app): State<Arc<App>>, Path(id): Path<Uuid>, Json(body): Jso
         agent::run(&workspace, turn.id, cancel, task).await;
     });
     Ok((StatusCode::ACCEPTED, Json(started)))
+}
+
+async fn speech_register_index(
+    State(app): State<Arc<App>>,
+    Path(id): Path<Uuid>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<SpeechIndexRegistrationOutcome>), SpeechApiError> {
+    let workspace = speech_workspace(&app, id).await?;
+    let registration = parse_speech_index_registration_body(&body)
+        .map_err(|error| SpeechApiError::application(error, &workspace))?;
+    let project = workspace.snapshot().await;
+    let outcome = register_speech_index(&workspace, &project, registration)
+        .map_err(|error| SpeechApiError::application(error, &workspace))?;
+    let status = if outcome.replayed {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
+    Ok((status, Json(outcome)))
+}
+
+async fn speech_submit_edit(
+    State(app): State<Arc<App>>,
+    Path(id): Path<Uuid>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<SpeechSubmitOutcome>), SpeechApiError> {
+    let workspace = speech_workspace(&app, id).await?;
+    let request_value = parse_speech_request_body(&body)
+        .map_err(|error| SpeechApiError::application(error, &workspace))?;
+    let outcome = submit_speech_edit_value(workspace.as_ref(), &request_value)
+        .await
+        .map_err(|error| SpeechApiError::application(error, &workspace))?;
+    let status = if outcome.replayed {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
+    Ok((status, Json(outcome)))
+}
+
+async fn speech_revision_records(
+    State(app): State<Arc<App>>,
+    Path((id, version)): Path<(Uuid, String)>,
+) -> Result<Json<SpeechRevisionRecord>, SpeechApiError> {
+    let workspace = speech_workspace(&app, id).await?;
+    let project = workspace.snapshot().await;
+    let revision_id = project.resolve_revision_id(&version).map_err(|error| {
+        let application_error = SpeechApplicationError::new(
+            SpeechApplicationErrorCode::RevisionNotFound,
+            "$.version",
+            format!("找不到剪辑版本「{}」", version.trim()),
+        )
+        .with_context(json!({
+            "reason": "revision_not_found",
+            "version": version,
+            "available_versions": project.revisions.len(),
+            "detail": error.to_string(),
+        }));
+        SpeechApiError::application(application_error, &workspace)
+    })?;
+    let record = load_revision_speech_records(&workspace, revision_id)
+        .map_err(|error| SpeechApiError::application(error, &workspace))?
+        .ok_or_else(|| {
+            let application_error = SpeechApplicationError::new(
+                SpeechApplicationErrorCode::RevisionNotFound,
+                "$.version",
+                format!("剪辑版本「{}」没有口播接缝记录", version.trim()),
+            )
+            .with_context(json!({
+                "reason": "speech_record_not_found",
+                "version": version,
+                "revision_id": revision_id,
+            }));
+            SpeechApiError::application(application_error, &workspace)
+        })?;
+    Ok(Json(record))
 }
 
 async fn stop(State(app): State<Arc<App>>, Path((id, turn)): Path<(Uuid, Uuid)>) -> ApiResult<StatusCode> {
@@ -807,20 +1088,19 @@ async fn activate(State(app): State<Arc<App>>, Path(id): Path<Uuid>, Json(body):
 
 async fn source(State(app): State<Arc<App>>, Path((id, asset)): Path<(Uuid, Uuid)>, request: Request) -> ApiResult<Response> {
     let workspace = workspace(&app, id).await?;
-    let project = workspace.snapshot().await;
-    let asset = project.asset(asset).map_err(ApiError::missing)?;
-    serve_file(workspace.source_path(asset), request).await
+    let asset = workspace.read(|p| p.asset(asset).cloned()).await.map_err(ApiError::missing)?;
+    serve_file(workspace.source_path(&asset), request).await
 }
 
 async fn poster(State(app): State<Arc<App>>, Path((id, asset)): Path<(Uuid, Uuid)>, request: Request) -> ApiResult<Response> {
     let workspace = workspace(&app, id).await?;
-    workspace.snapshot().await.asset(asset).map_err(ApiError::missing)?;
+    workspace.read(|p| p.asset(asset).map(|_| ())).await.map_err(ApiError::missing)?;
     serve_file(workspace.poster_path(asset), request).await
 }
 
 async fn get_transcript(State(app): State<Arc<App>>, Path((id, asset)): Path<(Uuid, Uuid)>) -> ApiResult<Json<Option<transcribe::Transcript>>> {
     let workspace = workspace(&app, id).await?;
-    workspace.snapshot().await.asset(asset).map_err(ApiError::missing)?;
+    workspace.read(|p| p.asset(asset).map(|_| ())).await.map_err(ApiError::missing)?;
     Ok(Json(transcribe::load_cached(&workspace.asset_transcript_path(asset)).await))
 }
 
@@ -898,8 +1178,7 @@ async fn timeline(
     State(app): State<Arc<App>>, Path((id, kind, item)): Path<(Uuid, String, Uuid)>,
 ) -> ApiResult<impl IntoResponse> {
     let workspace = workspace(&app, id).await?;
-    let project = workspace.snapshot().await;
-    let (path, frames, rate, audio, cuts) = match kind.as_str() {
+    let (path, frames, rate, audio, cuts) = workspace.read(|project| Ok::<_, ApiError>(match kind.as_str() {
         "asset" => {
             let asset = project.asset(item).map_err(ApiError::missing)?;
             let rate = project.rate.ok_or_else(|| ApiError::bad("工程还没有帧率"))?;
@@ -907,12 +1186,17 @@ async fn timeline(
         }
         "version" => {
             let version = project.revision(item).map_err(ApiError::missing)?;
-            let audio = !version.mix.cues.is_empty() || version.clips.iter().any(|c| project.asset(c.asset_id).is_ok_and(|a| a.has_audio));
+            let path = workspace.revision_dir(item).join("preview.mp4");
+            let status = project.preview_status(item, path.is_file()).map_err(ApiError::missing)?;
+            if !status.is_playable() || !path.is_file() {
+                return Err(ApiError::missing(preview_unavailable_message(&status, "视频")));
+            }
+            let audio = !version.mix.cues.is_empty() || audio::has_timeline_audio(project, version);
             let cuts = version.clips.iter().skip(1).map(|clip| clip.start_frame).collect();
-            (workspace.revision_dir(item).join("preview.mp4"), version.frames, version.rate, audio, cuts)
+            (path, version.frames, version.rate, audio, cuts)
         }
         _ => return Err(ApiError::missing("找不到预览对象")),
-    };
+    })).await?;
     // Assets and versions are immutable. Build sidecars lazily, including for old projects.
     let cache = workspace.dir.join(format!("timeline-{item}.json"));
     let data = match tokio::fs::read(&cache).await {
@@ -944,6 +1228,28 @@ struct DownloadQuery {
     download: bool,
 }
 
+async fn version_preview(
+    State(app): State<Arc<App>>,
+    Path((id, version)): Path<(Uuid, Uuid)>,
+) -> ApiResult<Json<PreviewStatus>> {
+    let workspace = workspace(&app, id).await?;
+    let status = workspace.preview_status(version).await.map_err(ApiError::missing)?;
+    Ok(Json(status))
+}
+
+fn preview_unavailable_message(status: &PreviewStatus, label: &str) -> String {
+    match status.state {
+        PreviewState::Failed => {
+            let reason = status.error.as_ref().map(|error| error.message.as_str()).unwrap_or("未知原因");
+            format!("该版本预览{label}不可用：{reason}")
+        }
+        PreviewState::Generating => format!("该版本预览{label}正在生成中"),
+        PreviewState::Pending => format!("该版本预览{label}等待生成"),
+        PreviewState::Saved => format!("该版本已保存，尚未生成预览{label}"),
+        PreviewState::Playable => format!("该版本预览{label}文件不存在"),
+    }
+}
+
 async fn movie(
     State(app): State<Arc<App>>,
     Path((id, version)): Path<(Uuid, Uuid)>,
@@ -951,11 +1257,15 @@ async fn movie(
     request: Request,
 ) -> ApiResult<Response> {
     let workspace = workspace(&app, id).await?;
-    let project = workspace.snapshot().await;
-    let revision = project.revision(version).map_err(ApiError::missing)?;
-    let mut response = serve_file(workspace.revision_dir(version).join("preview.mp4"), request).await?;
+    let number = workspace.read(|p| p.revision(version).map(|r| r.number)).await.map_err(ApiError::missing)?;
+    let status = workspace.preview_status(version).await.map_err(ApiError::missing)?;
+    let path = workspace.revision_dir(version).join("preview.mp4");
+    if !status.is_playable() || !path.is_file() {
+        return Err(ApiError::missing(preview_unavailable_message(&status, "视频")));
+    }
+    let mut response = serve_file(path, request).await?;
     if query.download && response.status().is_success() {
-        let disposition = format!("attachment; filename=\"cutline-v{}.mp4\"", revision.number);
+        let disposition = format!("attachment; filename=\"cutline-v{number}.mp4\"");
         response.headers_mut().insert(header::CONTENT_DISPOSITION, HeaderValue::from_str(&disposition).unwrap());
     }
     Ok(response)
@@ -967,8 +1277,12 @@ async fn version_poster(
     request: Request,
 ) -> ApiResult<Response> {
     let workspace = workspace(&app, id).await?;
-    workspace.snapshot().await.revision(version).map_err(ApiError::missing)?;
-    serve_file(workspace.revision_dir(version).join("poster.jpg"), request).await
+    let status = workspace.preview_status(version).await.map_err(ApiError::missing)?;
+    let path = workspace.revision_dir(version).join("poster.jpg");
+    if !status.is_playable() || !path.is_file() {
+        return Err(ApiError::missing(preview_unavailable_message(&status, "封面")));
+    }
+    serve_file(path, request).await
 }
 
 async fn serve_file(path: PathBuf, request: Request) -> ApiResult<Response> {
@@ -1011,5 +1325,140 @@ impl ApiError {
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         (self.0, Json(json!({"error": self.1}))).into_response()
+    }
+}
+
+async fn speech_workspace(app: &App, id: Uuid) -> Result<Arc<Workspace>, SpeechApiError> {
+    workspace(app, id).await.map_err(|ApiError(status, message)| {
+        let code = if status == StatusCode::NOT_FOUND {
+            "project_not_found"
+        } else {
+            "storage"
+        };
+        SpeechApiError::plain(
+            status,
+            code,
+            "$.project_id",
+            message,
+            json!({"project_id": id}),
+        )
+    })
+}
+
+/// Structured JSON error for the new `/speech/*` routes.
+///
+/// Old routes keep [`ApiError`]'s `{ "error": "<message>" }` shape unchanged.
+/// The new routes return `{ "ok": false, "error": { code, path, message,
+/// context, speech_error? } }`, matching the CLI JSON error convention.
+struct SpeechApiError {
+    status: StatusCode,
+    error: Value,
+}
+
+impl SpeechApiError {
+    fn plain(
+        status: StatusCode,
+        code: &str,
+        path: &str,
+        message: impl Into<String>,
+        context: Value,
+    ) -> Self {
+        Self {
+            status,
+            error: json!({
+                "code": code,
+                "path": path,
+                "message": message.into(),
+                "context": context,
+            }),
+        }
+    }
+
+    fn application(error: SpeechApplicationError, workspace: &Workspace) -> Self {
+        let status = speech_error_status(error.code);
+        let mut value = serde_json::to_value(&error).unwrap_or_else(|_| {
+            json!({
+                "code": error.code.as_str(),
+                "path": error.path,
+                "message": error.message,
+                "context": error.context,
+            })
+        });
+        sanitize_workspace_paths(&mut value, &workspace.dir);
+        Self { status, error: value }
+    }
+}
+
+impl IntoResponse for SpeechApiError {
+    fn into_response(self) -> Response {
+        #[derive(Serialize)]
+        struct SpeechErrorEnvelope<'a> {
+            ok: bool,
+            error: &'a Value,
+        }
+        (
+            self.status,
+            Json(SpeechErrorEnvelope {
+                ok: false,
+                error: &self.error,
+            }),
+        )
+            .into_response()
+    }
+}
+
+/// Stable HTTP status mapping for application speech error codes.
+///
+/// - 400: invalid_request, invalid_snapshot, invalid_timing,
+///   asset_mapping_missing, asset_mapping_invalid, invalid_plan
+/// - 404: unknown_snapshot, revision_not_found
+/// - 409: stale_snapshot, stale_revision, conflict, locked_region,
+///   snapshot_conflict, project_mismatch, store_locked (writer busy)
+/// - 500: corrupt_record, storage
+fn speech_error_status(code: SpeechApplicationErrorCode) -> StatusCode {
+    use SpeechApplicationErrorCode as Code;
+    match code {
+        Code::InvalidRequest
+        | Code::InvalidSnapshot
+        | Code::InvalidTiming
+        | Code::AssetMappingMissing
+        | Code::AssetMappingInvalid
+        | Code::InvalidPlan => StatusCode::BAD_REQUEST,
+        Code::UnknownSnapshot | Code::RevisionNotFound => StatusCode::NOT_FOUND,
+        Code::ProjectMismatch
+        | Code::StaleRevision
+        | Code::StaleSnapshot
+        | Code::LockedRegion
+        | Code::Conflict
+        | Code::StoreLocked
+        | Code::SnapshotConflict => StatusCode::CONFLICT,
+        Code::CorruptRecord | Code::Storage => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+fn sanitize_workspace_paths(value: &mut Value, workspace_dir: &std::path::Path) {
+    fn walk(value: &mut Value, raw: &str) {
+        match value {
+            Value::String(text) => {
+                if text.contains(raw) {
+                    *text = text.replace(raw, "$WORKSPACE");
+                }
+            }
+            Value::Array(items) => {
+                for item in items {
+                    walk(item, raw);
+                }
+            }
+            Value::Object(map) => {
+                for item in map.values_mut() {
+                    walk(item, raw);
+                }
+            }
+            _ => {}
+        }
+    }
+    let raw = workspace_dir.to_string_lossy();
+    if !raw.is_empty() {
+        walk(value, raw.as_ref());
     }
 }

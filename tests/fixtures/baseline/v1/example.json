@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "sample_id": "example-cold-01",
+  "asset_id": "demo-10min-zh-01",
+  "instruction": "剪掉口误和重录，保留强调，加中文字幕，完成接缝检查，交付可审片版本。",
+  "model": "example-model-v1",
+  "system": "example-host / macOS arm64 / 16 GB / FFmpeg 7.1 / H.264",
+  "commit": "d925906",
+  "cache_state": "cold",
+  "first_reviewable_ms": 180000,
+  "encode_count": 1,
+  "peak_memory_mb": 512,
+  "tool_turns": 5,
+  "tool_calls": 7,
+  "retries": 0,
+  "manual_corrections": 0,
+  "usage": {
+    "input_tokens": 1200,
+    "output_tokens": 100,
+    "cache_read_tokens": 800,
+    "total_tokens": 1300
+  },
+  "billing": {
+    "source": "host_reported",
+    "amount_usd": null
+  },
+  "statistics": {
+    "sample_count": 1,
+    "p95_first_reviewable_ms": null,
+    "p95_target_met": null
+  }
+}

@@ -110,7 +110,7 @@ async fn download(id: Uuid) -> anyhow::Result<Input> {
     let hit = parse(&serde_json::from_slice(&result)?).filter(|hit| hit.credit.id == id)
         .context("此素材缺少可用音频或授权信息，请更换一条")?;
     let bytes = read(client.get(hit.url).send().await, MAX_BYTES).await?;
-    Ok(Input { bytes, name: hit.name, credit: Some(hit.credit), synth: None })
+    Ok(Input { bytes, name: hit.name, credit: Some(hit.credit), synth: None, workspace_rel: None })
 }
 
 pub async fn candidate(

@@ -1,0 +1,83 @@
+{
+  "schema_version": 1,
+  "name": "cutline-speech-annotation-v1",
+  "description": "T11-A 中文口播标注 JSON 契约。固定 v1 字段语义；允许在 v1 内新增可选字段而不改变既有字段含义，破坏性变更必须提升 schema_version 并新建目录。",
+  "captures_private_media": false,
+  "interval_convention": {
+    "notation": "[start,end)",
+    "origin": "素材时间线 0 起算",
+    "unit": "frame",
+    "fps_num": 25,
+    "fps_den": 1,
+    "rules": "所有区间左闭右开，start < end；帧号为整数绝对源帧；标注文本中的 char_range 同样是左闭右开字符下标。"
+  },
+  "required_fields": [
+    "schema_version",
+    "id",
+    "asset_code",
+    "tag",
+    "language",
+    "source_type",
+    "split",
+    "speaker_id_group",
+    "source_group",
+    "transcript_version",
+    "duration_frames",
+    "timebase",
+    "text",
+    "words",
+    "protected",
+    "deletable_ranges",
+    "cut_windows",
+    "visual_dependencies",
+    "disputes",
+    "annotator",
+    "notes",
+    "confidence"
+  ],
+  "required_nested_fields": {
+    "timebase": ["fps_num", "fps_den", "unit", "interval"],
+    "word": ["id", "text", "start_frame", "end_frame"],
+    "protected": ["id", "kind", "quote", "char_range", "word_ids", "frame_range", "confidence", "reason", "deletion_policy"],
+    "deletable_range": ["id", "quote", "char_range", "word_ids", "frame_range", "decision", "reason"],
+    "cut_window": ["id", "start_frame", "end_frame", "fps_num", "fps_den", "unit", "interval", "kind", "boundary", "between_word_ids", "related_deletion", "note"],
+    "visual_dependency": ["id", "type", "action", "quote", "word_ids", "frame_range", "reason", "must_keep_silence"],
+    "dispute": ["id", "category", "reason", "severity", "requires_human_review", "word_ids"],
+    "annotator": ["annotator_id", "annotation_version", "annotated_at", "independent_judgment", "method"]
+  },
+  "enums": {
+    "sample_tags": ["negation", "correction", "repetition_emphasis", "demo_pause", "other"],
+    "split": ["development", "holdout", "example"],
+    "protected_kinds": [
+      "negation",
+      "number",
+      "unit",
+      "corrected_amount",
+      "correction_marker",
+      "repetition_emphasis",
+      "conclusion",
+      "action_instruction",
+      "name",
+      "causal",
+      "quote",
+      "locked_region",
+      "other"
+    ],
+    "deletion_policies": ["forbid"],
+    "deletion_decisions": ["allow", "conditional_allow", "forbid"],
+    "cut_window_kinds": ["deletion_join", "silence_safe", "entry", "exit"],
+    "boundary_types": ["word_boundary", "silence_safe"],
+    "visual_dependency_types": ["screen_action", "screen_demo", "action_result", "action_pause", "other"],
+    "dispute_categories": ["ambiguity", "low_confidence", "human_review", "other"],
+    "severities": ["low", "medium", "high"]
+  },
+  "protection_rules": [
+    "protected[].deletion_policy 必须为 forbid；保护集覆盖否定、数字、单位、修正词、修正后金额、重复强调与演示操作指令。",
+    "deletable_ranges[].decision 为 allow 或 conditional_allow 的区间不得与 protected[].frame_range 重叠；如候选与保护冲突，只能标为 forbid 并写明理由。",
+    "deletable_ranges[].decision 为 allow 或 conditional_allow 的区间不得与 must_keep_silence 为 true 的 visual_dependencies[].frame_range 重叠。",
+    "低置信、边界不清晰或歧义时优先保留原段并写入 disputes；不得为机械去重删除重复强调。"
+  ],
+  "anonymous_identifier_rule": "素材代号、说话人组、来源组和标注者均为匿名代号；不得包含真实路径、真实姓名、邮箱、私有音频/视频文件名或完整私有转写。",
+  "examples_dir": "samples",
+  "empty_annotations": "annotations.jsonl"
+}

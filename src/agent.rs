@@ -13,12 +13,13 @@ use crate::{
     cover::{self, Artwork, Design, Generation, Ratio},
     media::{self, Engines},
     project::{
-        self, Asset, Caption, CaptionColor, CaptionPosition, CaptionStyle, Edit, FrameSpan,
-        MAX_ASSETS, MAX_CAPTIONS, Operation, OverlayMode, OverlaySource, Project, Revision,
+        self, Asset, Caption, Edit, FrameSpan,
+        MAX_ASSETS, Operation, OverlayMode, Project, Revision,
         Selection, Status, ToolStep, Turn, TurnUsage,
     },
     render as video_render,
     store::Workspace,
+    subtitles::{self, AutoCaptionsRequest},
     time::Rate,
     transcribe::{self, Transcript},
 };
@@ -414,6 +415,20 @@ fn format_selection_compact(project: &Project, selection: Selection) -> String {
         Selection::Source { asset_id, start_frame, end_frame } => {
             format!("source {} frames {start_frame}..{end_frame} (end exclusive)", project.asset_alias(asset_id))
         }
+        Selection::Caption { revision_id, caption_id, start_frame, end_frame } => {
+            let Ok(rev) = project.revision(revision_id) else { return "unavailable caption".into() };
+            let Some((index, cap)) = rev.captions.iter().enumerate().find(|(_, c)| c.id == caption_id)
+                else { return "unavailable caption".into() };
+            format!("v{} caption cap{} {} at {start_frame}..{end_frame}. Target only this caption via caption_ops unless explicitly asked to cut video.",
+                rev.number, index + 1, json!(cap.text))
+        }
+        Selection::Overlay { revision_id, overlay_id, start_frame, end_frame } => {
+            let Ok(rev) = project.revision(revision_id) else { return "unavailable overlay".into() };
+            let Some(index) = rev.overlays.iter().position(|o| o.id == overlay_id)
+                else { return "unavailable overlay".into() };
+            format!("v{} overlay ov{} at {start_frame}..{end_frame}. Target only this overlay via overlay_ops unless explicitly asked to cut video.",
+                rev.number, index + 1)
+        }
         Selection::Timeline { revision_id, start_frame, end_frame, clip_id } => {
             let rev_label = project.revision(revision_id).map(|r| format!("v{}", r.number)).unwrap_or_else(|_| revision_id.to_string());
             let clip_part = clip_id
@@ -455,129 +470,25 @@ pub fn project_fingerprint(workspace: &Workspace, project: &Project) -> String {
         .enumerate()
         .fold(0u64, |acc, (i, a)| acc | (u64::from(workspace.asset_transcript_path(a.id).is_file()) << (i % 63)));
     format!(
-        "cur={:?}|rev={}|a={}|tr={tr_mask}|s={}|art={}|cov={}",
+        "cur={:?}|rev={}|a={}|tr={tr_mask}|s={}|art={}|cov={}|ws={:?}|wsf={}",
         project.current,
         project.revisions.len(),
         project.assets.len(),
         project.sounds.len(),
         project.artwork.len(),
-        project.covers.len()
+        project.covers.len(),
+        project.workspace_dir,
+        project.workspace_files.len(),
     )
 }
 
 /// Build an ultra-compact plain-text project digest using short IDs (`a1`, `c1`, `ov1`, `cap1`, `s1`, `img1`, `v1`).
 pub fn compact_project_digest(workspace: &Workspace, project: &Project) -> String {
-    let mut out = String::new();
-    let fps_str = project
-        .rate
-        .map(|r| format!("{:.2} fps ({}/{})", r.native_fps(), r.num, r.den))
-        .unwrap_or_else(|| "unset".into());
-    let _ = writeln!(
-        out,
-        "Project \"{}\" | rate: {fps_str} | work_dir: {}",
-        project.name,
-        workspace.work_dir().display()
-    );
-
-    if project.assets.is_empty() {
-        let _ = writeln!(out, "Assets: (none)");
-    } else {
-        let _ = writeln!(out, "Assets ({}):", project.assets.len());
-        let rate = project.rate.unwrap_or(Rate { num: 30, den: 1 });
-        for (i, a) in project.assets.iter().enumerate() {
-            let secs = a.frames as f64 / rate.native_fps();
-            let has_tr = workspace.asset_transcript_path(a.id).is_file();
-            let _ = writeln!(
-                out,
-                "  a{}: \"{}\" ({}f / {:.2}s, {}x{}, audio={}, transcript={})",
-                i + 1, a.name, a.frames, secs, a.width, a.height, a.has_audio,
-                if has_tr { "cached" } else { "no" }
-            );
-        }
-    }
-
-    if !project.artwork.is_empty() {
-        let items: Vec<String> = project
-            .artwork
-            .iter()
-            .enumerate()
-            .map(|(i, art)| format!("img{}=\"{}\"({}x{})", i + 1, art.name, art.width, art.height))
-            .collect();
-        let _ = writeln!(out, "Artwork: {}", items.join(", "));
-    }
-
-    if !project.sounds.is_empty() {
-        let items: Vec<String> = project
-            .sounds
-            .iter()
-            .enumerate()
-            .map(|(i, s)| format!("s{}=\"{}\"({}ms,peak@{}ms)", i + 1, s.name, s.analysis.duration_ms, s.analysis.strongest_ms))
-            .collect();
-        let _ = writeln!(out, "Sounds: {}", items.join(", "));
-    }
-
-    if let Some(rev) = project.current() {
-        out.push_str(&format_revision_digest(project, rev));
-    } else {
-        let _ = writeln!(out, "Timeline: empty (expected_revision: null)");
-    }
-    out.trim_end().to_owned()
+    crate::application::inspect::compact_project_digest(workspace, project)
 }
 
 pub fn format_revision_digest(project: &Project, rev: &Revision) -> String {
-    let mut out = String::new();
-    let secs = rev.frames as f64 / rev.rate.native_fps();
-    let _ = writeln!(
-        out,
-        "Current Timeline: v{} ({}f / {:.2}s, {}x{}, {} visual tracks, {} captions, {} audio cues)",
-        rev.number, rev.frames, secs, rev.width, rev.height, rev.track_count(), rev.captions.len(), rev.mix.cues.len()
-    );
-    for (i, c) in rev.clips.iter().enumerate().take(24) {
-        let mut extras = Vec::new();
-        if (c.scale - 1.0).abs() >= 1e-3 { extras.push(format!("scale={:.2}", c.scale)); }
-        if c.focus_x != 50 || c.focus_y != 50 { extras.push(format!("focus={},{}", c.focus_x, c.focus_y)); }
-        if (c.speed - 1.0).abs() >= 1e-3 { extras.push(format!("speed={:.2}x", c.speed)); }
-        if c.gain_db.abs() >= 1e-3 { extras.push(format!("gain={:.1}dB", c.gain_db)); }
-        if let Some(tr) = c.transition_in { extras.push(format!("in={:?}:{}f", tr.kind, tr.duration_frames)); }
-        let suffix = if extras.is_empty() { String::new() } else { format!(" ({})", extras.join(", ")) };
-        let _ = writeln!(
-            out,
-            "  c{} [track 1]: {}[{}..{}] -> tl {}..{}{}",
-            i + 1, project.asset_alias(c.asset_id), c.in_frame, c.out_frame, c.start_frame, c.end_frame(), suffix
-        );
-    }
-    if rev.clips.len() > 24 {
-        let _ = writeln!(out, "  ... (+{} more spine clips)", rev.clips.len() - 24);
-    }
-    for (i, ov) in rev.overlays.iter().enumerate().take(16) {
-        let src = match &ov.source {
-            OverlaySource::Asset { id, in_frame } => format!("{}[{in_frame}..]", project.asset_alias(*id)),
-            OverlaySource::Image { id } => project.artwork_alias(*id),
-        };
-        let audio_tag = if ov.gain_db > -95.9 { format!(", audio={:.1}dB", ov.gain_db) } else { String::new() };
-        let speed_tag = if (ov.speed - 1.0).abs() >= 1e-3 { format!(", speed={:.2}x", ov.speed) } else { String::new() };
-        let _ = writeln!(
-            out,
-            "  ov{} [track {}]: {} -> tl {}..{} ({:?}{speed_tag}{audio_tag})",
-            i + 1, ov.track + 1, src, ov.start_frame, ov.end_frame, ov.mode
-        );
-    }
-    if !rev.captions.is_empty() {
-        for (i, cap) in rev.captions.iter().enumerate().take(12) {
-            let _ = writeln!(out, "  cap{}: tl {}..{} \"{}\"", i + 1, cap.start_frame, cap.end_frame, cap.text);
-        }
-        if rev.captions.len() > 12 {
-            let _ = writeln!(out, "  ... (+{} more captions, cap1..cap{})", rev.captions.len() - 12, rev.captions.len());
-        }
-    }
-    if !rev.mix.cues.is_empty() || rev.mix.source_gain_db.abs() >= 1e-3 || rev.mix.duck_music {
-        let _ = writeln!(
-            out,
-            "  mix: source_gain={:.1}dB, duck_music={}, cues={}",
-            rev.mix.source_gain_db, rev.mix.duck_music, rev.mix.cues.len()
-        );
-    }
-    out
+    crate::application::inspect::format_revision_digest(project, rev)
 }
 
 pub fn format_pi_prompt(
@@ -629,45 +540,7 @@ pub async fn render(engines: &Engines, workspace: &Workspace, project: &Project,
 }
 
 pub fn project_view(workspace: &Workspace, project: &Project) -> Value {
-    let assets = project.assets.iter().enumerate().map(|(i, asset)| json!({
-        "alias": format!("a{}", i + 1),
-        "asset_id": asset.id, "name": asset.name, "frames": asset.frames,
-        "width": asset.width, "height": asset.height, "has_audio": asset.has_audio,
-        "has_transcript": workspace.asset_transcript_path(asset.id).is_file(),
-        "scene_cut_frames": asset.cuts, "suggested_sample_frames": asset.samples,
-        "path": workspace.source_path(asset),
-    })).collect::<Vec<_>>();
-    let sounds = project.sounds.iter().enumerate().map(|(i, s)| json!({
-        "alias": format!("s{}", i + 1),
-        "sound_id": s.id, "name": s.name, "duration_ms": s.analysis.duration_ms, "lufs": s.analysis.lufs,
-        "true_peak_db": s.analysis.true_peak_db, "strongest_ms": s.analysis.strongest_ms,
-        "credit": s.credit, "synthesized": s.synth.is_some(),
-        "path": workspace.sound_path(s.id),
-    })).collect::<Vec<_>>();
-    let background_images = project.artwork.iter().enumerate().map(|(i, art)| json!({
-        "alias": format!("img{}", i + 1),
-        "id": art.id, "name": art.name, "model": art.model, "width": art.width, "height": art.height,
-        "path": workspace.dir.join("artwork").join(format!("{}.jpg", art.id)),
-    })).collect::<Vec<_>>();
-    let current_revision_paths = project.current().map(|rev| {
-        let dir = workspace.revision_dir(rev.id);
-        json!({
-            "video_path": dir.join("preview.mp4"),
-            "original_audio_path": audio::original(&dir, project, rev),
-        })
-    });
-    json!({
-        "frame_rate": project.rate,
-        "workspace_dir": workspace.dir,
-        "work_dir": workspace.work_dir(),
-        "assets": assets,
-        "current_revision": project.current(),
-        "current_revision_paths": current_revision_paths,
-        "sounds": sounds,
-        "project_name": project.name,
-        "latest_cover": project.covers.last(),
-        "background_images": background_images,
-    })
+    crate::application::inspect::project_view(workspace, project)
 }
 
 pub enum ToolContent {
@@ -747,7 +620,7 @@ pub async fn import_video_staged(
     let image = images.map_err(|_| anyhow::anyhow!("该视频无法解码出可用画面"))?.remove(0);
     let asset = Asset {
         id: Uuid::new_v4(), name, extension, frames, width: info.width, height: info.height,
-        has_audio: info.has_audio, cuts, samples,
+        has_audio: info.has_audio, cuts, samples, external_path: None, workspace_rel: None,
     };
     let destination = workspace.source_path(&asset);
     let poster = workspace.poster_path(asset.id);
@@ -777,14 +650,6 @@ pub async fn import_video_staged(
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct InspectProjectRequest {
-    #[serde(default)]
-    compact: bool,
-    detail: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ImportMediaRequest {
     kind: ImportMediaKind,
     path: String,
@@ -809,7 +674,20 @@ async fn import_local_media(
 ) -> anyhow::Result<Outcome> {
     let raw = PathBuf::from(req.path.trim());
     anyhow::ensure!(!raw.as_os_str().is_empty(), "请提供文件路径");
-    let resolved = if raw.is_absolute() { raw } else { workspace.work_dir().join(raw) };
+    let resolved = if raw.is_absolute() {
+        raw
+    } else {
+        let in_work = workspace.work_dir().join(&raw);
+        if in_work.is_file() {
+            in_work
+        } else if let Some(ws_dir) = workspace.snapshot().await.workspace_dir
+            && ws_dir.join(&raw).is_file()
+        {
+            ws_dir.join(&raw)
+        } else {
+            in_work
+        }
+    };
     let meta = tokio::fs::metadata(&resolved).await.with_context(|| format!("找不到文件：{}", resolved.display()))?;
     anyhow::ensure!(meta.is_file(), "路径不是普通文件：{}", resolved.display());
     let file_name = resolved.file_name().and_then(|n| n.to_str()).unwrap_or("imported");
@@ -838,7 +716,7 @@ async fn import_local_media(
         ImportMediaKind::Sound => {
             anyhow::ensure!(meta.len() > 0 && meta.len() <= audio::MAX_BYTES as u64, "音频不能为空或超过 64 MiB");
             let bytes = tokio::fs::read(&resolved).await.context("读取音频文件失败")?;
-            let input = audio::Input { name: display_name, bytes, credit: None, synth: None };
+            let input = audio::Input { name: display_name, bytes, credit: None, synth: None, workspace_rel: None };
             let sound = audio::import(engines, workspace, input, Some(turn_id)).await?;
             let updated = workspace.snapshot().await;
             let alias = updated.sound_alias(sound.id);
@@ -966,7 +844,6 @@ struct SegmentCutRequest {
 fn default_pad_frames() -> i64 { 3 }
 fn default_min_quiet_ms() -> u32 { 450 }
 fn default_pad_ms() -> u32 { 80 }
-fn default_max_caption_chars() -> usize { 18 }
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -976,22 +853,6 @@ struct TrimSilencesRequest {
     min_quiet_ms: u32,
     #[serde(default = "default_pad_ms")]
     pad_ms: u32,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AutoCaptionsRequest {
-    #[serde(default = "default_max_caption_chars")]
-    max_chars: usize,
-    #[serde(default)]
-    style: CaptionStyle,
-    #[serde(default)]
-    position: CaptionPosition,
-    #[serde(default)]
-    color: CaptionColor,
-    pub size: Option<u8>,
-    #[serde(default)]
-    highlight_keywords: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -1110,176 +971,6 @@ async fn ensure_asset_transcript(
     .await
 }
 
-fn build_auto_captions(
-    project: &Project,
-    revision: &Revision,
-    transcripts: &std::collections::HashMap<Uuid, Transcript>,
-    spec: &AutoCaptionsRequest,
-) -> Vec<Caption> {
-    let max_chars = spec.max_chars.clamp(6, 60);
-    let size = spec.size.unwrap_or(100).clamp(60, 160);
-    let mut captions: Vec<Caption> = Vec::new();
-
-    for clip in &revision.clips {
-        let Some(tr) = transcripts.get(&clip.asset_id) else { continue };
-        let speed = f64::from(clip.speed);
-        for seg in &tr.segments {
-            let ov_start = clip.in_frame.max(seg.start_frame);
-            let ov_end = clip.out_frame.min(seg.end_frame);
-            if ov_end <= ov_start {
-                continue;
-            }
-            let cards = split_segment_cards(seg, ov_start, ov_end, max_chars);
-            for (src_s, src_e, card_text) in cards {
-                let text = card_text.trim().to_owned();
-                if text.is_empty() {
-                    continue;
-                }
-                let tl_start = (clip.start_frame + ((src_s - clip.in_frame) as f64 / speed).round() as i64)
-                    .clamp(0, revision.frames.saturating_sub(1));
-                let tl_end = (clip.start_frame + ((src_e - clip.in_frame) as f64 / speed).round() as i64)
-                    .clamp(tl_start + 1, clip.end_frame().min(revision.frames));
-                if tl_end <= tl_start {
-                    continue;
-                }
-                if let Some(prev) = captions.last_mut()
-                    && prev.position == spec.position
-                    && tl_start < prev.end_frame
-                {
-                    if tl_start > prev.start_frame {
-                        prev.end_frame = tl_start;
-                    } else {
-                        continue;
-                    }
-                }
-                let highlight = spec
-                    .highlight_keywords
-                    .iter()
-                    .find(|kw| !kw.trim().is_empty() && text.to_lowercase().contains(&kw.trim().to_lowercase()))
-                    .cloned();
-                captions.push(Caption {
-                    id: Uuid::new_v4(),
-                    start_frame: tl_start,
-                    end_frame: tl_end,
-                    text,
-                    style: spec.style,
-                    position: spec.position,
-                    color: spec.color,
-                    size,
-                    highlight,
-                });
-                if captions.len() >= MAX_CAPTIONS {
-                    let _ = project;
-                    return captions;
-                }
-            }
-        }
-    }
-    captions
-}
-
-fn split_segment_cards(
-    seg: &transcribe::TranscriptSegment,
-    ov_start: i64,
-    ov_end: i64,
-    max_chars: usize,
-) -> Vec<(i64, i64, String)> {
-    let clean = seg.text.trim();
-    if clean.chars().count() <= max_chars {
-        return vec![(ov_start, ov_end, clean.to_owned())];
-    }
-    let is_break = |s: &str| {
-        s.ends_with(['，', '。', '！', '？', '；', '、', ',', '.', '!', '?', ';'])
-    };
-
-    if !seg.words.is_empty() {
-        let mut cards = Vec::new();
-        let mut buf = String::new();
-        let mut card_s: Option<i64> = None;
-        let mut card_e = ov_start;
-        for w in seg.words.iter().filter(|w| w.end_frame > ov_start && w.start_frame < ov_end) {
-            let token = w.word.trim();
-            if token.is_empty() {
-                continue;
-            }
-            let sep = if !buf.is_empty()
-                && buf.chars().last().is_some_and(|c| c.is_ascii_alphanumeric())
-                && token.chars().next().is_some_and(|c| c.is_ascii_alphanumeric())
-            {
-                " "
-            } else {
-                ""
-            };
-            let projected_len = buf.chars().count() + sep.len() + token.chars().count();
-            if !buf.is_empty() && projected_len > max_chars {
-                if let Some(s0) = card_s {
-                    cards.push((s0.max(ov_start), card_e.clamp(s0.max(ov_start) + 1, ov_end), buf.trim().to_owned()));
-                }
-                buf.clear();
-                card_s = None;
-            }
-            if card_s.is_none() {
-                card_s = Some(w.start_frame.max(ov_start));
-            }
-            if !buf.is_empty() {
-                buf.push_str(sep);
-            }
-            buf.push_str(token);
-            card_e = w.end_frame.min(ov_end);
-            if is_break(&buf) && buf.chars().count() >= max_chars / 2 {
-                if let Some(s0) = card_s {
-                    cards.push((s0.max(ov_start), card_e.clamp(s0.max(ov_start) + 1, ov_end), buf.trim().to_owned()));
-                }
-                buf.clear();
-                card_s = None;
-            }
-        }
-        if !buf.trim().is_empty()
-            && let Some(s0) = card_s
-        {
-            cards.push((s0.max(ov_start), card_e.clamp(s0.max(ov_start) + 1, ov_end), buf.trim().to_owned()));
-        }
-        if !cards.is_empty() {
-            return cards;
-        }
-    }
-
-    // Fallback: proportional character splitting at punctuation / max_chars boundaries.
-    let mut chunks: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    for ch in clean.chars() {
-        cur.push(ch);
-        let len = cur.chars().count();
-        if (matches!(ch, '，' | '。' | '！' | '？' | '；' | ',' | '.' | '!' | '?' | ';') && len >= 6) || len >= max_chars {
-            let trimmed = cur.trim_matches(['，', ',', ' ']).trim().to_owned();
-            if !trimmed.is_empty() {
-                chunks.push(trimmed);
-            }
-            cur.clear();
-        }
-    }
-    if !cur.trim().is_empty() {
-        chunks.push(cur.trim().to_owned());
-    }
-    let total_chars: usize = chunks.iter().map(|c| c.chars().count().max(1)).sum();
-    let span = (ov_end - ov_start).max(1);
-    let mut acc_chars = 0usize;
-    let mut out = Vec::with_capacity(chunks.len());
-    for (idx, part) in chunks.into_iter().enumerate() {
-        let s = ov_start + ((acc_chars as i64 * span) / total_chars.max(1) as i64);
-        acc_chars += part.chars().count().max(1);
-        let e = if idx + 1 == out.capacity() {
-            ov_end
-        } else {
-            (ov_start + ((acc_chars as i64 * span) / total_chars.max(1) as i64)).max(s + 1).min(ov_end)
-        };
-        if e > s {
-            out.push((s, e, part));
-        }
-    }
-    out
-}
-
 fn normalize_design_background(project: &Project, mut arguments: Value) -> anyhow::Result<Value> {
     if let Some(bg) = arguments.get_mut("background").and_then(Value::as_object_mut)
         && let (Some(kind), Some(raw_id)) = (
@@ -1309,18 +1000,19 @@ pub async fn use_tool(
     let project = workspace.snapshot().await;
     match name {
         "inspect_project" => {
-            let req: InspectProjectRequest = serde_json::from_value(arguments)
-                .map_err(|_| anyhow::anyhow!("inspect_project 参数无效"))?;
-            let summary = format!(
-                "{} 个素材 · {} 个片段",
-                project.assets.len(),
-                project.current().map_or(0, |revision| revision.clips.len())
-            );
-            if req.compact && req.detail.as_deref() != Some("json") {
-                Ok(Outcome::plain(summary, compact_project_digest(workspace, &project)))
-            } else {
-                Ok(Outcome::text(summary, project_view(workspace, &project)))
-            }
+            let result = crate::application::inspect::inspect_project_value(
+                crate::application::inspect::ProjectContext::new(workspace, &project),
+                &arguments,
+            )
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+            Ok(match result.content {
+                crate::application::inspect::InspectProjectContent::CompactText(text) => {
+                    Outcome::plain(result.summary, text)
+                }
+                crate::application::inspect::InspectProjectContent::Json(value) => {
+                    Outcome::text(result.summary, value)
+                }
+            })
         }
         "import_media" => {
             let request: ImportMediaRequest = serde_json::from_value(arguments)
@@ -1623,7 +1315,7 @@ pub async fn use_tool(
             let compact = payload.compact;
 
             let turn = project.turns.last().filter(|turn| turn.id == turn_id).context("对话已切换")?;
-            let mut revision = project::plan(
+            let mut revision = project::plan_base(
                 &project,
                 turn,
                 Edit {
@@ -1639,6 +1331,7 @@ pub async fn use_tool(
                     captions: payload.captions,
                     caption_ops: payload.caption_ops,
                 },
+                auto_captions.is_some(),
             )?;
 
             if let Some(spec) = &auto_captions {
@@ -1651,7 +1344,16 @@ pub async fn use_tool(
                         transcripts.insert(clip.asset_id, tr);
                     }
                 }
-                revision.captions = build_auto_captions(&project, &revision, &transcripts, spec);
+                let captions = subtitles::generate(&revision, &transcripts, spec)?;
+                if let Some(prev) = project.current() {
+                    if prev.clips == revision.clips && prev.captions != captions {
+                        revision.focus_frame = project::first_caption_change(&prev.captions, &captions);
+                    }
+                    revision.captions = captions;
+                    anyhow::ensure!(!prev.visual_equals(&revision) || prev.mix != revision.mix, "字幕已是最新，时间线没有变化");
+                } else {
+                    revision.captions = captions;
+                }
             }
 
             let prev_rev = project.current();
@@ -1975,10 +1677,12 @@ fn collect_proof_frames(prev: Option<&Revision>, revision: &Revision, mode: Proo
     }
 
     // Check changed/new captions spread across start, middle, and end (not just captions[0]!).
+    let previous_caps: std::collections::HashMap<_, _> = prev.into_iter()
+        .flat_map(|r| r.captions.iter().map(|c| (c.id, c))).collect();
     let changed_caps: Vec<i64> = revision
         .captions
         .iter()
-        .filter(|cap| prev.is_none_or(|p| !p.captions.contains(cap)))
+        .filter(|cap| previous_caps.get(&cap.id) != Some(cap))
         .map(|cap| (cap.start_frame + cap.end_frame) / 2)
         .collect();
     for f in spread_sample(&changed_caps, 3) {
@@ -2079,6 +1783,7 @@ fn definitions() -> Vec<Value> {
                         "pad_ms": frame
                     }), &[]),
                     "auto_captions": object(json!({
+                        "mode": {"type": "string", "enum": ["merge", "replace", "rebuild"]},
                         "max_chars": {"type": "integer", "minimum": 6, "maximum": 60},
                         "style": {"type": "string", "enum": ["subtitle", "title", "callout"]},
                         "position": {"type": "string", "enum": ["top", "center", "bottom"]},

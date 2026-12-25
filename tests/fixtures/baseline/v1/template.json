@@ -1,0 +1,32 @@
+{
+  "schema_version": 1,
+  "sample_id": null,
+  "asset_id": null,
+  "instruction": null,
+  "model": null,
+  "system": null,
+  "commit": null,
+  "cache_state": null,
+  "first_reviewable_ms": null,
+  "encode_count": null,
+  "peak_memory_mb": null,
+  "tool_turns": null,
+  "tool_calls": null,
+  "retries": null,
+  "manual_corrections": null,
+  "usage": {
+    "input_tokens": null,
+    "output_tokens": null,
+    "cache_read_tokens": null,
+    "total_tokens": null
+  },
+  "billing": {
+    "source": null,
+    "amount_usd": null
+  },
+  "statistics": {
+    "sample_count": null,
+    "p95_first_reviewable_ms": null,
+    "p95_target_met": null
+  }
+}

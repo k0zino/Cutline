@@ -1,12 +1,12 @@
 import * as Menu from "@radix-ui/react-dropdown-menu";
 import { useEffect, useState } from "react";
-import { assetPath, coverPath, type Entry } from "./api";
+import { assetPath, coverPath, folderBasename, type Entry } from "./api";
 import { Icon, IconButton, Mark } from "./Icon";
 import { ResizeHandle } from "./Workspace";
 
 const themes = { system: "跟随系统", light: "浅色", dark: "深色" } as const;
 export type Theme = keyof typeof themes;
-export type Panel = "settings" | "rename" | "keys";
+export type Panel = "settings" | "rename" | "keys" | "workspace";
 
 interface Props {
   entries: Entry[];
@@ -41,6 +41,7 @@ export function Navigation({ entries, current, expanded, busy, disabled, theme, 
           <Menu.Portal>
             <Menu.Content className="menu" align="start" sideOffset={6}>
               <Menu.Item className="menu-item" onSelect={() => onPanel("settings")}><Icon name="settings" />模型设置</Menu.Item>
+              <Menu.Item className="menu-item" disabled={busy || disabled} onSelect={() => onPanel("workspace")}><Icon name="folder" />工作区目录</Menu.Item>
               <Menu.Item className="menu-item" disabled={busy || disabled} onSelect={() => onPanel("rename")}><Icon name="edit" />重命名项目</Menu.Item>
               <Menu.Item className="menu-item" onSelect={() => onPanel("keys")}><Icon name="keys" />键盘快捷键</Menu.Item>
               <Menu.Separator className="menu-divider" />
@@ -88,7 +89,10 @@ export function Navigation({ entries, current, expanded, busy, disabled, theme, 
                 : <span className="empty-cover"><Icon name="file" size={19} /></span>}
               <span className="project-copy">
                 <strong>{entry.name}</strong>
-                <small>{entry.asset_count ? `${entry.asset_count} 个素材 · ${entry.version_count} 个版本` : "空项目"}</small>
+                <small>{[
+                  entry.workspace_dir ? folderBasename(entry.workspace_dir) : "",
+                  entry.asset_count ? `${entry.asset_count} 个素材 · ${entry.version_count} 个版本` : "空项目",
+                ].filter(Boolean).join(" · ")}</small>
               </span>
               {entry.id === current && busy && <span className="status-dot working" />}
             </button>

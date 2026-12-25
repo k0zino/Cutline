@@ -1,0 +1,34 @@
+{
+  "name": "cutline",
+  "version": "0.1.0",
+  "description": "Cutline local project open/locate, inspection and FCPXML/SRT export over stdio MCP",
+  "author": {
+    "name": "Cutline"
+  },
+  "license": "MIT",
+  "keywords": [
+    "video",
+    "editing",
+    "cutline",
+    "mcp",
+    "fcpxml",
+    "srt"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Cutline",
+    "shortDescription": "Open, inspect and export Cutline projects locally",
+    "longDescription": "Connects Codex to the local Cutline runtime over stdio MCP. project_open creates/binds a project and syncs its workspace, which may import or normalize workspace media and generate poster/cover files (it does not create a timeline revision). project_locate, inspect_project and export_timeline are read-only for timeline content (Store open still uses the data-dir lock and existing interrupted-turn recovery); FCPXML/SRT exports return text only and do not write files. The current phase also provides per-session export job status/cancel. There is no dedicated import_media, transcription, edit, preview, cover or audio tool yet, and FCPXML text output is not verified by importing into Final Cut Pro; those capabilities are not yet available through this plugin.",
+    "developerName": "Cutline",
+    "category": "Productivity",
+    "capabilities": [
+      "Read",
+      "Write"
+    ],
+    "defaultPrompt": [
+      "Inspect the Cutline project in the folder I specify and summarize the current timeline.",
+      "Export the current Cutline timeline as FCPXML and SRT text without changing the project."
+    ]
+  }
+}

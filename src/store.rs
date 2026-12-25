@@ -4,7 +4,7 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::Context;
@@ -13,7 +13,9 @@ use tokio::sync::{Mutex, OwnedMutexGuard, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::project::{Asset, Project, Revision, Status, ToolStep, Turn, TurnUsage};
+use crate::project::{
+    Asset, PreviewError, PreviewState, PreviewStatus, Project, Revision, Status, ToolStep, Turn, TurnUsage,
+};
 
 #[derive(Serialize)]
 pub struct ProjectEntry {
@@ -24,7 +26,11 @@ pub struct ProjectEntry {
     cover_id: Option<Uuid>,
     asset_count: usize,
     version_count: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    workspace_dir: Option<PathBuf>,
 }
+
+pub const STORE_LOCKED_CONTEXT: &str = "此工作区已由另一个 Cutline 进程打开";
 
 pub struct Store {
     data_dir: PathBuf,
@@ -34,11 +40,27 @@ pub struct Store {
 }
 
 impl Store {
+    /// Open a store with the existing warning, lock and recovery behavior.
     pub fn open(dir: &Path) -> anyhow::Result<Self> {
+        Self::open_inner(dir, true)
+    }
+
+    /// Open a store without writing sibling-project warnings to stderr.
+    ///
+    /// Used by standalone CLI commands whose stdout/stderr contract forbids log
+    /// lines. `.lock` acquisition, lock error text, interrupted-running-turn
+    /// recovery and skipping of unreadable/corrupt/ID-mismatch projects are
+    /// identical to [`Store::open`]; only the warning `eprintln!` calls are
+    /// suppressed.
+    pub fn open_quiet(dir: &Path) -> anyhow::Result<Self> {
+        Self::open_inner(dir, false)
+    }
+
+    fn open_inner(dir: &Path, warnings: bool) -> anyhow::Result<Self> {
         fs::create_dir_all(dir)?;
         let dir = dir.canonicalize()?;
         let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join(".lock"))?;
-        lock.try_lock().context("此工作区已由另一个 Cutline 进程打开")?;
+        lock.try_lock().context(STORE_LOCKED_CONTEXT)?;
         let root = dir.join("projects");
         fs::create_dir_all(&root)?;
         let mut projects = BTreeMap::new();
@@ -56,19 +78,25 @@ impl Store {
             let bytes = match fs::read(&manifest) {
                 Ok(bytes) => bytes,
                 Err(error) => {
-                    eprintln!("Cutline: 跳过无法读取的工作区 {id}: {error}");
+                    if warnings {
+                        eprintln!("Cutline: 跳过无法读取的工作区 {id}: {error}");
+                    }
                     continue;
                 }
             };
             let mut project: Project = match serde_json::from_slice(&bytes) {
                 Ok(project) => project,
                 Err(error) => {
-                    eprintln!("Cutline: 跳过已损坏的工作区 {id}: {error}");
+                    if warnings {
+                        eprintln!("Cutline: 跳过已损坏的工作区 {id}: {error}");
+                    }
                     continue;
                 }
             };
             if project.id != id {
-                eprintln!("Cutline: 跳过 ID 不一致的工作区 {id}");
+                if warnings {
+                    eprintln!("Cutline: 跳过 ID 不一致的工作区 {id}");
+                }
                 continue;
             }
             if let Some(turn) = project.turns.last_mut().filter(|turn| turn.status == Status::Running) {
@@ -95,6 +123,7 @@ impl Store {
                 cover_id: project.covers.last().map(|cover| cover.id),
                 asset_count: project.assets.len() + project.artwork.len() + project.sounds.len(),
                 version_count: project.revisions.len(),
+                workspace_dir: project.workspace_dir.clone(),
             });
         }
         entries.sort_by_key(|entry| std::cmp::Reverse(entry.created_at));
@@ -105,6 +134,17 @@ impl Store {
         self.projects.lock().await.get(&id).cloned()
     }
 
+    pub async fn find_by_workspace_dir(&self, dir: &Path) -> Option<Arc<Workspace>> {
+        let projects = self.projects.lock().await;
+        for ws in projects.values() {
+            let p = &ws.state.lock().await.project;
+            if p.workspace_dir.as_deref() == Some(dir) {
+                return Some(ws.clone());
+            }
+        }
+        None
+    }
+
     pub async fn create(&self, name: String) -> anyhow::Result<Project> {
         let mut projects = self.projects.lock().await;
         let dir = tempfile::Builder::new().prefix(".project-").tempdir_in(&self.root)?;
@@ -112,8 +152,11 @@ impl Store {
         let name = if name.is_empty() { format!("剪辑 {:02}", projects.len() + 1) } else { name };
         let project = Project {
             id, name, created_at: SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis().try_into()?,
-            rate: None, assets: Vec::new(), revisions: Vec::new(), current: None, turns: Vec::new(),
+            rate: None, assets: Vec::new(), revisions: Vec::new(), current: None,
+            previews: Default::default(), preview_tasks: Default::default(), timings: Default::default(),
+            turns: Vec::new(),
             artwork: Vec::new(), covers: Vec::new(), sounds: Vec::new(),
+            workspace_dir: None, workspace_files: Vec::new(), workspace_issues: Vec::new(),
         };
         fs::create_dir(dir.path().join("media"))?;
         fs::create_dir(dir.path().join("revisions"))?;
@@ -129,6 +172,7 @@ impl Store {
 
 struct State {
     project: Project,
+    generation: u64,
     cancel: Option<CancellationToken>,
 }
 
@@ -147,7 +191,7 @@ impl Workspace {
         Self {
             dir,
             preview_lock: Mutex::new(()),
-            state: Mutex::new(State { project, cancel: None }),
+            state: Mutex::new(State { project, generation: 0, cancel: None }),
             writer: Arc::new(Mutex::new(())),
             session_token: Uuid::new_v4().to_string(),
             notify,
@@ -188,11 +232,35 @@ impl Workspace {
         self.writer.clone().try_lock_owned().context("当前项目正在处理素材或执行剪辑")
     }
 
+    /// Select small pieces of state without cloning every revision and reply.
+    pub async fn read<T>(&self, f: impl FnOnce(&Project) -> T) -> T {
+        f(&self.state.lock().await.project)
+    }
+
+    /// Live text, tool detail and usage only mutate the last turn. Every committed
+    /// project change increments generation and forces the next event to resync.
+    pub async fn stream_event(&self, previous: Option<u64>) -> serde_json::Result<(u64, String)> {
+        let state = self.state.lock().await;
+        let generation = state.generation;
+        if previous == Some(generation) && let Some(turn) = state.project.turns.last().cloned() {
+            drop(state);
+            return Ok((generation, format!("event: turn\ndata: {}\n\n", serde_json::to_string(&turn)?)));
+        }
+        let project = state.project.clone();
+        drop(state);
+        Ok((generation, format!("data: {}\n\n", serde_json::to_string(&project)?)))
+    }
+
     pub async fn snapshot(&self) -> Project {
         self.state.lock().await.project.clone()
     }
 
     pub fn source_path(&self, asset: &Asset) -> PathBuf {
+        if let Some(ext_path) = &asset.external_path
+            && ext_path.is_file()
+        {
+            return ext_path.clone();
+        }
         self.dir.join("media").join(format!("{}.{}", asset.id, asset.extension))
     }
 
@@ -222,6 +290,7 @@ impl Workspace {
         let result = change(&mut next)?;
         persist(&self.dir, &next)?;
         state.project = next;
+        state.generation = state.generation.wrapping_add(1);
         drop(state);
         self.bump();
         Ok(result)
@@ -233,6 +302,7 @@ impl Workspace {
         next.turns.push(turn);
         persist(&self.dir, &next)?;
         state.project = next;
+        state.generation = state.generation.wrapping_add(1);
         state.cancel = Some(cancel);
         let project = state.project.clone();
         drop(state);
@@ -324,6 +394,7 @@ impl Workspace {
             turn.finish(status, notice);
         }
         state.cancel = None;
+        state.generation = state.generation.wrapping_add(1);
         if let Err(error) = persist(&self.dir, &state.project) {
             eprintln!("Could not save the end of turn {id}: {error:#}");
             if let Ok(turn) = state.project.turn_mut(id) {
@@ -334,16 +405,71 @@ impl Workspace {
         self.bump();
     }
 
+    /// Read one revision's preview lifecycle status. Legacy projects without an
+    /// explicit record report `Playable` when `preview.mp4` exists, else `Saved`.
+    pub async fn preview_status(&self, revision_id: Uuid) -> anyhow::Result<PreviewStatus> {
+        let preview_exists = self.revision_dir(revision_id).join("preview.mp4").is_file();
+        self.read(|project| project.preview_status(revision_id, preview_exists)).await
+    }
+
+    pub async fn set_preview_status(&self, revision_id: Uuid, status: PreviewStatus) -> anyhow::Result<()> {
+        anyhow::ensure!(self.revision_dir(revision_id).join("preview.mp4").is_file() || status.state != PreviewState::Playable,
+            "预览文件不存在，不能标记为可播放");
+        self.update(|project| project.set_preview_status(revision_id, status)).await
+    }
+
+    pub async fn set_preview_state(&self, revision_id: Uuid, state: PreviewState) -> anyhow::Result<()> {
+        let status = match state {
+            PreviewState::Saved => PreviewStatus::saved(),
+            PreviewState::Pending => PreviewStatus::pending(),
+            PreviewState::Generating => PreviewStatus::generating(),
+            PreviewState::Playable => PreviewStatus::playable(),
+            PreviewState::Failed => PreviewStatus::failed(PreviewError::new("preview_failed", "预览生成失败")),
+        };
+        self.set_preview_status(revision_id, status).await
+    }
+
+    /// Record a failed preview without changing revisions, current or turns.
+    pub async fn mark_preview_failed(&self, revision_id: Uuid, error: PreviewError) -> anyhow::Result<()> {
+        self.update(|project| project.mark_preview_failed(revision_id, error)).await
+    }
+
+    /// Persist a revision and make it current without requiring a rendered
+    /// `preview.mp4`. The revision starts in the `Saved` preview state.
+    pub async fn save_revision_only(&self, revision: Revision) -> anyhow::Result<()> {
+        let revision_id = revision.id;
+        let started = Instant::now();
+        self.update(|project| {
+            anyhow::ensure!(project.current == revision.parent, "版本已变化");
+            project.validate_new_revision(&revision)?;
+            project.turn_mut(revision.turn_id)?.revision = Some(revision.id);
+            project.current = Some(revision_id);
+            project.revisions.push(revision);
+            project.previews.insert(revision_id, PreviewStatus::saved());
+            Ok(())
+        }).await?;
+        let elapsed_ms = elapsed_ms(started);
+        if let Err(error) = self.update(|project| project.set_commit_elapsed_ms(revision_id, elapsed_ms)).await {
+            eprintln!("Cutline: 未能记录版本提交耗时: {error:#}");
+        }
+        Ok(())
+    }
+
+    /// Publish a fully staged preview and atomically switch `current` to it.
     pub async fn publish(&self, revision: Revision, staged: tempfile::TempDir) -> anyhow::Result<()> {
         let destination = self.revision_dir(revision.id);
+        let revision_id = revision.id;
         let mut installed = false;
+        let started = Instant::now();
         let result = self.update(|project| {
             anyhow::ensure!(project.current == revision.parent, "版本已变化");
-            project.turn_mut(revision.turn_id)?.revision = Some(revision.id);
+            project.validate_new_revision(&revision)?;
+            project.turn_mut(revision.turn_id)?.revision = Some(revision_id);
             fs::rename(staged.path(), &destination).context("无法保存剪辑文件")?;
             installed = true;
-            project.current = Some(revision.id);
+            project.current = Some(revision_id);
             project.revisions.push(revision);
+            project.previews.insert(revision_id, PreviewStatus::playable());
             Ok(())
         }).await.inspect_err(|_| {
             if installed {
@@ -353,8 +479,17 @@ impl Workspace {
         if installed {
             let _ = staged.keep();
         }
-        result
+        result?;
+        let elapsed_ms = elapsed_ms(started);
+        if let Err(error) = self.update(|project| project.set_commit_elapsed_ms(revision_id, elapsed_ms)).await {
+            eprintln!("Cutline: 未能记录版本提交耗时: {error:#}");
+        }
+        Ok(())
     }
+}
+
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 fn persist(dir: &Path, project: &Project) -> anyhow::Result<()> {

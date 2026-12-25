@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "cutline": {
+      "command": "./bin/cutline-mcp",
+      "args": ["mcp", "serve"],
+      "cwd": ".",
+      "env_vars": [
+        "CUTLINE_DATA",
+        "CUTLINE_BIN",
+        "PATH",
+        "HOME",
+        "USERPROFILE",
+        "LOCALAPPDATA",
+        "TMPDIR"
+      ]
+    }
+  }
+}

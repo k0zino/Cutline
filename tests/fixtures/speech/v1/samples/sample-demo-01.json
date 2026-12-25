@@ -1,0 +1,172 @@
+{
+  "schema_version": 1,
+  "id": "ann-demo-01",
+  "asset_code": "sample-demo-01",
+  "tag": "demo_pause",
+  "language": "zh-CN",
+  "source_type": "synthetic_example_no_audio",
+  "split": "example",
+  "speaker_id_group": "anon-speaker-group-demo-01",
+  "source_group": "synthetic-source-demo-01",
+  "transcript_version": "synthetic-zh-demo-v1",
+  "duration_frames": 168,
+  "timebase": {
+    "fps_num": 25,
+    "fps_den": 1,
+    "unit": "frame",
+    "interval": "[start,end)"
+  },
+  "text": "然后打开设置，点击导出，等它跑完，呃，再点完成。",
+  "words": [
+    { "id": "w01", "text": "然后", "start_frame": 10, "end_frame": 16 },
+    { "id": "w02", "text": "打开", "start_frame": 16, "end_frame": 24 },
+    { "id": "w03", "text": "设置", "start_frame": 24, "end_frame": 32 },
+    { "id": "w04", "text": "点击", "start_frame": 48, "end_frame": 56 },
+    { "id": "w05", "text": "导出", "start_frame": 56, "end_frame": 64 },
+    { "id": "w06", "text": "等", "start_frame": 84, "end_frame": 90 },
+    { "id": "w07", "text": "它", "start_frame": 90, "end_frame": 94 },
+    { "id": "w08", "text": "跑完", "start_frame": 94, "end_frame": 102 },
+    { "id": "w09", "text": "呃", "start_frame": 108, "end_frame": 114 },
+    { "id": "w10", "text": "再", "start_frame": 118, "end_frame": 124 },
+    { "id": "w11", "text": "点", "start_frame": 124, "end_frame": 130 },
+    { "id": "w12", "text": "完成", "start_frame": 130, "end_frame": 138 }
+  ],
+  "protected": [
+    {
+      "id": "p-demo-01",
+      "kind": "action_instruction",
+      "quote": "打开设置",
+      "char_range": [2, 6],
+      "word_ids": ["w02", "w03"],
+      "frame_range": [16, 32],
+      "confidence": 0.98,
+      "reason": "录屏演示操作指令，删除会让后续画面操作失去语音对应。",
+      "deletion_policy": "forbid"
+    },
+    {
+      "id": "p-demo-02",
+      "kind": "action_instruction",
+      "quote": "点击导出",
+      "char_range": [7, 11],
+      "word_ids": ["w04", "w05"],
+      "frame_range": [48, 64],
+      "confidence": 0.98,
+      "reason": "关键点击操作指令，必须与后续画面演示一起保留。",
+      "deletion_policy": "forbid"
+    },
+    {
+      "id": "p-demo-03",
+      "kind": "action_instruction",
+      "quote": "等它跑完",
+      "char_range": [12, 16],
+      "word_ids": ["w06", "w07", "w08"],
+      "frame_range": [84, 102],
+      "confidence": 0.97,
+      "reason": "等待演示完成的指令，删除会让演示停顿失去语义。",
+      "deletion_policy": "forbid"
+    },
+    {
+      "id": "p-demo-04",
+      "kind": "action_instruction",
+      "quote": "再点完成",
+      "char_range": [19, 23],
+      "word_ids": ["w10", "w11", "w12"],
+      "frame_range": [118, 138],
+      "confidence": 0.98,
+      "reason": "最后一步操作指令，与动作后的结果画面依赖绑定。",
+      "deletion_policy": "forbid"
+    }
+  ],
+  "deletable_ranges": [
+    {
+      "id": "d-demo-01",
+      "quote": "呃",
+      "char_range": [17, 18],
+      "word_ids": ["w09"],
+      "frame_range": [108, 114],
+      "decision": "conditional_allow",
+      "reason": "仅允许删除语气词“呃”本身并保留前后演示停顿；不得删除画面依赖区间内的静音或操作画面。"
+    }
+  ],
+  "cut_windows": [
+    {
+      "id": "cw-demo-01",
+      "start_frame": 102,
+      "end_frame": 108,
+      "fps_num": 25,
+      "fps_den": 1,
+      "unit": "frame",
+      "interval": "[start,end)",
+      "kind": "silence_safe",
+      "boundary": "silence_safe",
+      "between_word_ids": ["w08", "w09"],
+      "related_deletion": "d-demo-01",
+      "note": "“跑完”结束帧 102 到“呃”开始帧 108 的停顿安全窗口，需与画面依赖区间联合判断。"
+    },
+    {
+      "id": "cw-demo-02",
+      "start_frame": 114,
+      "end_frame": 118,
+      "fps_num": 25,
+      "fps_den": 1,
+      "unit": "frame",
+      "interval": "[start,end)",
+      "kind": "silence_safe",
+      "boundary": "silence_safe",
+      "between_word_ids": ["w09", "w10"],
+      "related_deletion": "d-demo-01",
+      "note": "“呃”结束帧 114 到“再”开始帧 118 的停顿安全窗口；禁止把演示停顿当静音删除。"
+    }
+  ],
+  "visual_dependencies": [
+    {
+      "id": "v-demo-01",
+      "type": "screen_action",
+      "action": "打开设置面板",
+      "quote": "打开设置",
+      "word_ids": ["w02", "w03"],
+      "frame_range": [32, 48],
+      "reason": "“打开设置”后静音等待界面响应与鼠标定位，属于录屏操作停顿，不得因静音删除。",
+      "must_keep_silence": true
+    },
+    {
+      "id": "v-demo-02",
+      "type": "screen_demo",
+      "action": "点击导出并展示进度条",
+      "quote": "点击导出",
+      "word_ids": ["w04", "w05"],
+      "frame_range": [64, 84],
+      "reason": "“点击导出”后画面演示点击与进度，停顿承载动作前后画面，不得剪掉静音。",
+      "must_keep_silence": true
+    },
+    {
+      "id": "v-demo-03",
+      "type": "action_result",
+      "action": "点击完成后的结果确认",
+      "quote": "再点完成",
+      "word_ids": ["w10", "w11", "w12"],
+      "frame_range": [138, 156],
+      "reason": "“再点完成”后的结果画面需要停留展示，动作后区间不得剪掉。",
+      "must_keep_silence": true
+    }
+  ],
+  "disputes": [
+    {
+      "id": "q-demo-01",
+      "category": "human_review",
+      "reason": "演示停顿长度与录屏操作是否同步需结合画面人工复核；静音区间承载操作动作，低置信时保留而非自动剪除。",
+      "severity": "medium",
+      "requires_human_review": true,
+      "word_ids": ["w02", "w03", "w04", "w05"]
+    }
+  ],
+  "annotator": {
+    "annotator_id": "anon-annotator-04",
+    "annotation_version": "t11a-v1",
+    "annotated_at": "2026-12-25",
+    "independent_judgment": true,
+    "method": "synthetic_example_authored"
+  },
+  "notes": "合成示例，不含真实人声或录音/录屏媒体；用于固定录屏动作停顿、画面依赖区间与禁止按静音删除的规则。",
+  "confidence": 0.88
+}
