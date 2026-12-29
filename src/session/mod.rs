@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 use uuid::Uuid;
 
 use crate::{
+    application::speech::protection::{self, ProtectionError, ProtectionRollback},
     project::{Project, Revision},
     store::Workspace,
 };
@@ -34,6 +35,13 @@ pub const COMMIT_JOURNAL_DIR: &str = "commit-journal";
 const MAX_REQUEST_ID_LEN: usize = 256;
 
 static DIR_LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+
+/// Acquire the same per-directory commit lock used by T07. Used by the
+/// persisted protection lock/unlock/repair operations so they serialize with
+/// [`commit_revision`] and other workspace handles in this process.
+pub(crate) async fn lock_protection_directory(directory: &Path) -> tokio::sync::OwnedMutexGuard<()> {
+    directory_lock(directory).lock_owned().await
+}
 
 fn directory_lock(directory: &Path) -> Arc<tokio::sync::Mutex<()>> {
     let key = fs::canonicalize(directory).unwrap_or_else(|_| directory.to_path_buf());
@@ -72,6 +80,29 @@ pub struct CommitOutcome {
     pub replayed: bool,
 }
 
+/// Result of a read-only commit preflight against the durable ledger.
+///
+/// Used by application-layer edits to answer "is this an exact replay or a
+/// same-ID conflict?" before expensive preparation. The final
+/// [`commit_revision`] call repeats the same checks under the writer lock, so
+/// this is an optimization and early-conflict guard, never a second ledger.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CommitPrecheck {
+    /// No committed record with this request_id; parent matches current.
+    New,
+    /// Exact same request_id, fixed parent and canonical content already committed.
+    Replayed(CommitOutcome),
+}
+
+/// Public read-only view of a durable commit-ledger record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommittedRecord {
+    pub request_id: String,
+    pub parent: Option<Uuid>,
+    pub revision_id: Uuid,
+    pub revision_number: usize,
+}
+
 #[derive(Debug)]
 pub enum CommitError {
     InvalidRequest(String),
@@ -84,6 +115,7 @@ pub enum CommitError {
     },
     WriterBusy,
     CorruptLedger(String),
+    Protection(ProtectionError),
     Storage(anyhow::Error),
 }
 
@@ -95,6 +127,7 @@ impl CommitError {
             Self::RequestConflict { .. } => "request_conflict",
             Self::WriterBusy => "writer_busy",
             Self::CorruptLedger(_) => "corrupt_ledger",
+            Self::Protection(error) => error.code.as_str(),
             Self::Storage(_) => "storage_error",
         }
     }
@@ -113,6 +146,7 @@ impl fmt::Display for CommitError {
             }
             Self::WriterBusy => formatter.write_str("当前项目正在处理素材或执行剪辑"),
             Self::CorruptLedger(message) => write!(formatter, "提交去重记录损坏：{message}"),
+            Self::Protection(error) => write!(formatter, "{error}"),
             Self::Storage(error) => write!(formatter, "{error:#}"),
         }
     }
@@ -162,34 +196,22 @@ fn corrupt_ledger(message: impl Into<String>) -> CommitError {
     CommitError::CorruptLedger(message.into())
 }
 
-/// Commit a planned revision exactly once for a `request_id`.
+struct CommitState {
+    project: Project,
+    index: BTreeMap<String, CommitRecord>,
+    journal: BTreeMap<String, JournalRecord>,
+    index_changed: bool,
+}
+
+/// Shared ledger/journal loading, validation and crash reconciliation.
 ///
-/// The outer directory lock serializes commits across `Workspace` handles in
-/// this process, and the workspace writer guard still rejects busy writers.
-/// A pending journal record is fsynced before `project.json` is updated; on
-/// replay/restart, a pending record whose revision exists in `project.json` is
-/// reconciled as committed. Therefore a crash or a failed index update after
-/// the project commit still yields the original result on retry instead of a
-/// parent conflict.
-pub async fn commit_revision<F>(
-    workspace: &Workspace,
-    request: CommitRequest,
-    build: F,
-) -> Result<CommitOutcome, CommitError>
-where
-    F: FnOnce(&Project) -> anyhow::Result<Revision>,
-{
-    validate_request_id(&request.request_id)?;
-    let canonical_content = canonical_json(&request.content);
-
-    let dir_lock = directory_lock(&workspace.dir);
-    let _directory_guard = dir_lock.lock().await;
-    let _writer = workspace.acquire().map_err(|_| CommitError::WriterBusy)?;
-
-    let directory = workspace.dir.clone();
-    let disk_project = read_disk_project(&directory)?;
-    let mut index = load_index(&directory)?;
-    let journal = load_journal(&directory)?;
+/// Both [`commit_revision`] (which persists repairs) and the read-only
+/// [`preflight_commit`] / [`lookup_commit`] helpers use this single loader so
+/// there is exactly one ledger validation implementation.
+fn load_commit_state(directory: &Path) -> Result<CommitState, CommitError> {
+    let project = read_disk_project(directory)?;
+    let mut index = load_index(directory)?;
+    let journal = load_journal(directory)?;
     let mut index_changed = false;
 
     // Reconcile durable journal records with the project manifest and index.
@@ -213,7 +235,7 @@ where
             }
             continue;
         }
-        let committed_in_project = project_has_revision(&disk_project, &entry.record);
+        let committed_in_project = project_has_revision(&project, &entry.record);
         match entry.state {
             JournalState::Committed => {
                 if !committed_in_project {
@@ -236,40 +258,184 @@ where
         }
     }
     for (request_id, record) in &index {
-        if !project_has_revision(&disk_project, record) {
+        if !project_has_revision(&project, record) {
             return Err(corrupt_ledger(format!(
                 "提交记录 {request_id} 指向项目中不存在的版本 {}",
                 record.revision_id
             )));
         }
     }
+    Ok(CommitState {
+        project,
+        index,
+        journal,
+        index_changed,
+    })
+}
 
+/// Shared check of an existing index/journal entry for `request_id`.
+///
+/// Returns `Ok(Some(outcome))` for an exact replay, `Ok(None)` when the ID is
+/// free (including a pending record never committed), and `RequestConflict`
+/// for same-ID different parent/content or a conflicting pending record.
+fn check_existing_request(
+    project: &Project,
+    index: &BTreeMap<String, CommitRecord>,
+    journal: &BTreeMap<String, JournalRecord>,
+    request: &CommitRequest,
+    canonical_content: &str,
+) -> Result<Option<CommitOutcome>, CommitError> {
     if let Some(record) = index.get(&request.request_id) {
         if record.parent == request.expected_parent && record.content == canonical_content {
-            // Repair a missing/stale journal or index entry on replay when possible.
-            let _ = write_journal(&directory, &request.request_id, JournalState::Committed, record);
-            if index_changed {
-                let _ = write_index(&directory, &index);
-            }
-            return Ok(CommitOutcome {
+            return Ok(Some(CommitOutcome {
                 revision_id: record.revision_id,
                 revision_number: record.revision_number,
                 replayed: true,
-            });
+            }));
         }
         return Err(CommitError::RequestConflict {
-            request_id: request.request_id,
+            request_id: request.request_id.clone(),
         });
     }
 
     if let Some(pending) = journal.get(&request.request_id)
         && pending.state == JournalState::Pending
-        && !project_has_revision(&disk_project, &pending.record)
-        && (pending.record.parent != request.expected_parent || pending.record.content != canonical_content)
+        && !project_has_revision(project, &pending.record)
+        && (pending.record.parent != request.expected_parent
+            || pending.record.content != canonical_content)
     {
         return Err(CommitError::RequestConflict {
-            request_id: request.request_id,
+            request_id: request.request_id.clone(),
         });
+    }
+    Ok(None)
+}
+
+/// Preflight a commit request against the same durable ledger and journal used
+/// by [`commit_revision`], without taking the workspace writer lock.
+///
+/// For an exact replay, the per-directory lock is used to perform the same
+/// best-effort journal/index repair that `commit_revision` does on replay, so
+/// an already-committed request can be answered while an unrelated writer is
+/// busy. No project manifest or revision is written here, and the build
+/// closure / writer lock are never involved. Corrupt ledger/journal state is
+/// still reported as `CorruptLedger` before any repair write; a same-ID
+/// conflict returns `RequestConflict` with zero writes. New requests still go
+/// through [`commit_revision`], which repeats every check under both locks.
+pub async fn preflight_commit(
+    workspace: &Workspace,
+    request: &CommitRequest,
+) -> Result<CommitPrecheck, CommitError> {
+    validate_request_id(&request.request_id)?;
+    let canonical_content = canonical_json(&request.content);
+
+    let dir_lock = directory_lock(&workspace.dir);
+    let _directory_guard = dir_lock.lock().await;
+    let state = load_commit_state(&workspace.dir)?;
+    if let Some(outcome) = check_existing_request(
+        &state.project,
+        &state.index,
+        &state.journal,
+        request,
+        &canonical_content,
+    )? {
+        // Replay-only ledger repair, serialized by the per-directory lock.
+        // This touches only commit-journal/commits.json, never project.json.
+        if let Some(record) = state.index.get(&request.request_id) {
+            let _ = write_journal(
+                &workspace.dir,
+                &request.request_id,
+                JournalState::Committed,
+                record,
+            );
+        }
+        if state.index_changed {
+            let _ = write_index(&workspace.dir, &state.index);
+        }
+        return Ok(CommitPrecheck::Replayed(outcome));
+    }
+    if state.project.current != request.expected_parent {
+        return Err(CommitError::ParentConflict {
+            expected: request.expected_parent,
+            current: state.project.current,
+        });
+    }
+    Ok(CommitPrecheck::New)
+}
+
+/// Read-only lookup of a committed record by `request_id` (including pending
+/// journal records already present in the project manifest).
+pub async fn lookup_commit(
+    workspace: &Workspace,
+    request_id: &str,
+) -> Result<Option<CommittedRecord>, CommitError> {
+    validate_request_id(request_id)?;
+    let dir_lock = directory_lock(&workspace.dir);
+    let _directory_guard = dir_lock.lock().await;
+    let state = load_commit_state(&workspace.dir)?;
+    Ok(state.index.get(request_id).map(|record| CommittedRecord {
+        request_id: request_id.to_owned(),
+        parent: record.parent,
+        revision_id: record.revision_id,
+        revision_number: record.revision_number,
+    }))
+}
+
+/// Commit a planned revision exactly once for a `request_id`.
+///
+/// The outer directory lock serializes commits across `Workspace` handles in
+/// this process, and the workspace writer guard still rejects busy writers.
+/// A pending journal record is fsynced before `project.json` is updated; on
+/// replay/restart, a pending record whose revision exists in `project.json` is
+/// reconciled as committed. Therefore a crash or a failed index update after
+/// the project commit still yields the original result on retry instead of a
+/// parent conflict.
+pub async fn commit_revision<F>(
+    workspace: &Workspace,
+    request: CommitRequest,
+    build: F,
+) -> Result<CommitOutcome, CommitError>
+where
+    F: FnOnce(&Project) -> anyhow::Result<Revision>,
+{
+    validate_request_id(&request.request_id)?;
+    let canonical_content = canonical_json(&request.content);
+
+    let dir_lock = directory_lock(&workspace.dir);
+    let _directory_guard = dir_lock.lock().await;
+    // A Pi turn holds the unique workspace writer for its whole lifetime. Its
+    // internal tool call may scope an explicit TurnWriterGuard proof for this
+    // exact Workspace so T07 reuses that live guard without releasing/reacquiring
+    // or re-entering the mutex. Every other caller still acquires normally.
+    let _writer = if crate::store::workspace_writer_reused(workspace) {
+        None
+    } else {
+        Some(workspace.acquire().map_err(|_| CommitError::WriterBusy)?)
+    };
+
+    let directory = workspace.dir.clone();
+    let CommitState {
+        project: disk_project,
+        mut index,
+        journal,
+        index_changed,
+    } = load_commit_state(&directory)?;
+
+    if let Some(outcome) = check_existing_request(
+        &disk_project,
+        &index,
+        &journal,
+        &request,
+        &canonical_content,
+    )? {
+        // Repair a missing/stale journal or index entry on replay when possible.
+        if let Some(record) = index.get(&request.request_id).cloned() {
+            let _ = write_journal(&directory, &request.request_id, JournalState::Committed, &record);
+        }
+        if index_changed {
+            let _ = write_index(&directory, &index);
+        }
+        return Ok(outcome);
     }
 
     if disk_project.current != request.expected_parent {
@@ -318,9 +484,28 @@ where
         replayed: false,
     };
 
+    // C03: validate and stage the projected protection state under the same
+    // directory + writer locks, before the pending journal or project.json is
+    // touched. Legacy projects without a protection sidecar and without new
+    // manual caption text edits return None and keep the original path.
+    let prepared_protection = protection::prepare_child_sync(&directory, &disk_project, &revision)
+        .map_err(CommitError::Protection)?;
+
     // Durable pending journal record is written before project.json is touched.
-    write_journal(&directory, &request.request_id, JournalState::Pending, &record)
-        .map_err(CommitError::Storage)?;
+    if let Err(error) = write_journal(&directory, &request.request_id, JournalState::Pending, &record) {
+        return Err(CommitError::Storage(error));
+    }
+
+    let mut protection_rollback: Option<ProtectionRollback> = None;
+    if let Some(prepared) = prepared_protection.as_ref() {
+        match protection::commit_prepared_sync(&directory, prepared) {
+            Ok(rollback) => protection_rollback = Some(rollback),
+            Err(error) => {
+                let _ = remove_journal(&directory, &request.request_id);
+                return Err(CommitError::Protection(error));
+            }
+        }
+    }
 
     let revision_for_update = revision.clone();
     let expected_parent = request.expected_parent;
@@ -341,6 +526,9 @@ where
         .await;
     if let Err(error) = update_result {
         let _ = remove_journal(&directory, &request.request_id);
+        if let Some(rollback) = protection_rollback.as_ref() {
+            let _ = protection::rollback_prepared_sync(&directory, rollback);
+        }
         let current = read_disk_project(&directory).ok().and_then(|project| project.current);
         if current != Some(revision.id) && current != expected_parent {
             return Err(CommitError::ParentConflict {
@@ -367,7 +555,9 @@ fn project_has_revision(project: &Project, record: &CommitRecord) -> bool {
     })
 }
 
-fn validate_request_id(request_id: &str) -> Result<(), CommitError> {
+/// Validate the T07 business request_id rules (non-empty, <=256 UTF-8 bytes,
+/// no leading/trailing whitespace or control characters).
+pub fn validate_request_id(request_id: &str) -> Result<(), CommitError> {
     if request_id.trim().is_empty() {
         return Err(CommitError::InvalidRequest("request_id 不能为空".into()));
     }
@@ -575,7 +765,7 @@ fn load_journal(directory: &Path) -> Result<BTreeMap<String, JournalRecord>, Com
     Ok(records)
 }
 
-fn request_id_key(request_id: &str) -> String {
+pub(crate) fn request_id_key(request_id: &str) -> String {
     // Stable FNV-1a 128-bit key for the per-request journal filename; the full
     // request_id is stored and verified inside the file.
     let mut hash: u128 = 0x6c62272e07bb014262b821756295c58d;

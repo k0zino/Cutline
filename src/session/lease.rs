@@ -225,12 +225,18 @@ impl WorkspaceLease {
         let owner = new_owner();
         if let Err(error) = write_owner_record(&owner_path, &owner) {
             let _ = file.set_len(0);
+            // Release the advisory lock explicitly before dropping the handle:
+            // a concurrently spawned child may still hold an inherited copy of
+            // this open file description until exec closes its CLOEXEC fd, and
+            // close-only release would leave the lock held across that window.
+            let _ = file.unlock();
             return Err(error);
         }
         #[cfg(unix)]
         if let Err(source) = write_owner_in_place(&mut file, &owner) {
             let _ = clear_owner_record(&owner_path);
             let _ = file.set_len(0);
+            let _ = file.unlock();
             return Err(LeaseError::Io {
                 operation: "写入工作区租约持有者",
                 path,

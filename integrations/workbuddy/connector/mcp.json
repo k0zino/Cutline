@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "cutline": {
+      "type": "stdio",
+      "command": "./bin/cutline-mcp",
+      "args": ["mcp", "serve"],
+      "cwd": ".",
+      "timeout": 30000
+    }
+  }
+}

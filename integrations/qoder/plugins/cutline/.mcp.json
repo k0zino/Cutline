@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "cutline": {
+      "command": "${QODER_PLUGIN_ROOT}/bin/cutline-mcp",
+      "args": ["mcp", "serve"]
+    }
+  }
+}

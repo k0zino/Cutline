@@ -128,7 +128,7 @@ export function TranscriptPanel({
     {!loading && !transcript && !running && <div className="transcript-empty">
       <p className="studio-note">
         {asset?.has_audio
-          ? "点击「转写对白」提取带精确帧号时间戳的口播文稿。优先使用本机 faster-whisper / whisper，未安装时自动回退云端转写。"
+          ? "点击「转写对白」提取带精确帧号时间戳的口播文稿。仅使用本机 faster-whisper / whisper-cli / whisper 等本地引擎；本机引擎或模型不可用时返回结构化失败，不会自动回退到云端或下载模型。"
           : "当前选中的素材不含原声音轨，请选择其他有对白的视频素材。"}
       </p>
     </div>}

@@ -1,0 +1,4 @@
+/cutline-*.tar.gz
+/cutline-*.pkg.tar.zst
+/pkg/
+/src/

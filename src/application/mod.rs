@@ -4,6 +4,7 @@
 //! entry point remains as a thin adapter while CLI/MCP entry points can later
 //! call the same functions with an explicit project context.
 
+pub mod edit;
 pub mod inspect;
 pub mod locate;
 pub mod speech;

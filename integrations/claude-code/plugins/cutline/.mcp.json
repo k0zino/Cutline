@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "cutline": {
+      "command": "${CLAUDE_PLUGIN_ROOT}/bin/cutline-mcp",
+      "args": ["mcp", "serve"],
+      "env": {
+        "CUTLINE_BIN": "${user_config.cutline_bin}",
+        "CUTLINE_DATA": "${user_config.cutline_data}"
+      }
+    }
+  }
+}

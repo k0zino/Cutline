@@ -1,0 +1,23 @@
+{
+  "name": "cutline-local",
+  "owner": {
+    "name": "Cutline"
+  },
+  "description": "Local Cutline plugins for Claude Code",
+  "version": "0.1.0",
+  "plugins": [
+    {
+      "name": "cutline",
+      "source": "./plugins/cutline",
+      "description": "Local Cutline video editing MCP server and playbook skill",
+      "category": "Productivity",
+      "tags": [
+        "video",
+        "editing",
+        "mcp",
+        "cutline"
+      ],
+      "strict": true
+    }
+  ]
+}

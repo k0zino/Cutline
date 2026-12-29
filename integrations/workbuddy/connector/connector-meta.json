@@ -1,0 +1,22 @@
+{
+  "name": "Cutline",
+  "name_zh": "Cutline 剪辑",
+  "name_en": "Cutline",
+  "description": "Local video editing and project inspection via Cutline MCP.",
+  "description_zh": "通过本地 Cutline MCP 进行视频剪辑、项目查看、画面核验与时间线导出。",
+  "description_en": "Edit and inspect local Cutline video projects and export timelines via MCP.",
+  "source": "cutline-mcp",
+  "type": "mcp",
+  "version": "0.1.0",
+  "examples_zh": [
+    "查看当前 Cutline 项目的时间线并导出 FCPXML",
+    "把工作区访谈剪成两分钟口播并加中文字幕",
+    "列出当前版本的画面和字幕并导出 SRT"
+  ],
+  "examples_en": [
+    "Inspect the current Cutline timeline and export FCPXML",
+    "Edit the interview into a two-minute spoken clip with captions",
+    "View timeline frames and export SRT subtitles"
+  ],
+  "minWorkbuddyVersion": "4.24.0"
+}

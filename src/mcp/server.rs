@@ -50,9 +50,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::mcp::{
     catch_unwind_future,
-    jobs::JobManager,
+    jobs::{JobCompletion, JobManager},
     protocol::{self, ParsedItem, RpcError},
-    tools::{self, ApplicationHandler, ToolCall, ToolError, ToolHandler},
+    tools::{self, ApplicationHandler, ProjectTaskAction, ToolCall, ToolError, ToolHandler},
 };
 
 pub use crate::mcp::jobs::{DEFAULT_MAX_JOB_RESULT_BYTES, DEFAULT_MAX_JOBS};
@@ -87,7 +87,7 @@ impl Default for TransportConfig {
     }
 }
 
-const INSTRUCTIONS: &str = "Cutline local stdio MCP server. Tools: project_open, project_locate, inspect_project, export_timeline, job_status, job_cancel. project_open opens/creates a project and syncs its workspace (may import/normalize media and generate poster/cover files) without creating a timeline revision; project_locate, inspect_project and export_timeline are read-only for timeline content (Store open still uses the data-dir lock and existing interrupted-turn recovery). export_timeline returns FCPXML 1.10 or SRT text only (no files written; Final Cut Pro import unverified). No dedicated import_media, transcription, editing or preview tools are exposed. The data directory is fixed at server startup (--data / CUTLINE_DATA / ./data) and tool arguments cannot override it. Batch JSON-RPC arrays are accepted after negotiating protocol version 2025-03-26 or 2024-11-05.";
+const INSTRUCTIONS: &str = "Cutline local stdio MCP server. Seven tools only: project_open, project_locate, inspect_project, export_timeline, project_task, job_status, job_cancel. project_open opens/creates; first unbound open syncs workspace media/posters; reopening a bound project reuses the binding without rescanning or importing existing files (new media uses project_task action=import); creates no revision. project_locate, inspect_project and export_timeline are read-only for timeline content (Store open keeps data-dir lock and turn recovery); export_timeline returns FCPXML 1.10/SRT text only (Final Cut Pro import unverified). project_task restricted actions: open/import/view_frames/transcribe/apply_edit/preview/export plus speech_index_build/speech_index/speech_analyze/speech_candidates/apply_pause_candidate/speech_review/speech_audition/speech_preview_retry and job_status/job_cancel; optional job=true (import/transcribe/apply_edit/export/speech_index_build/speech_analyze/apply_pause_candidate); workspace-confined import/export paths; no shell/host filesystem access. export format=package writes fixed-version FCPXML file-layer/SRT/media bundle (not Premiere native; MP4 copies preview). apply_edit requires explicit expected_revision (JSON null only for empty timeline; fixed alias/UUID; missing or null/none/empty/current/latest = -32602); request_id requires real project_id; unknown/mixed-protocol fields = -32602; one stable request_id replays the original commit without new turn/version/preview; success/replay/post-commit preview failure return top-level commit (request_id, committed, revision_id, revision_number, replayed, preview_state) with project/result/summary/image blocks. apply_edit schema=cutline.speech.v1 routes strictly to speech (remove_words/restore_pause by index short IDs; no manual frame fields; same request_id replay returns same commit). speech_index_build builds a fixed-revision index from trusted local transcripts; speech_index reads bounded words/gaps/joins/restore candidates; speech_analyze derives candidates/evidence without versions; speech_candidates pages candidates; apply_pause_candidate commits a restricted pause candidate; speech_review is read-only fixed-revision risk (default top3); speech_audition returns A/B manifest and relative audio references; speech_preview_retry retries fixed-revision preview without new version. preview is read-only unless input.retry=true recovers preview for a fixed committed revision; preview services require persisted state Playable (or legacy no-record regular preview) and a trusted regular non-symlink file in the revision directory; failed/saved/pending/generating reject stale files as preview_failed/preview_unavailable; symlink/directory/special/outside report preview_missing/untrusted_preview_path; permission/IO fail as preview_permission_error/preview_io_error; hard links remain local trust boundary. Proof image omission returns images_omitted=true with reason/retrieval recipe (preview retry=true or view_frames fixed UUID/frames). Data dir fixed at startup (--data/CUTLINE_DATA/./data); arguments cannot override. Async jobs: queued cancel invokes no backend/version/export; running cancel settles cancelled only when no durable commit/publish is authoritative, else returns commit credential or published export; terminal jobs immutable, repeated job_cancel/status keep finished_at; unconfirmed cancel stays running with cancel_requested=true and cancel_confirmation=\"pending_verification\". completed carries success or commit-bearing error envelope (result.ok=false/result.error/result.commit, e.g. preview_failed); failed has error and result=null; cancelled has no result/error. job=true export/transcribe selectors (including current) are pinned to a fixed revision/asset UUID at enqueue. JSON-RPC errors use fixed safe messages; batch arrays need negotiated 2025-03-26 or 2024-11-05.";
 
 struct RequestControl {
     cancel: CancellationToken,
@@ -128,6 +128,11 @@ pub struct McpServer {
     inflight: Mutex<HashMap<String, Arc<RequestControl>>>,
     protocol_version: Mutex<Option<String>>,
     config: TransportConfig,
+    /// Set once EOF or explicit shutdown begins; no new job may be admitted.
+    closed: AtomicBool,
+    /// Serializes request cancellation with job admission so a canceled or
+    /// closed request can never create a fresh uncancelled job afterward.
+    admission: Mutex<()>,
 }
 
 impl McpServer {
@@ -151,6 +156,8 @@ impl McpServer {
             inflight: Mutex::new(HashMap::new()),
             protocol_version: Mutex::new(None),
             config,
+            closed: AtomicBool::new(false),
+            admission: Mutex::new(()),
         }
     }
 
@@ -168,14 +175,33 @@ impl McpServer {
         self.jobs.status(job_id)
     }
 
-    /// Cancel all active jobs and abort them. Called on EOF before draining
-    /// in-flight requests so jobs holding the store gate release it promptly.
+    /// Close the session, cancel in-flight request controls and cancel/abort
+    /// active jobs. Called on EOF before draining in-flight requests so jobs
+    /// holding the store gate release it promptly and no request task can
+    /// create a fresh uncancelled job after shutdown began.
     pub fn shutdown(&self) {
-        self.jobs.shutdown();
         let controls: Vec<Arc<RequestControl>> = lock(&self.inflight).values().cloned().collect();
-        for control in controls {
-            control.mark_cancelled();
+        {
+            let _admission = lock(&self.admission);
+            self.closed.store(true, Ordering::SeqCst);
+            for control in &controls {
+                control.mark_cancelled();
+            }
         }
+        self.jobs.shutdown();
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::SeqCst)
+    }
+
+    fn cancel_request_control(&self, control: &RequestControl) {
+        let _admission = lock(&self.admission);
+        control.mark_cancelled();
+    }
+
+    fn job_admission_blocked(&self, control: &RequestControl) -> bool {
+        self.is_closed() || control.is_cancelled() || control.cancel.is_cancelled()
     }
 
     /// Serve real process stdin/stdout. Tokio's `io-std` feature is not enabled
@@ -343,10 +369,11 @@ impl McpServer {
                 tasks.len()
             );
         }
-        // Cancel/abort jobs FIRST so a job holding the store gate releases it and
-        // any queued in-flight request waiting on that gate can finish.
-        self.jobs.shutdown();
-        // Requests already received still get answered before exit.
+        // Close admission and cancel/abort jobs FIRST so a job holding the
+        // store gate releases it, queued requests can finish cleanup, and no
+        // already-read request task can create a new runnable job afterward.
+        self.shutdown();
+        // Requests already received still drain/clean up before exit.
         while tasks.join_next().await.is_some() {}
         drop(tx);
         let _ = writer_task.await;
@@ -382,13 +409,16 @@ impl McpServer {
     }
 
     fn register_request(&self, id: &Value) -> Result<(String, Arc<RequestControl>), RpcError> {
+        if self.is_closed() {
+            return Err(RpcError::invalid_request("服务器正在关闭"));
+        }
         let Some(key) = protocol::id_key(id) else {
             return Err(RpcError::invalid_request("无效的请求 id"));
         };
         let control = Arc::new(RequestControl::new());
         let mut inflight = lock(&self.inflight);
         if inflight.contains_key(&key) {
-            return Err(RpcError::invalid_request(format!("请求 id 仍在处理中: {key}")));
+            return Err(RpcError::invalid_request("请求 id 仍在处理中"));
         }
         inflight.insert(key.clone(), Arc::clone(&control));
         Ok((key, control))
@@ -557,9 +587,9 @@ impl McpServer {
     ) -> Result<Value, RpcError> {
         let scoped = async {
             if verbose {
-                crate::process::with_verbose_diagnostics(self.dispatch_request(method, params, control)).await
+                crate::process::with_verbose_diagnostics(self.dispatch_request(method, params, control, verbose)).await
             } else {
-                crate::process::with_quiet_diagnostics(self.dispatch_request(method, params, control)).await
+                crate::process::with_quiet_diagnostics(self.dispatch_request(method, params, control, verbose)).await
             }
         };
         match catch_unwind_future(scoped).await {
@@ -577,7 +607,7 @@ impl McpServer {
         };
         let control = lock(&self.inflight).get(&key).cloned();
         if let Some(control) = control {
-            control.mark_cancelled();
+            self.cancel_request_control(&control);
         }
     }
 
@@ -586,6 +616,7 @@ impl McpServer {
         method: &str,
         params: &Value,
         control: &RequestControl,
+        verbose: bool,
     ) -> Result<Value, RpcError> {
         let params = params
             .as_object()
@@ -594,9 +625,9 @@ impl McpServer {
             "initialize" => self.handle_initialize(params),
             "ping" => Ok(json!({})),
             "tools/list" => Ok(json!({ "tools": tools::tool_definitions() })),
-            "tools/call" => self.handle_tools_call(params, control).await,
+            "tools/call" => self.handle_tools_call(params, control, verbose).await,
             "notifications/initialized" => Ok(json!({})),
-            other => Err(RpcError::method_not_found(other)),
+            _other => Err(RpcError::new(protocol::METHOD_NOT_FOUND, "Method not found")),
         }
     }
 
@@ -626,10 +657,57 @@ impl McpServer {
         }))
     }
 
+    async fn prepare_job_for_request(
+        &self,
+        job_call: ToolCall,
+        control: &RequestControl,
+    ) -> JobPreparation {
+        if self.job_admission_blocked(control) {
+            return JobPreparation::Cancelled;
+        }
+        let prepared = tokio::select! {
+            biased;
+            _ = control.cancel.cancelled() => return JobPreparation::Cancelled,
+            result = self.handler.prepare_job(job_call, control.cancel.clone()) => result,
+        };
+        if self.job_admission_blocked(control) {
+            return JobPreparation::Cancelled;
+        }
+        match prepared {
+            Ok(call) => JobPreparation::Prepared(call),
+            Err(error) => JobPreparation::Failed(error),
+        }
+    }
+
+    fn submit_job_admitted<F, Fut>(
+        &self,
+        tool: &'static str,
+        control: &RequestControl,
+        make_task: F,
+    ) -> JobSubmitOutcome
+    where
+        F: FnOnce(CancellationToken) -> Fut + Send + 'static,
+        Fut: Future<Output = JobCompletion> + Send + 'static,
+    {
+        let _admission = lock(&self.admission);
+        if self.job_admission_blocked(control) {
+            return JobSubmitOutcome::Cancelled;
+        }
+        match self.jobs.submit_controlled_with_parent(
+            tool,
+            Some(control.cancel.clone()),
+            make_task,
+        ) {
+            Ok(initial) => JobSubmitOutcome::Submitted(initial),
+            Err(error) => JobSubmitOutcome::Rejected(error),
+        }
+    }
+
     async fn handle_tools_call(
         &self,
         params: &Map<String, Value>,
         control: &RequestControl,
+        verbose: bool,
     ) -> Result<Value, RpcError> {
         let name = params
             .get("name")
@@ -655,7 +733,7 @@ impl McpServer {
             }
             ToolCall::JobCancel { job_id } => {
                 let job_id = job_id.to_string();
-                match self.jobs.cancel(&job_id) {
+                match self.jobs.cancel_and_wait(&job_id).await {
                     Some(job) => Ok(tool_success(with_command(job, "job.cancel"), self.config.max_output_bytes)),
                     None => Ok(tool_error(&ToolError::new(
                         tools::ERR_JOB_NOT_FOUND,
@@ -664,7 +742,6 @@ impl McpServer {
                 }
             }
             ToolCall::ExportTimeline { folder, format, version, project_id, job: true } => {
-                let handler = Arc::clone(&self.handler);
                 let job_call = ToolCall::ExportTimeline {
                     folder,
                     format,
@@ -672,13 +749,85 @@ impl McpServer {
                     project_id,
                     job: false,
                 };
-                let initial = match self.jobs.submit(tools::TOOL_EXPORT_TIMELINE, move |cancel_token| async move {
-                    handler.call(job_call, cancel_token).await
-                }) {
-                    Ok(initial) => initial,
-                    Err(error) => return Ok(tool_error(&error)),
+                let outcome = match self.prepare_job_for_request(job_call, control).await {
+                    JobPreparation::Prepared(prepared_call) => {
+                        let info = prepared_call.clone();
+                        let handler = Arc::clone(&self.handler);
+                        self.submit_job_admitted(
+                            tools::TOOL_EXPORT_TIMELINE,
+                            control,
+                            move |cancel_token| async move {
+                                let result = if verbose {
+                                    crate::process::with_verbose_diagnostics(
+                                        handler.call(prepared_call, cancel_token),
+                                    )
+                                    .await
+                                } else {
+                                    crate::process::with_quiet_diagnostics(
+                                        handler.call(prepared_call, cancel_token),
+                                    )
+                                    .await
+                                };
+                                job_completion_for_call(&info, result)
+                            },
+                        )
+                    }
+                    JobPreparation::Failed(error) => self.submit_job_admitted(
+                        tools::TOOL_EXPORT_TIMELINE,
+                        control,
+                        move |_cancel_token| async move { JobCompletion::normal(Err(error)) },
+                    ),
+                    JobPreparation::Cancelled => return Err(request_cancelled_error()),
                 };
-                Ok(tool_success(with_command(initial, "export.timeline"), self.config.max_output_bytes))
+                match outcome {
+                    JobSubmitOutcome::Submitted(initial) => Ok(tool_success(
+                        with_command(initial, "export.timeline"),
+                        self.config.max_output_bytes,
+                    )),
+                    JobSubmitOutcome::Rejected(error) => Ok(tool_error(&error)),
+                    JobSubmitOutcome::Cancelled => Err(request_cancelled_error()),
+                }
+            }
+            ToolCall::ProjectTask { folder, action, job: true } => {
+                let job_call = ToolCall::ProjectTask { folder, action, job: false };
+                let outcome = match self.prepare_job_for_request(job_call, control).await {
+                    JobPreparation::Prepared(prepared_call) => {
+                        let info = prepared_call.clone();
+                        let handler = Arc::clone(&self.handler);
+                        self.submit_job_admitted(
+                            tools::TOOL_PROJECT_TASK,
+                            control,
+                            move |cancel_token| async move {
+                                let result = if verbose {
+                                    crate::process::with_verbose_diagnostics(
+                                        handler.call(prepared_call, cancel_token),
+                                    )
+                                    .await
+                                } else {
+                                    crate::process::with_quiet_diagnostics(
+                                        handler.call(prepared_call, cancel_token),
+                                    )
+                                    .await
+                                };
+                                job_completion_for_call(&info, result)
+                            },
+                        )
+                    }
+                    JobPreparation::Failed(error) => self.submit_job_admitted(
+                        tools::TOOL_PROJECT_TASK,
+                        control,
+                        move |_cancel_token| async move { JobCompletion::normal(Err(error)) },
+                    ),
+                    JobPreparation::Cancelled => return Err(request_cancelled_error()),
+                };
+                match outcome {
+                    JobSubmitOutcome::Submitted(initial) => Ok(tool_success(
+                        with_command(initial, "project.task"),
+                        self.config.max_output_bytes,
+                    )),
+                    JobSubmitOutcome::Rejected(error) => Ok(tool_error(&error)),
+                    JobSubmitOutcome::Cancelled => Err(request_cancelled_error()),
+                }
             }
             call => {
                 let result = self.handler.call(call, control.cancel.clone()).await;
@@ -691,6 +840,125 @@ impl McpServer {
     }
 }
 
+enum JobPreparation {
+    Prepared(ToolCall),
+    Failed(ToolError),
+    Cancelled,
+}
+
+enum JobSubmitOutcome {
+    Submitted(Value),
+    Rejected(ToolError),
+    Cancelled,
+}
+
+fn request_cancelled_error() -> RpcError {
+    RpcError::new(protocol::REQUEST_CANCELLED, "Request cancelled")
+}
+
+fn uuid_string(value: &Value) -> bool {
+    value
+        .as_str()
+        .and_then(|raw| uuid::Uuid::parse_str(raw).ok())
+        .is_some()
+}
+
+/// Convert a handler result into a job completion while declaring whether it
+/// is backed by a durable commit/publish. A commit-bearing error becomes the
+/// completed error envelope (`result.ok=false`, `result.error`, `result.commit`)
+/// preserved by B03/B06; a non-authoritative result may still be superseded by
+/// a concurrent cancellation request.
+fn job_completion_for_call(call: &ToolCall, result: Result<Value, ToolError>) -> JobCompletion {
+    match result {
+        Ok(value) => {
+            let stored = job_storable_result(value);
+            let authoritative = job_result_is_authoritative(call, &stored);
+            if authoritative {
+                JobCompletion::authoritative(Ok(stored))
+            } else {
+                JobCompletion::normal(Ok(stored))
+            }
+        }
+        Err(error) if error.has_commit_extra() => {
+            JobCompletion::authoritative(Ok(error.envelope()))
+        }
+        Err(error) if error.authoritative => {
+            // Authoritative recovery/local errors must survive concurrent
+            // cancellation and keep their full envelope (code/details/
+            // retryable), mirroring commit-bearing post-commit errors.
+            JobCompletion::authoritative(Ok(error.envelope()))
+        }
+        Err(error) => JobCompletion::normal(Err(error)),
+    }
+}
+
+fn task_result_success_shape(result: &Value) -> bool {
+    match result {
+        Value::String(text) => !text.trim().is_empty(),
+        Value::Object(object) => {
+            object.get("ok") == Some(&json!(true)) && object.get("error").is_none()
+        }
+        _ => false,
+    }
+}
+
+fn task_success_envelope(stored: &Value, action: &str) -> bool {
+    stored.get("ok") == Some(&json!(true))
+        && stored.get("error").is_none()
+        && stored.get("command").and_then(Value::as_str) == Some("project.task")
+        && stored.get("action").and_then(Value::as_str) == Some(action)
+}
+
+fn job_result_is_authoritative(call: &ToolCall, stored: &Value) -> bool {
+    match call {
+        ToolCall::ExportTimeline { .. } => {
+            stored.get("ok") == Some(&json!(true))
+                && stored.get("error").is_none()
+                && stored["command"].as_str() == Some("export.timeline")
+                && uuid_string(&stored["version"]["id"])
+                && stored["content"].is_string()
+        }
+        ToolCall::ProjectTask { action, .. } => match action {
+            ProjectTaskAction::Edit { .. } => {
+                // Success and commit-bearing post-commit failure envelopes
+                // (result.ok=false + error + commit) both carry this credential.
+                stored["command"].as_str() == Some("project.task")
+                    && stored["action"].as_str() == Some("apply_edit")
+                    && stored["commit"]["committed"] == json!(true)
+                    && uuid_string(&stored["commit"]["revision_id"])
+            }
+            ProjectTaskAction::Export { .. } => {
+                task_success_envelope(stored, "export")
+                    && uuid_string(&stored["result"]["version"]["id"])
+                    && (stored["result"]["path"].is_string()
+                        || stored["result"]["relative_path"].is_string())
+            }
+            ProjectTaskAction::Import { .. } => {
+                task_success_envelope(stored, "import")
+                    && task_result_success_shape(&stored["result"])
+            }
+            ProjectTaskAction::Transcribe { .. } => {
+                task_success_envelope(stored, "transcribe")
+                    && task_result_success_shape(&stored["result"])
+            }
+            ProjectTaskAction::ApplyPauseCandidate { .. } => {
+                stored["command"].as_str() == Some("project.task")
+                    && stored["action"].as_str() == Some("apply_pause_candidate")
+                    && stored["commit"]["committed"] == json!(true)
+                    && uuid_string(&stored["commit"]["revision_id"])
+            }
+            ProjectTaskAction::SpeechIndexBuild { .. } => {
+                task_success_envelope(stored, "speech_index_build")
+            }
+            ProjectTaskAction::SpeechAnalyze { .. } => {
+                task_success_envelope(stored, "speech_analyze")
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
 fn with_command(mut job: Value, command: &'static str) -> Value {
     if let Some(object) = job.as_object_mut() {
         object.insert("ok".into(), Value::Bool(true));
@@ -699,20 +967,186 @@ fn with_command(mut job: Value, command: &'static str) -> Value {
     job
 }
 
+/// Remove internal orchestration markers before a successful tool envelope
+/// becomes public. `retrieval_request` is consumed only when images are
+/// omitted into `retrieval`; it must never leak on normal responses.
+pub(crate) fn sanitize_public_tool_value(mut value: Value) -> Value {
+    if let Some(blocks) = value
+        .get_mut("__cutline_mcp_content")
+        .and_then(Value::as_array_mut)
+    {
+        for block in blocks {
+            if block["type"].as_str() != Some("text") {
+                continue;
+            }
+            let Some(text) = block["text"].as_str() else {
+                continue;
+            };
+            let Ok(mut envelope) = serde_json::from_str::<Value>(text) else {
+                continue;
+            };
+            let Some(object) = envelope.as_object_mut() else {
+                continue;
+            };
+            if object.remove("retrieval_request").is_some() {
+                block["text"] = Value::String(envelope.to_string());
+            }
+        }
+    } else if let Some(object) = value.as_object_mut() {
+        object.remove("retrieval_request");
+    }
+    value
+}
+
 fn tool_success(value: Value, max_output_bytes: usize) -> Value {
-    if !protocol::json_size_within(&value, max_output_bytes) {
+    if let Some(content) = value.get("__cutline_mcp_content").and_then(Value::as_array) {
+        let public = sanitize_public_tool_value(value.clone());
+        let public_content = public
+            .get("__cutline_mcp_content")
+            .and_then(Value::as_array)
+            .unwrap_or(content);
+        let result = json!({
+            "content": public_content,
+            "isError": false
+        });
+        if protocol::json_size_within(&result, max_output_bytes) {
+            return result;
+        }
+        // Image blocks must never turn a durable edit into an unreadable
+        // result: drop only the images, keep the small commit/result envelope
+        // and a retrieval recipe, then re-apply the protocol limit.
+        return match strip_image_blocks(&value, "output_too_large") {
+            Some(stripped) => tool_success(
+                sanitize_public_tool_value(stripped),
+                max_output_bytes,
+            ),
+            None => tool_error(&ToolError::new(
+                tools::ERR_RESULT_TOO_LARGE,
+                format!("工具结果超过最大输出限制（{max_output_bytes} 字节）"),
+            )),
+        };
+    }
+    let public = sanitize_public_tool_value(value);
+    let text = match serde_json::to_string(&public) {
+        Ok(text) => text,
+        Err(_) => return tool_error(&ToolError::new(tools::ERR_INTERNAL, "无法序列化工具结果")),
+    };
+    let result = json!({
+        "content": [{ "type": "text", "text": text }],
+        "isError": false
+    });
+    if !protocol::json_size_within(&result, max_output_bytes) {
         return tool_error(&ToolError::new(
             tools::ERR_RESULT_TOO_LARGE,
             format!("工具结果超过最大输出限制（{max_output_bytes} 字节）"),
         ));
     }
-    match serde_json::to_string(&value) {
-        Ok(text) => json!({
-            "content": [{ "type": "text", "text": text }],
-            "isError": false
-        }),
-        Err(_) => tool_error(&ToolError::new(tools::ERR_INTERNAL, "无法序列化工具结果")),
+    result
+}
+
+/// Convert an image-bearing tool marker into the plain text envelope stored
+/// inside a job result. Job result envelopes have no MCP content blocks, so
+/// always keep the small commit/result payload and expose a retrieval recipe.
+fn job_storable_result(value: Value) -> Value {
+    match strip_image_blocks(&value, "job_result_images_omitted") {
+        Some(stripped) => sanitize_public_tool_value(stripped),
+        None => sanitize_public_tool_value(value),
     }
+}
+
+fn strip_image_blocks(value: &Value, reason: &str) -> Option<Value> {
+    let content = value.get("__cutline_mcp_content")?.as_array()?;
+    let image_count = content
+        .iter()
+        .filter(|block| block["type"].as_str() == Some("image"))
+        .count();
+    if image_count == 0 {
+        return None;
+    }
+    let text = content
+        .iter()
+        .find(|block| block["type"].as_str() == Some("text"))
+        .and_then(|block| block["text"].as_str())?;
+    let mut envelope: Value = serde_json::from_str(text).ok()?;
+    let object = envelope.as_object_mut()?;
+    let retrieval = build_image_retrieval(object);
+    object.remove("retrieval_request");
+    object.insert("images_omitted".into(), json!(true));
+    object.insert("images_omitted_reason".into(), json!(reason));
+    object.insert("images_omitted_count".into(), json!(image_count));
+    object.insert("retrieval".into(), retrieval);
+    Some(envelope)
+}
+
+pub(crate) fn proof_frames_from_envelope(envelope: &Map<String, Value>) -> Option<Vec<Value>> {
+    if let Some(frames) = envelope
+        .get("retrieval_request")
+        .and_then(|request| request.get("frames"))
+        .and_then(Value::as_array)
+        && !frames.is_empty()
+    {
+        return Some(frames.clone());
+    }
+    if let Some(result) = envelope.get("result") {
+        for key in ["proof_frames", "frames_in_image_order", "frames"] {
+            if let Some(frames) = result.get(key).and_then(Value::as_array)
+                && !frames.is_empty()
+            {
+                return Some(frames.clone());
+            }
+        }
+        if let Some(text) = result.as_str() {
+            for line in text.lines() {
+                if let Some(rest) = line.trim().strip_prefix("Proof frames:") {
+                    if let Ok(Value::Array(frames)) = serde_json::from_str::<Value>(rest.trim())
+                        && !frames.is_empty()
+                    {
+                        return Some(frames);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn build_image_retrieval(envelope: &Map<String, Value>) -> Value {
+    let mut input = Map::new();
+    if let Some(request) = envelope.get("retrieval_request").and_then(Value::as_object) {
+        for key in [
+            "target",
+            "id",
+            "frames",
+            "start_frame",
+            "end_frame",
+            "count",
+            "cols",
+        ] {
+            if let Some(value) = request.get(key) {
+                input.insert(key.into(), value.clone());
+            }
+        }
+        input.insert("compact".into(), json!(true));
+    } else {
+        input.insert("target".into(), json!("timeline"));
+        input.insert("compact".into(), json!(true));
+        if let Some(revision_id) = envelope
+            .get("commit")
+            .and_then(|commit| commit.get("revision_id"))
+            .and_then(Value::as_str)
+        {
+            input.insert("id".into(), json!(revision_id));
+        }
+        if let Some(frames) = proof_frames_from_envelope(envelope) {
+            input.insert("frames".into(), Value::Array(frames));
+        }
+    }
+    json!({
+        "tool": "project_task",
+        "action": "view_frames",
+        "input": Value::Object(input),
+        "note": "图片块已省略以保留提交凭据与结果；用该调用取回画面，或用相同 request_id 重放 apply_edit 取回原提交凭据。"
+    })
 }
 
 fn tool_error(error: &ToolError) -> Value {

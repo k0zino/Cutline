@@ -1,5 +1,7 @@
 import { adaptPreviewStatus, type PreviewStatus } from "./previewState";
+import { parseApiFailure, type ApiFailure } from "./reviewState";
 export type { PreviewError, PreviewState, PreviewStatus } from "./previewState";
+export type { ApiFailure } from "./reviewState";
 
 export interface Rate {
   num: number;
@@ -351,6 +353,60 @@ export async function requestResponse(path: string, body?: object, signal?: Abor
 export async function request<T>(path: string, body?: object, signal?: AbortSignal): Promise<T> {
   const text = await (await requestResponse(path, body, signal)).text();
   return text ? JSON.parse(text) as T : undefined as T;
+}
+
+export type CaptionSaveResult =
+  | { ok: true; project: Project }
+  | { ok: false; failure: ApiFailure };
+
+export class ApiRequestError extends Error {
+  failure: ApiFailure;
+  constructor(failure: ApiFailure) {
+    super(failure.message);
+    this.name = "ApiRequestError";
+    this.failure = failure;
+  }
+}
+
+export function apiFailureFrom(reason: unknown): ApiFailure {
+  if (reason instanceof ApiRequestError) return reason.failure;
+  return parseApiFailure(0, reason instanceof Error ? reason.message : "");
+}
+
+/**
+ * Structured JSON request used by C07 review/protection/manual-caption calls.
+ * Keeps legacy `request()` untouched while preserving C03/C05 error envelopes
+ * and fixed local-client headers on writes.
+ */
+export async function requestJson<T>(path: string, body?: object, signal?: AbortSignal): Promise<T> {
+  const headers: Record<string, string> = {};
+  const init: RequestInit = { headers, signal };
+  if (body !== undefined) {
+    init.method = "POST";
+    headers["X-Cutline-Client"] = "local";
+    headers["Content-Type"] = "application/json";
+    init.body = JSON.stringify(body);
+  }
+  let response: Response;
+  try {
+    response = await fetch(path, init);
+  } catch (reason) {
+    if (signal?.aborted) throw reason;
+    throw new ApiRequestError(parseApiFailure(0, reason instanceof Error ? reason.message : ""));
+  }
+  const text = await response.text().catch(() => "");
+  if (!response.ok) throw new ApiRequestError(parseApiFailure(response.status, text));
+  if (!text) return undefined as T;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    throw new ApiRequestError({
+      code: "invalid_response",
+      message: "服务器返回了无法识别的数据，请重试",
+      retryable: true,
+      status: response.status,
+    });
+  }
 }
 
 export const projectPath = (id: string) => `/api/projects/${id}`;

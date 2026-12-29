@@ -37,6 +37,37 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      # Media tests run inside `cargo test` below: project_task_mcp synthesizes
+      # clips with FFmpeg/libx264 and renders CJK captions through system fonts.
+      # Linux installs Noto CJK via fontconfig; macOS/Windows rely on system CJK
+      # font files resolved by src/cover/layout.rs (runner font availability is
+      # not asserted here, and a missing font makes project_task_mcp fail
+      # explicitly rather than skip). handoff_media/handoff_project also require
+      # FFmpeg but report SKIP when it is absent. Install the tools before tests
+      # and verify libx264 is available so media coverage cannot silently drift.
+      - name: Install FFmpeg/libx264 and Linux CJK fonts
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = "Linux" ]; then
+            sudo apt-get update
+            sudo apt-get install -y ffmpeg fonts-noto-cjk
+          elif [ "$RUNNER_OS" = "macOS" ]; then
+            brew install ffmpeg
+          elif [ "$RUNNER_OS" = "Windows" ]; then
+            choco install ffmpeg -y --no-progress
+          fi
+          # Capture the full encoder list before grepping: a `grep -q` pipeline
+          # can close early and make ffmpeg exit 141 under bash `-eo pipefail`.
+          encoders=$(ffmpeg -hide_banner -encoders)
+          grep libx264 <<<"$encoders" >/dev/null
+
+      # Only two runtime POSIX-wrapper tests are #[cfg(unix)] and therefore not
+      # compiled on Windows:
+      # host_integrations::installed_wrapper_defaults_to_shared_user_data_dir_without_cutline_data
+      # and mcp_stdio::codex_wrapper_starts_stdio_mcp_server_with_cutline_bin.
+      # The other host_integrations tests (3 on Windows) and mcp_stdio tests
+      # (21 on Windows) still compile and run; the POSIX shell wrapper itself is
+      # not executable from native Windows.
       - name: Check and test Rust core
         run: |
           cargo check --locked
@@ -46,8 +77,6 @@ jobs:
       - name: Run native multi-track & Pi RPC E2E verification
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg fonts-noto-cjk
           CUTLINE_BIN=target/release/cutline python3 scripts/verify_studio.py
           CUTLINE_BIN=target/release/cutline python3 scripts/verify_pi.py
 

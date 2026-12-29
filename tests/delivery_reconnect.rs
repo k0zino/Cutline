@@ -661,8 +661,22 @@ async fn special_characters_long_names_and_moved_roots_encode_uris_unambiguously
     fs::create_dir_all(&dir).unwrap();
     let name_one = "素材 100% #1 (终版).mov";
     let name_two = "日本語 🎬 & 空格.mov";
-    let long_name = format!("{}.mov", "很长的中文片段名称".repeat(12));
+    // The original fixture used 12 repeats: "很长的中文片段名称" is 9 chars /
+    // 27 UTF-8 bytes -> 324 + 4 = 328 bytes. That exceeds Linux ext4 and
+    // macOS APFS's 255-UTF-8-byte single-component limit, so fs::write failed
+    // (ENAMETOOLONG) before product logic ran. Windows NTFS measures a
+    // component in UTF-16 code units, not UTF-8 bytes: this 328-UTF-8-byte
+    // name is ~112 UTF-16 units and may be creatable there, so the capability
+    // test below runs the original scenario whenever the filesystem accepts
+    // it. Five repeats is 135 + 4 = 139 UTF-8 bytes (~49 UTF-16 units): still
+    // > 120 so target truncation is exercised, while every target platform can
+    // create the source sample. (`str::len()` is UTF-8 byte length.)
+    let long_name = format!("{}.mov", "很长的中文片段名称".repeat(5));
+    assert_eq!("很长的中文片段名称".chars().count(), 9);
+    assert_eq!("很长的中文片段名称".len(), 27);
+    assert_eq!(long_name.len(), 139);
     assert!(long_name.len() > 120);
+    assert!(long_name.len() <= 255);
     let bytes_one = b"one-special";
     let bytes_two = b"two-unicode";
     let bytes_long = b"three-long";
@@ -671,8 +685,31 @@ async fn special_characters_long_names_and_moved_roots_encode_uris_unambiguously
         (name_two, bytes_two.as_slice()),
         (long_name.as_str(), bytes_long.as_slice()),
     ] {
-        fs::write(dir.join(name), bytes).unwrap();
+        let path = dir.join(name);
+        fs::write(&path, bytes).unwrap_or_else(|error| {
+            panic!(
+                "failed to create source sample {:?} ({} UTF-8 bytes, parent {}): {error}",
+                name,
+                name.len(),
+                dir.display()
+            )
+        });
     }
+    let long_source_path = dir.join(&long_name);
+    let long_source_meta = fs::metadata(&long_source_path).expect("long source sample metadata");
+    assert!(long_source_meta.is_file());
+    assert_eq!(long_source_meta.len(), bytes_long.len() as u64);
+    assert_eq!(
+        long_source_path.file_name().and_then(|name| name.to_str()),
+        Some(long_name.as_str())
+    );
+    assert!(
+        long_source_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.len() > 120),
+        "on-disk long component must itself exceed 120 UTF-8 bytes"
+    );
 
     let ids = [
         Uuid::from_u128(0x1001),
@@ -788,6 +825,341 @@ async fn special_characters_long_names_and_moved_roots_encode_uris_unambiguously
         DecodedFileUri {
             host: Some("server".to_string()),
             path: "/share/A B/中文.mov".to_string(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn deep_multi_component_long_path_collects_moves_and_reconnects() {
+    let (tempdir, workspace, mut project) = new_fixture("深层多组件长路径测试").await;
+    let mut deep_source_dir = tempdir.path().to_path_buf();
+    for index in 0..6 {
+        deep_source_dir.push(format!(
+            "深层目录_{index:02}_abcdefghijklmnopqrstuvwxyz0123456789"
+        ));
+    }
+    fs::create_dir_all(&deep_source_dir).expect("create deep source dirs");
+    let name = "深层素材 100% #1 (终版).mov";
+    let source_path = deep_source_dir.join(name);
+    let bytes = b"deep-path-source-bytes";
+    fs::write(&source_path, bytes).unwrap_or_else(|error| {
+        panic!(
+            "failed to create deep sample {}: {error}",
+            source_path.display()
+        )
+    });
+    // `OsStr::len()` and `str::len()` count encoded bytes, not UTF-16 code
+    // units. The >260 assertion exercises a path longer than the legacy
+    // Windows MAX_PATH character budget using byte length on the Unix test
+    // host; NTFS itself limits components to 255 UTF-16 units, so the
+    // <=255-byte component guard is a conservative byte-based budget.
+    assert!(
+        source_path.as_os_str().len() > 260,
+        "deep source path must exceed 260 encoded bytes: {} bytes",
+        source_path.as_os_str().len()
+    );
+    for component in source_path.components() {
+        if let std::path::Component::Normal(part) = component {
+            assert!(
+                part.to_string_lossy().len() <= 255,
+                "each path component must stay within the test's 255-byte component guard: {part:?}"
+            );
+        }
+    }
+
+    let asset_id = Uuid::from_u128(0x1001);
+    let rev_id = Uuid::from_u128(0x2001);
+    project.assets = vec![video_asset(
+        asset_id,
+        name,
+        "mov",
+        100,
+        Some(source_path.clone()),
+    )];
+    let rev = revision(
+        rev_id,
+        vec![clip(Uuid::from_u128(0x2101), asset_id, 0, 25, 0)],
+        vec![],
+        vec![],
+        100,
+    );
+    project.revisions = vec![rev.clone()];
+    project.current = Some(rev_id);
+
+    let plan = collect_delivery_plan(&workspace, &project, &rev);
+    let manifest = plan.manifest.clone();
+    assert_eq!(manifest.entries.len(), 1);
+    assert!(manifest.unresolved_sources.is_empty());
+    let entry = entry_for_asset(&manifest, asset_id);
+    assert_eq!(entry.logical_name, name);
+    assert_eq!(entry.original_name, name);
+    assert_ascii_target(entry, "media", asset_id, "mov");
+    assert!(entry.relative_path.len() < 200, "{}", entry.relative_path);
+    let filename = entry.relative_path.trim_start_matches("media/");
+    assert!(filename.len() <= 120, "filename bytes {}", filename.len());
+    assert!(filename.ends_with(".mov"));
+    assert_eq!(entry.sha256, sha256_hex(bytes));
+    let json = serde_json::to_string(&manifest).unwrap();
+    assert!(!json.contains(&tempdir.path().to_string_lossy().into_owned()));
+    assert!(!json.contains("file://"));
+
+    let package = tempdir.path().join("package-deep");
+    write_package(&plan, &package);
+    let mut moved_parent = tempdir.path().to_path_buf();
+    for index in 0..5 {
+        moved_parent.push(format!(
+            "搬移目录_{index:02}_abcdefghijklmnopqrstuvwxyz0123456789"
+        ));
+    }
+    fs::create_dir_all(&moved_parent).expect("create deep moved parent");
+    let moved = moved_parent.join("新 根 #2 50% (中文) 🎬");
+    fs::rename(&package, &moved).expect("move package into deep root");
+    assert!(
+        moved.as_os_str().len() > 260,
+        "moved root must exceed 260 encoded bytes: {}",
+        moved.as_os_str().len()
+    );
+    let report = reconnect_delivery_manifest(&manifest, &moved);
+    assert!(report.all_reconnected, "{report:?}");
+    let moved_canonical = fs::canonicalize(&moved).unwrap();
+    let result = report
+        .entries
+        .iter()
+        .find(|item| item.entry_id == entry.id)
+        .unwrap();
+    assert_eq!(result.status, DeliveryReconnectStatus::Matched);
+    let resolved = result.resolved_path.as_ref().unwrap();
+    assert_eq!(*resolved, moved_canonical.join(&entry.relative_path));
+    assert!(resolved.as_os_str().len() > 260);
+    assert_eq!(fs::read(resolved).unwrap(), bytes);
+    let uri = result.resolved_uri.as_ref().unwrap();
+    assert!(uri.is_ascii(), "URI must be percent-encoded ASCII: {uri}");
+    assert!(uri.contains("%23"), "{uri}");
+    assert!(uri.contains("%25"), "{uri}");
+    assert!(uri.contains("%20"), "{uri}");
+    assert_eq!(
+        decode_delivery_file_uri(uri).unwrap(),
+        DecodedFileUri {
+            host: None,
+            path: resolved.to_string_lossy().into_owned(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn overlong_logical_names_encode_and_truncate_without_creating_overlong_files() {
+    let (tempdir, workspace, mut project) = new_fixture("超长逻辑名编码测试").await;
+    let dir = tempdir.path().join("sources");
+    fs::create_dir_all(&dir).unwrap();
+    // 12 repeats of "很长的中文片段名称" (9 chars / 27 UTF-8 bytes) + ".mov" =
+    // 324 + 4 = 328 bytes, exactly the original logical-name fixture. The file
+    // on disk uses a short creatable component so this exercises product
+    // encoding/truncation on every filesystem without relying on ENAMETOOLONG.
+    let logical_one = format!("{}.mov", "很长的中文片段名称".repeat(12));
+    let logical_two = format!("{}.mov", "日本語 🎬 很长的中文片段名称".repeat(10));
+    assert_eq!(logical_one.len(), 328);
+    assert!(logical_one.len() > 255);
+    assert!(logical_one.len() > 120);
+    assert!(logical_two.len() > 255);
+    assert!(logical_two.len() > 120);
+    let source_one_name = "short-source-a.mov";
+    let source_two_name = "short-source-b.mov";
+    let bytes_one = b"overlong-logical-one";
+    let bytes_two = b"overlong-logical-two";
+    let path_one = dir.join(source_one_name);
+    let path_two = dir.join(source_two_name);
+    fs::write(&path_one, bytes_one).unwrap();
+    fs::write(&path_two, bytes_two).unwrap();
+    assert!(source_one_name.len() <= 255);
+    assert!(source_two_name.len() <= 255);
+
+    let asset_one = Uuid::from_u128(0x1001);
+    let asset_two = Uuid::from_u128(0x1002);
+    let rev_id = Uuid::from_u128(0x2001);
+    project.assets = vec![
+        video_asset(asset_one, &logical_one, "mov", 100, Some(path_one)),
+        video_asset(asset_two, &logical_two, "mov", 100, Some(path_two)),
+    ];
+    let rev = revision(
+        rev_id,
+        vec![
+            clip(Uuid::from_u128(0x2101), asset_one, 0, 25, 0),
+            clip(Uuid::from_u128(0x2102), asset_two, 0, 25, 25),
+        ],
+        vec![],
+        vec![],
+        100,
+    );
+    project.revisions = vec![rev.clone()];
+    project.current = Some(rev_id);
+
+    let plan = collect_delivery_plan(&workspace, &project, &rev);
+    let manifest = plan.manifest.clone();
+    assert_eq!(manifest.entries.len(), 2);
+    assert!(manifest.unresolved_sources.is_empty());
+    let entry_one = entry_for_asset(&manifest, asset_one);
+    let entry_two = entry_for_asset(&manifest, asset_two);
+    assert_eq!(entry_one.logical_name, logical_one);
+    assert_eq!(entry_two.logical_name, logical_two);
+    assert_eq!(entry_one.original_name, source_one_name);
+    assert_eq!(entry_two.original_name, source_two_name);
+    assert_eq!(entry_one.sha256, sha256_hex(bytes_one));
+    assert_eq!(entry_two.sha256, sha256_hex(bytes_two));
+    assert_ascii_target(entry_one, "media", asset_one, "mov");
+    assert_ascii_target(entry_two, "media", asset_two, "mov");
+    assert!(entry_one.relative_path.contains("u5F88"), "{}", entry_one.relative_path);
+    assert!(entry_two.relative_path.contains("u65E5"), "{}", entry_two.relative_path);
+    for entry in [entry_one, entry_two] {
+        assert!(entry.relative_path.len() < 200, "{}", entry.relative_path);
+        assert!(entry.relative_path.ends_with(".mov"));
+        let filename = entry.relative_path.trim_start_matches("media/");
+        assert!(filename.len() <= 120, "filename bytes {}", filename.len());
+    }
+    let unique: std::collections::BTreeSet<_> = manifest
+        .entries
+        .iter()
+        .map(|entry| entry.relative_path.clone())
+        .collect();
+    assert_eq!(unique.len(), 2);
+    let json = serde_json::to_string(&manifest).unwrap();
+    assert!(json.contains(&logical_one));
+    assert!(json.contains(&logical_two));
+    assert!(!json.contains(&tempdir.path().to_string_lossy().into_owned()));
+    assert!(!json.contains("file://"));
+
+    let package = tempdir.path().join("package-logical");
+    write_package(&plan, &package);
+    let moved = tempdir.path().join("新 根 #3 75% (逻辑名) 🎬");
+    fs::rename(&package, &moved).unwrap();
+    let report = reconnect_delivery_manifest(&manifest, &moved);
+    assert!(report.all_reconnected, "{report:?}");
+    let moved_canonical = fs::canonicalize(&moved).unwrap();
+    for (entry_id, expected_bytes) in [
+        (entry_one.id.as_str(), bytes_one.as_slice()),
+        (entry_two.id.as_str(), bytes_two.as_slice()),
+    ] {
+        let result = report
+            .entries
+            .iter()
+            .find(|entry| entry.entry_id == entry_id)
+            .unwrap();
+        assert_eq!(result.status, DeliveryReconnectStatus::Matched);
+        let resolved = result.resolved_path.as_ref().unwrap();
+        assert_eq!(*resolved, moved_canonical.join(&result.relative_path));
+        assert_eq!(fs::read(resolved).unwrap(), expected_bytes);
+        let uri = result.resolved_uri.as_ref().unwrap();
+        assert!(uri.is_ascii(), "URI must be percent-encoded ASCII: {uri}");
+        assert!(uri.contains("%23"), "{uri}");
+        assert!(uri.contains("%25"), "{uri}");
+        assert!(uri.contains("%20"), "{uri}");
+        assert_eq!(
+            decode_delivery_file_uri(uri).unwrap(),
+            DecodedFileUri {
+                host: None,
+                path: resolved.to_string_lossy().into_owned(),
+            }
+        );
+    }
+}
+
+// Runs the original 328-UTF-8-byte single-component scenario on filesystems
+// that accept it. NTFS limits a component to 255 UTF-16 code units, so this
+// ~112-UTF-16-unit Chinese name may be creatable on Windows; Linux ext4 and
+// macOS APFS cap components at 255 UTF-8 bytes and reject it.
+#[tokio::test]
+async fn overlong_single_component_original_scenario_runs_when_filesystem_supports_it() {
+    let (tempdir, workspace, mut project) = new_fixture("超长单组件能力测试").await;
+    let dir = tempdir.path().join("sources");
+    fs::create_dir_all(&dir).unwrap();
+    let long_name = format!("{}.mov", "很长的中文片段名称".repeat(12));
+    assert_eq!(long_name.len(), 328);
+    let source_path = dir.join(&long_name);
+    let bytes = b"original-overlong-component";
+    if let Err(error) = fs::write(&source_path, bytes) {
+        let overlong_rejected = error.kind() == std::io::ErrorKind::InvalidFilename
+            || matches!(
+                error.raw_os_error(),
+                Some(36) | Some(63) | Some(206)
+            );
+        assert!(
+            overlong_rejected,
+            "unexpected error creating a 328-byte component under {}: {error:?}",
+            dir.display()
+        );
+        // libtest captures stderr unless --nocapture is passed; this branch is
+        // counted as passed on Linux but only verifies the overlong rejection,
+        // not product collection logic.
+        eprintln!(
+            "CAPABILITY A03: filesystem rejected the 328-byte single component ({error}); \
+             this capability-only scenario cannot create the source here, while the \
+             >120-byte creatable-component test and the overlong logical-name encoding \
+             test always run"
+        );
+        return;
+    }
+
+    let asset_id = Uuid::from_u128(0x1001);
+    let rev_id = Uuid::from_u128(0x2001);
+    project.assets = vec![video_asset(
+        asset_id,
+        &long_name,
+        "mov",
+        100,
+        Some(source_path),
+    )];
+    let rev = revision(
+        rev_id,
+        vec![clip(Uuid::from_u128(0x2101), asset_id, 0, 25, 0)],
+        vec![],
+        vec![],
+        100,
+    );
+    project.revisions = vec![rev.clone()];
+    project.current = Some(rev_id);
+
+    let plan = collect_delivery_plan(&workspace, &project, &rev);
+    let manifest = plan.manifest.clone();
+    assert_eq!(manifest.entries.len(), 1);
+    assert!(manifest.unresolved_sources.is_empty());
+    let entry = entry_for_asset(&manifest, asset_id);
+    assert_eq!(entry.logical_name, long_name);
+    assert_eq!(entry.original_name, long_name);
+    assert_ascii_target(entry, "media", asset_id, "mov");
+    assert!(entry.relative_path.len() < 200, "{}", entry.relative_path);
+    assert!(entry.relative_path.ends_with(".mov"));
+    let filename = entry.relative_path.trim_start_matches("media/");
+    assert!(filename.len() <= 120, "filename bytes {}", filename.len());
+    assert_eq!(entry.sha256, sha256_hex(bytes));
+    let json = serde_json::to_string(&manifest).unwrap();
+    assert!(!json.contains(&tempdir.path().to_string_lossy().into_owned()));
+    assert!(!json.contains("file://"));
+
+    let package = tempdir.path().join("package-overlong");
+    write_package(&plan, &package);
+    let moved = tempdir.path().join("新 根 #4 50% (超长组件) 🎬");
+    fs::rename(&package, &moved).unwrap();
+    let report = reconnect_delivery_manifest(&manifest, &moved);
+    assert!(report.all_reconnected, "{report:?}");
+    let moved_canonical = fs::canonicalize(&moved).unwrap();
+    let result = report
+        .entries
+        .iter()
+        .find(|item| item.entry_id == entry.id)
+        .unwrap();
+    assert_eq!(result.status, DeliveryReconnectStatus::Matched);
+    let resolved = result.resolved_path.as_ref().unwrap();
+    assert_eq!(*resolved, moved_canonical.join(&entry.relative_path));
+    assert_eq!(fs::read(resolved).unwrap(), bytes);
+    let uri = result.resolved_uri.as_ref().unwrap();
+    assert!(uri.is_ascii(), "URI must be percent-encoded ASCII: {uri}");
+    assert!(uri.contains("%23"), "{uri}");
+    assert!(uri.contains("%25"), "{uri}");
+    assert!(uri.contains("%20"), "{uri}");
+    assert_eq!(
+        decode_delivery_file_uri(uri).unwrap(),
+        DecodedFileUri {
+            host: None,
+            path: resolved.to_string_lossy().into_owned(),
         }
     );
 }

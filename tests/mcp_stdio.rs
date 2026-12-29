@@ -476,6 +476,7 @@ async fn tools_list_schemas_and_protocol_errors_are_strict() {
             "project_locate",
             "inspect_project",
             "export_timeline",
+            "project_task",
             "job_status",
             "job_cancel"
         ]
@@ -505,6 +506,12 @@ async fn tools_list_schemas_and_protocol_errors_are_strict() {
     assert_eq!(export_schema["properties"]["format"]["enum"], json!(["fcpxml", "srt"]));
     assert_eq!(export_schema["properties"]["job"]["type"], "boolean");
     assert!(export_schema["properties"].get("data_dir").is_none());
+    let task_schema = &by_name["project_task"]["inputSchema"];
+    assert_eq!(task_schema["required"], json!(["folder", "action"]));
+    assert!(task_schema["properties"]["action"]["enum"].as_array().unwrap().contains(&json!("apply_edit")));
+    assert!(task_schema["properties"]["action"]["enum"].as_array().unwrap().contains(&json!("export")));
+    assert_eq!(task_schema["properties"]["job"]["type"], "boolean");
+    assert!(task_schema["properties"].get("data_dir").is_none());
     for tool_name in ["job_status", "job_cancel"] {
         let schema = &by_name[tool_name]["inputSchema"];
         assert_eq!(schema["required"], json!(["job_id"]));
@@ -534,6 +541,13 @@ async fn tools_list_schemas_and_protocol_errors_are_strict() {
         ("export_timeline", json!({"folder": "/tmp/x", "format": "srt", "job": "true"})),
         ("export_timeline", json!({"folder": "/tmp/x", "format": "srt", "project_id": "not-a-uuid"})),
         ("export_timeline", json!({"folder": "/tmp/x", "format": "srt", "version": ""})),
+        ("project_task", json!({"folder": "/tmp/x", "action": "shell", "input": {"command": "id"}})),
+        ("project_task", json!({"folder": "/tmp/x", "action": "import", "input": {"kind": "video", "path": "a.mp4", "command": "id"}})),
+        ("project_task", json!({"folder": "/tmp/x", "action": "open", "input": {"command": "id"}})),
+        ("project_task", json!({"folder": "/tmp/x", "action": "open", "job": true})),
+        ("project_task", json!({"folder": "/tmp/x", "action": "export", "input": {"format": "exe"}})),
+        ("project_task", json!({"folder": "/tmp/x", "action": "apply_edit", "input": {"shell": "id"}})),
+        ("project_task", json!({"folder": "/tmp/x", "action": "view_frames", "input": {"frames": []}})),
         ("job_status", json!({"job_id": "not-a-uuid"})),
         ("job_cancel", json!({"job_id": "not-a-uuid"})),
     ];
@@ -618,9 +632,9 @@ async fn tools_list_schemas_and_protocol_errors_are_strict() {
     assert_eq!(ping["result"], json!({}));
 
     let finished = client.finish();
-    // 1 list + 6 missing-required + 13 bad args + 4 malformed tools/call + 1 job_status
-    // + 1 unknown method + 2 parse errors + 1 array + 4 invalid requests + 1 ping = 34
-    finished.assert_clean_ok(34);
+    // 1 list + 7 missing-required + 20 bad args + 4 malformed tools/call + 1 job_status
+    // + 1 unknown method + 2 parse errors + 1 array + 4 invalid requests + 1 ping = 42
+    finished.assert_clean_ok(42);
     assert!(!data.exists(), "invalid protocol/tool calls must not create the data directory");
 }
 
@@ -1713,7 +1727,7 @@ fn codex_plugin_scaffold_files_are_valid_and_consistent() {
     assert!(
         plugin["interface"]["longDescription"]
             .as_str()
-            .is_some_and(|text| text.contains("not yet available"))
+            .is_some_and(|text| text.contains("project_task"))
     );
     assert!(
         plugin["interface"]["longDescription"]
@@ -1911,9 +1925,19 @@ fn mcp_cli_help_errors_and_legacy_help_behaviour() {
         "result_too_large",
         "job_limit_exceeded",
         "not including the trailing newline",
-        "Dedicated import_media",
+        "project_task",
+        "no arbitrary shell",
         "Final Cut Pro",
         "not been validated by importing into Final Cut Pro",
+        "speech_index_build",
+        "speech_index",
+        "speech_analyze",
+        "speech_candidates",
+        "apply_pause_candidate",
+        "speech_review",
+        "speech_audition",
+        "speech_preview_retry",
+        "cutline.speech.v1",
     ] {
         assert!(stdout.contains(needle), "mcp help missing {needle}");
     }
@@ -1922,6 +1946,7 @@ fn mcp_cli_help_errors_and_legacy_help_behaviour() {
         "project_locate",
         "inspect_project",
         "export_timeline",
+        "project_task",
         "job_status",
         "job_cancel",
     ] {

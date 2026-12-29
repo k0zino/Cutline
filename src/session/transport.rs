@@ -62,6 +62,8 @@
 //! path is still a socket with its original device/inode; a socket left behind
 //! by `SIGKILL` is reclaimed by the next bind.
 
+pub mod owner;
+
 use std::{
     fmt, fs,
     io::{self, Read, Write},
@@ -71,7 +73,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
@@ -84,6 +86,9 @@ pub const DEFAULT_CLIENT_TIMEOUT: Duration = Duration::from_secs(5);
 
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const CONNECTION_READ_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const CONNECTION_IDLE_TIMEOUT: Duration = Duration::from_millis(350);
+const CONNECTION_WRITE_TIMEOUT: Duration = Duration::from_millis(750);
+const MAX_CONNECTIONS: usize = 64;
 const MAX_METHOD_LEN: usize = 64;
 const MAX_REQUEST_ID_LEN: usize = 128;
 const MAX_ERROR_CODE_LEN: usize = 64;
@@ -759,12 +764,18 @@ fn respond_to_line<S: Write, F>(
     line: &[u8],
     handler: &F,
     config: &TransportConfig,
+    in_handler: &AtomicBool,
 ) -> io::Result<()>
 where
     F: Fn(&RpcRequest) -> Result<Value, RpcError> + Send + Sync,
 {
     let response = match parse_request_line(line) {
-        Ok(request) => handle_request(request, handler),
+        Ok(request) => {
+            in_handler.store(true, Ordering::SeqCst);
+            let response = handle_request(request, handler);
+            in_handler.store(false, Ordering::SeqCst);
+            response
+        }
         Err((id, error)) => RpcResponse {
             id,
             reply: RpcReply::Error(error),
@@ -773,8 +784,9 @@ where
     write_response_line(stream, &response, config.max_response_bytes)
 }
 
+#[cfg(test)]
 fn serve_connection<S, F>(
-    mut stream: S,
+    stream: S,
     handler: Arc<F>,
     config: Arc<TransportConfig>,
     shutdown: TransportShutdown,
@@ -783,10 +795,35 @@ where
     S: Read + Write,
     F: Fn(&RpcRequest) -> Result<Value, RpcError> + Send + Sync + 'static,
 {
+    serve_connection_with_state(
+        stream,
+        handler,
+        config,
+        shutdown,
+        Arc::new(AtomicBool::new(false)),
+    )
+}
+
+fn serve_connection_with_state<S, F>(
+    mut stream: S,
+    handler: Arc<F>,
+    config: Arc<TransportConfig>,
+    shutdown: TransportShutdown,
+    in_handler: Arc<AtomicBool>,
+) -> io::Result<()>
+where
+    S: Read + Write,
+    F: Fn(&RpcRequest) -> Result<Value, RpcError> + Send + Sync + 'static,
+{
     let mut pending: Vec<u8> = Vec::new();
     let mut chunk = [0u8; MAX_IO_CHUNK];
+    let mut request_deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
     'outer: loop {
         if shutdown.is_shutdown() && pending.is_empty() {
+            break;
+        }
+        if Instant::now() >= request_deadline {
+            // Idle or slow-request connection: reclaim the slot/thread.
             break;
         }
         match stream.read(&mut chunk) {
@@ -804,7 +841,13 @@ where
                         if line.last() == Some(&b'\r') {
                             line.pop();
                         }
-                        let _ = respond_to_line(&mut stream, &line, handler.as_ref(), &config);
+                        let _ = respond_to_line(
+                            &mut stream,
+                            &line,
+                            handler.as_ref(),
+                            &config,
+                            &in_handler,
+                        );
                     }
                 }
                 break;
@@ -814,9 +857,18 @@ where
                 loop {
                     match next_line(&mut pending, config.max_request_bytes) {
                         LineStatus::Line(line) => {
-                            if respond_to_line(&mut stream, &line, handler.as_ref(), &config).is_err() {
+                            if respond_to_line(
+                                &mut stream,
+                                &line,
+                                handler.as_ref(),
+                                &config,
+                                &in_handler,
+                            )
+                            .is_err()
+                            {
                                 break 'outer;
                             }
+                            request_deadline = Instant::now() + CONNECTION_IDLE_TIMEOUT;
                         }
                         LineStatus::NeedMore => break,
                         LineStatus::TooLong => {
@@ -836,7 +888,10 @@ where
             }
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) if is_timeout_error(&error) => {
-                if shutdown.is_shutdown() {
+                if shutdown.is_shutdown() && pending.is_empty() {
+                    break;
+                }
+                if Instant::now() >= request_deadline {
                     break;
                 }
                 continue;
@@ -855,12 +910,166 @@ where
 mod unix_backend {
     use super::*;
     use std::{
+        ffi::c_void,
+        mem::size_of,
         net::Shutdown,
-        os::unix::{
-            fs::{FileTypeExt, MetadataExt, PermissionsExt},
-            net::{UnixListener, UnixStream},
+        os::{
+            fd::{AsRawFd, FromRawFd},
+            unix::{
+                fs::{FileTypeExt, MetadataExt, PermissionsExt},
+                net::{UnixListener, UnixStream},
+            },
         },
     };
+
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
+    const SUN_PATH_LEN: usize = 104;
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    )))]
+    const SUN_PATH_LEN: usize = 108;
+    const AF_UNIX: i32 = 1;
+    const SOCK_STREAM: i32 = 1;
+    const F_GETFD: i32 = 1;
+    const F_SETFD: i32 = 2;
+    const FD_CLOEXEC: i32 = 1;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
+    const EINPROGRESS: i32 = 36;
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    )))]
+    const EINPROGRESS: i32 = 115;
+    const POLLOUT: i16 = 0x0004;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
+    const SOL_SOCKET: i32 = 0xffff;
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    )))]
+    const SOL_SOCKET: i32 = 1;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
+    const SO_ERROR: i32 = 0x1007;
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    )))]
+    const SO_ERROR: i32 = 4;
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
+    type Nfds = u32;
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    )))]
+    type Nfds = u64;
+
+    /// BSD/macOS `struct sockaddr_un`: `sun_len: u8`, `sun_family: u8`,
+    /// `sun_path[104]`. Linux/other Unix: `sun_family: u16`, `sun_path[108]`.
+    #[cfg(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    ))]
+    #[repr(C)]
+    struct SockAddrUn {
+        sun_len: u8,
+        sun_family: u8,
+        sun_path: [u8; SUN_PATH_LEN],
+    }
+
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly",
+    )))]
+    #[repr(C)]
+    struct SockAddrUn {
+        sun_family: u16,
+        sun_path: [u8; SUN_PATH_LEN],
+    }
+
+    #[repr(C)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+
+    unsafe extern "C" {
+        fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
+        fn connect(fd: i32, addr: *const c_void, len: u32) -> i32;
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+        fn poll(fds: *mut PollFd, nfds: Nfds, timeout: i32) -> i32;
+        fn getsockopt(
+            fd: i32,
+            level: i32,
+            optname: i32,
+            optval: *mut c_void,
+            optlen: *mut u32,
+        ) -> i32;
+    }
 
     pub type Stream = UnixStream;
     pub type Listener = UnixListener;
@@ -905,7 +1114,18 @@ mod unix_backend {
     }
 
     fn path_limit() -> usize {
-        if cfg!(target_os = "macos") { 103 } else { 107 }
+        if cfg!(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+        )) {
+            103
+        } else {
+            107
+        }
     }
 
     enum Probe {
@@ -1086,16 +1306,8 @@ mod unix_backend {
         Ok((listener, endpoint, identity))
     }
 
-    pub fn connect_stream(
-        endpoint: &Path,
-        timeout: Duration,
-    ) -> Result<UnixStream, TransportError> {
-        if timeout.is_zero() {
-            return Err(TransportError::InvalidConfig(
-                "连接超时必须大于 0".into(),
-            ));
-        }
-        let stream = UnixStream::connect(endpoint).map_err(|source| match source.kind() {
+    fn map_connect_error(endpoint: &Path, source: io::Error) -> TransportError {
+        match source.kind() {
             io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused => {
                 TransportError::ServerUnavailable {
                     endpoint: endpoint.to_path_buf(),
@@ -1107,7 +1319,206 @@ mod unix_backend {
                 path: Some(endpoint.to_path_buf()),
                 source,
             },
-        })?;
+        }
+    }
+
+    /// Bounded non-blocking Unix-domain connect. A blocking `UnixStream::connect`
+    /// ignores the configured timeout when a peer's backlog is full or the
+    /// listener is suspended, so create the socket ourselves, set O_NONBLOCK,
+    /// poll for writability until the absolute connect deadline, then check
+    /// SO_ERROR before switching back to blocking mode.
+    pub fn connect_stream(
+        endpoint: &Path,
+        timeout: Duration,
+    ) -> Result<UnixStream, TransportError> {
+        if timeout.is_zero() {
+            return Err(TransportError::InvalidConfig(
+                "连接超时必须大于 0".into(),
+            ));
+        }
+        let path_bytes = endpoint.as_os_str().as_encoded_bytes();
+        if path_bytes.len() >= SUN_PATH_LEN {
+            return Err(TransportError::EndpointPathTooLong {
+                path: endpoint.to_path_buf(),
+                max_bytes: SUN_PATH_LEN - 1,
+            });
+        }
+        let fd = unsafe { socket(AF_UNIX, SOCK_STREAM, 0) };
+        if fd < 0 {
+            return Err(TransportError::Io {
+                operation: "创建本地传输套接字",
+                path: Some(endpoint.to_path_buf()),
+                source: io::Error::last_os_error(),
+            });
+        }
+        // Own the descriptor immediately so every error path closes it.
+        let stream = unsafe { UnixStream::from_raw_fd(fd) };
+        let raw = stream.as_raw_fd();
+        let flags = unsafe { fcntl(raw, F_GETFD) };
+        if flags < 0 {
+            return Err(TransportError::Io {
+                operation: "读取本地传输套接字标志",
+                path: Some(endpoint.to_path_buf()),
+                source: io::Error::last_os_error(),
+            });
+        }
+        if unsafe { fcntl(raw, F_SETFD, flags | FD_CLOEXEC) } < 0 {
+            return Err(TransportError::Io {
+                operation: "设置本地传输套接字 CLOEXEC",
+                path: Some(endpoint.to_path_buf()),
+                source: io::Error::last_os_error(),
+            });
+        }
+        stream
+            .set_nonblocking(true)
+            .map_err(|source| TransportError::Io {
+                operation: "设置本地传输套接字非阻塞",
+                path: Some(endpoint.to_path_buf()),
+                source,
+            })?;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+        ))]
+        let address = {
+            let mut address = SockAddrUn {
+                sun_len: size_of::<SockAddrUn>() as u8,
+                sun_family: AF_UNIX as u8,
+                sun_path: [0u8; SUN_PATH_LEN],
+            };
+            address.sun_path[..path_bytes.len()].copy_from_slice(path_bytes);
+            address
+        };
+        #[cfg(not(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly",
+        )))]
+        let address = {
+            let mut address = SockAddrUn {
+                sun_family: AF_UNIX as u16,
+                sun_path: [0u8; SUN_PATH_LEN],
+            };
+            address.sun_path[..path_bytes.len()].copy_from_slice(path_bytes);
+            address
+        };
+
+        let started = Instant::now();
+        loop {
+            if started.elapsed() >= timeout {
+                return Err(TransportError::Timeout {
+                    operation: "connect",
+                    timeout_ms: timeout.as_millis() as u64,
+                });
+            }
+            let connect_result = unsafe {
+                connect(
+                    raw,
+                    (&address as *const SockAddrUn).cast::<c_void>(),
+                    size_of::<SockAddrUn>() as u32,
+                )
+            };
+            if connect_result == 0 {
+                break;
+            }
+            let source = io::Error::last_os_error();
+            let kind = source.kind();
+            if kind == io::ErrorKind::WouldBlock || kind == io::ErrorKind::Interrupted {
+                // Linux returns EAGAIN (WouldBlock) when a Unix-domain listener
+                // backlog is full; POLLOUT on an unconnected socket is
+                // misleading, so retry bounded by the absolute connect
+                // deadline. Using ErrorKind avoids hard-coded Linux/macOS
+                // EAGAIN/EINTR values.
+                let remaining = timeout.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    return Err(TransportError::Timeout {
+                        operation: "connect",
+                        timeout_ms: timeout.as_millis() as u64,
+                    });
+                }
+                thread::sleep(remaining.min(Duration::from_millis(5)));
+                continue;
+            }
+            let code = source.raw_os_error().unwrap_or(0);
+            if code != EINPROGRESS {
+                return Err(map_connect_error(endpoint, source));
+            }
+            loop {
+                let elapsed = started.elapsed();
+                if elapsed >= timeout {
+                    return Err(TransportError::Timeout {
+                        operation: "connect",
+                        timeout_ms: timeout.as_millis() as u64,
+                    });
+                }
+                let remaining = timeout - elapsed;
+                let millis = remaining.as_millis().min(i32::MAX as u128);
+                let wait_ms = if millis == 0 { 1 } else { millis as i32 };
+                let mut poll_fd = PollFd {
+                    fd: raw,
+                    events: POLLOUT,
+                    revents: 0,
+                };
+                let ready = unsafe { poll(&mut poll_fd, 1, wait_ms) };
+                if ready == 0 {
+                    return Err(TransportError::Timeout {
+                        operation: "connect",
+                        timeout_ms: timeout.as_millis() as u64,
+                    });
+                }
+                if ready < 0 {
+                    let error = io::Error::last_os_error();
+                    if error.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(TransportError::Io {
+                        operation: "等待本地传输连接",
+                        path: Some(endpoint.to_path_buf()),
+                        source: error,
+                    });
+                }
+                let mut socket_error: i32 = 0;
+                let mut socket_error_len = size_of::<i32>() as u32;
+                let ok = unsafe {
+                    getsockopt(
+                        raw,
+                        SOL_SOCKET,
+                        SO_ERROR,
+                        (&mut socket_error as *mut i32).cast::<c_void>(),
+                        &mut socket_error_len,
+                    )
+                };
+                if ok != 0 {
+                    return Err(TransportError::Io {
+                        operation: "检查本地传输连接结果",
+                        path: Some(endpoint.to_path_buf()),
+                        source: io::Error::last_os_error(),
+                    });
+                }
+                if socket_error != 0 {
+                    return Err(map_connect_error(
+                        endpoint,
+                        io::Error::from_raw_os_error(socket_error),
+                    ));
+                }
+                break;
+            }
+            break;
+        }
+        stream
+            .set_nonblocking(false)
+            .map_err(|source| TransportError::Io {
+                operation: "恢复本地传输套接字阻塞模式",
+                path: Some(endpoint.to_path_buf()),
+                source,
+            })?;
         stream
             .set_read_timeout(Some(timeout))
             .map_err(|source| TransportError::Io {
@@ -1125,6 +1536,20 @@ mod unix_backend {
         Ok(stream)
     }
 
+    pub fn set_read_timeout(
+        stream: &mut UnixStream,
+        timeout: Option<Duration>,
+    ) -> io::Result<()> {
+        stream.set_read_timeout(timeout)
+    }
+
+    pub fn set_write_timeout(
+        stream: &mut UnixStream,
+        timeout: Option<Duration>,
+    ) -> io::Result<()> {
+        stream.set_write_timeout(timeout)
+    }
+
     pub fn shutdown_write(stream: &UnixStream) -> Result<(), TransportError> {
         stream
             .shutdown(Shutdown::Write)
@@ -1133,6 +1558,42 @@ mod unix_backend {
                 path: None,
                 source,
             })
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn sockaddr_un_layout_matches_platform() {
+            #[cfg(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd",
+                target_os = "dragonfly",
+            ))]
+            {
+                assert_eq!(size_of::<SockAddrUn>(), 106);
+                assert_eq!(std::mem::offset_of!(SockAddrUn, sun_len), 0);
+                assert_eq!(std::mem::offset_of!(SockAddrUn, sun_family), 1);
+                assert_eq!(std::mem::offset_of!(SockAddrUn, sun_path), 2);
+            }
+            #[cfg(not(any(
+                target_os = "macos",
+                target_os = "ios",
+                target_os = "freebsd",
+                target_os = "openbsd",
+                target_os = "netbsd",
+                target_os = "dragonfly",
+            )))]
+            {
+                assert_eq!(size_of::<SockAddrUn>(), 110);
+                assert_eq!(std::mem::offset_of!(SockAddrUn, sun_family), 0);
+                assert_eq!(std::mem::offset_of!(SockAddrUn, sun_path), 2);
+            }
+        }
     }
 }
 
@@ -1556,6 +2017,16 @@ mod windows_backend {
         // Windows named pipes do not expose a portable write half-close.
         Ok(())
     }
+
+    pub fn set_read_timeout(stream: &mut Stream, timeout: Option<Duration>) -> io::Result<()> {
+        stream.set_read_timeout(timeout);
+        Ok(())
+    }
+
+    pub fn set_write_timeout(_stream: &mut Stream, _timeout: Option<Duration>) -> io::Result<()> {
+        // Static/unverified Windows branch: named-pipe writes remain blocking.
+        Ok(())
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1614,6 +2085,19 @@ mod client_impl {
             &self.endpoint
         }
 
+        /// Change the per-request wall-clock budget used by subsequent
+        /// requests on this client. Used by owner discovery to pass the
+        /// remaining absolute discovery deadline into ping/locate/inspect.
+        pub fn set_timeout(&mut self, timeout: Duration) -> Result<(), TransportError> {
+            if timeout.is_zero() {
+                return Err(TransportError::InvalidConfig(
+                    "请求超时必须大于 0".into(),
+                ));
+            }
+            self.timeout = timeout;
+            Ok(())
+        }
+
         pub fn request(&mut self, method: &str, params: Value) -> Result<RpcResponse, TransportError> {
             let id = RequestId::Number(self.next_id);
             self.next_id = self.next_id.wrapping_add(1);
@@ -1653,8 +2137,9 @@ mod client_impl {
             }))
             .map_err(|error| TransportError::InvalidRequest(format!("无法序列化请求：{error}")))?;
             line.push(b'\n');
-            self.write_all(&line)?;
-            let response_line = self.read_line()?;
+            let deadline = Instant::now() + self.timeout;
+            self.write_all_until(&line, deadline)?;
+            let response_line = self.read_line_until(deadline)?;
             let response = parse_response_line(&response_line).map_err(|message| {
                 TransportError::Protocol { message }
             })?;
@@ -1685,18 +2170,73 @@ mod client_impl {
             backend::shutdown_write(&self.stream)
         }
 
-        fn write_all(&mut self, bytes: &[u8]) -> Result<(), TransportError> {
-            match self
-                .stream
-                .write_all(bytes)
-                .and_then(|_| self.stream.flush())
-            {
+        fn timeout_error(&self, operation: &'static str) -> TransportError {
+            TransportError::Timeout {
+                operation,
+                timeout_ms: self.timeout.as_millis() as u64,
+            }
+        }
+
+        fn set_stream_timeout(
+            &mut self,
+            operation: &'static str,
+            timeout: Option<Duration>,
+        ) -> Result<(), TransportError> {
+            let result = if operation == "write" {
+                backend::set_write_timeout(&mut self.stream, timeout)
+            } else {
+                backend::set_read_timeout(&mut self.stream, timeout)
+            };
+            result.map_err(|source| TransportError::Io {
+                operation: "设置本地传输超时",
+                path: Some(self.endpoint.clone()),
+                source,
+            })
+        }
+
+        fn write_all_until(
+            &mut self,
+            bytes: &[u8],
+            deadline: Instant,
+        ) -> Result<(), TransportError> {
+            let mut offset = 0usize;
+            while offset < bytes.len() {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(self.timeout_error("write"));
+                }
+                let wait = remaining.max(Duration::from_millis(1));
+                self.set_stream_timeout("write", Some(wait))?;
+                match self.stream.write(&bytes[offset..]) {
+                    Ok(0) => {
+                        return Err(TransportError::Disconnected {
+                            endpoint: self.endpoint.clone(),
+                        });
+                    }
+                    Ok(written) => offset += written,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) if is_timeout_error(&error) => {
+                        if Instant::now() >= deadline {
+                            return Err(self.timeout_error("write"));
+                        }
+                        continue;
+                    }
+                    Err(error) => return Err(self.map_io_error(error, "write")),
+                }
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(self.timeout_error("write"));
+            }
+            self.set_stream_timeout("write", Some(remaining.max(Duration::from_millis(1))))?;
+            match self.stream.flush() {
                 Ok(()) => Ok(()),
+                Err(error) if is_timeout_error(&error) => Err(self.timeout_error("write")),
                 Err(error) => Err(self.map_io_error(error, "write")),
             }
         }
 
-        fn read_line(&mut self) -> Result<Vec<u8>, TransportError> {
+        fn read_line_until(&mut self, deadline: Instant) -> Result<Vec<u8>, TransportError> {
             loop {
                 if let Some(position) = self.buffer.iter().position(|&byte| byte == b'\n') {
                     if position > self.max_response_bytes {
@@ -1719,6 +2259,12 @@ mod client_impl {
                         message: format!("响应行超过 {} 字节上限", self.max_response_bytes),
                     });
                 }
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(self.timeout_error("read"));
+                }
+                let wait = remaining.max(Duration::from_millis(1));
+                self.set_stream_timeout("read", Some(wait))?;
                 let mut chunk = [0u8; MAX_IO_CHUNK];
                 match self.stream.read(&mut chunk) {
                     Ok(0) => {
@@ -1733,6 +2279,12 @@ mod client_impl {
                     }
                     Ok(read) => self.buffer.extend_from_slice(&chunk[..read]),
                     Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) if is_timeout_error(&error) => {
+                        if Instant::now() >= deadline {
+                            return Err(self.timeout_error("read"));
+                        }
+                        continue;
+                    }
                     Err(error) => return Err(self.map_io_error(error, "read")),
                 }
             }
@@ -1740,10 +2292,7 @@ mod client_impl {
 
         fn map_io_error(&self, error: io::Error, operation: &'static str) -> TransportError {
             if is_timeout_error(&error) {
-                return TransportError::Timeout {
-                    operation,
-                    timeout_ms: self.timeout.as_millis() as u64,
-                };
+                return self.timeout_error(operation);
             }
             if matches!(
                 error.kind(),
@@ -1886,7 +2435,12 @@ impl LocalTransport {
     {
         let handler = Arc::new(handler);
         let config = Arc::new(self.config.clone());
-        let mut connections: Vec<thread::JoinHandle<()>> = Vec::new();
+        let mut connections: Vec<(
+            thread::JoinHandle<()>,
+            Option<unix_backend::Stream>,
+            Arc<AtomicBool>,
+        )> = Vec::new();
+        let mut retired: Vec<thread::JoinHandle<()>> = Vec::new();
         let mut accept_error: Option<TransportError> = None;
         let Some(listener) = self.listener.take() else {
             return Err(TransportError::Io {
@@ -1900,24 +2454,59 @@ impl LocalTransport {
             if shutdown.is_shutdown() {
                 break;
             }
+            connections.retain(|(handle, _, _)| !handle.is_finished());
+            retired.retain(|handle| !handle.is_finished());
             match listener.accept() {
                 Ok((stream, _address)) => {
+                    if connections.len() >= MAX_CONNECTIONS {
+                        // Keep accepting so a new legitimate client is not
+                        // starved behind idle/slow-read occupants: evict the
+                        // oldest connection that is not inside a handler call
+                        // (idle, partial-request or response-write phase).
+                        let victim = connections
+                            .iter()
+                            .position(|(_, control, busy)| {
+                                control.is_some() && !busy.load(Ordering::SeqCst)
+                            });
+                        if let Some(index) = victim {
+                            let (handle, control, _) = connections.remove(index);
+                            if let Some(control) = control {
+                                let _ = control.shutdown(std::net::Shutdown::Both);
+                            }
+                            retired.push(handle);
+                        } else {
+                            // No control handle available to reclaim a slot.
+                            drop(stream);
+                            continue;
+                        }
+                    }
                     if stream.set_nonblocking(false).is_err() {
                         continue;
                     }
                     let _ = stream.set_read_timeout(Some(CONNECTION_READ_POLL_INTERVAL));
-                    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                    let _ = stream.set_write_timeout(Some(CONNECTION_WRITE_TIMEOUT));
+                    let control = stream.try_clone().ok();
+                    let in_handler = Arc::new(AtomicBool::new(false));
+                    let handler_state = in_handler.clone();
                     let handler = handler.clone();
                     let config = config.clone();
                     let shutdown = shutdown.clone();
-                    connections.push(thread::spawn(move || {
-                        let _ = serve_connection(stream, handler, config, shutdown);
-                    }));
-                    connections.retain(|handle| !handle.is_finished());
+                    connections.push((
+                        thread::spawn(move || {
+                            let _ = serve_connection_with_state(
+                                stream,
+                                handler,
+                                config,
+                                shutdown,
+                                handler_state,
+                            );
+                        }),
+                        control,
+                        in_handler,
+                    ));
                 }
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     thread::sleep(ACCEPT_POLL_INTERVAL);
-                    connections.retain(|handle| !handle.is_finished());
                 }
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(source) => {
@@ -1936,7 +2525,18 @@ impl LocalTransport {
 
         drop(listener);
         self.cleanup_endpoint();
-        for handle in connections {
+        // Force-close active sockets (including a slow reader blocked in a
+        // synchronous response write) so graceful shutdown does not wait for
+        // the per-connection write timeout.
+        for (_, control, _) in &connections {
+            if let Some(stream) = control {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+        }
+        for (handle, _, _) in connections {
+            let _ = handle.join();
+        }
+        for handle in retired {
             let _ = handle.join();
         }
         match accept_error {
@@ -1956,7 +2556,7 @@ impl LocalTransport {
     {
         let handler = Arc::new(handler);
         let config = Arc::new(self.config.clone());
-        let mut connections: Vec<thread::JoinHandle<()>> = Vec::new();
+        let mut connections: Vec<(thread::JoinHandle<()>, Arc<AtomicBool>)> = Vec::new();
         let Some(mut listener) = self.listener.take() else {
             return Err(TransportError::Io {
                 operation: "接受本地传输连接",
@@ -1995,21 +2595,37 @@ impl LocalTransport {
             if shutdown.is_shutdown() {
                 break;
             }
+            connections.retain(|(handle, _)| !handle.is_finished());
+            if connections.len() >= MAX_CONNECTIONS {
+                thread::sleep(ACCEPT_POLL_INTERVAL);
+                continue;
+            }
             match listener.accept() {
                 Ok(mut stream) => {
                     if shutdown.is_shutdown() {
                         break;
                     }
                     // Poll read timeout mirrors the Unix connection loop so
-                    // `serve_connection` notices the shutdown flag and exits.
+                    // `serve_connection_with_state` notices the shutdown flag
+                    // and the connection idle deadline exits idle clients.
                     stream.set_read_timeout(Some(CONNECTION_READ_POLL_INTERVAL));
+                    let in_handler = Arc::new(AtomicBool::new(false));
+                    let handler_state = in_handler.clone();
                     let handler = handler.clone();
                     let config = config.clone();
                     let shutdown = shutdown.clone();
-                    connections.push(thread::spawn(move || {
-                        let _ = serve_connection(stream, handler, config, shutdown);
-                    }));
-                    connections.retain(|handle| !handle.is_finished());
+                    connections.push((
+                        thread::spawn(move || {
+                            let _ = serve_connection_with_state(
+                                stream,
+                                handler,
+                                config,
+                                shutdown,
+                                handler_state,
+                            );
+                        }),
+                        in_handler,
+                    ));
                 }
                 Err(source) => {
                     accept_error = Some(TransportError::Io {
@@ -2032,7 +2648,7 @@ impl LocalTransport {
         // CONNECTION_READ_POLL_INTERVAL via PeekNamedPipe polling; a handler
         // blocked in a synchronous pipe write can still delay shutdown (known
         // Windows limitation, not exercised on macOS).
-        for handle in connections {
+        for (handle, _) in connections {
             let _ = handle.join();
         }
         match accept_error {
@@ -2322,5 +2938,80 @@ mod tests {
             .recv_timeout(Duration::from_secs(1))
             .expect("idle connection thread must exit after shutdown flag is set");
         handle.join().expect("join connection thread");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_is_prompt_with_slow_reader_blocked_in_large_write() {
+        use std::{
+            io::Write as _,
+            os::unix::{
+                fs::PermissionsExt,
+                net::UnixStream,
+            },
+            sync::mpsc,
+            time::Instant,
+        };
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let channel = temp.path().join("owner");
+        fs::create_dir_all(&channel).expect("channel dir");
+        fs::set_permissions(&channel, fs::Permissions::from_mode(0o700)).expect("chmod");
+        let config = TransportConfig {
+            max_request_bytes: 64 * 1024,
+            max_response_bytes: 8 * 1024 * 1024,
+        };
+        let transport = LocalTransport::bind_with_config(&channel, config).expect("bind transport");
+        let endpoint = transport.endpoint().to_path_buf();
+        let shutdown = transport.shutdown_handle();
+        let serve_shutdown = shutdown.clone();
+        let (done_tx, done_rx) = mpsc::channel();
+        let large = "x".repeat(4 * 1024 * 1024);
+        let serve = thread::spawn(move || {
+            let handler = move |_request: &RpcRequest| -> Result<Value, RpcError> {
+                Ok(Value::String(large.clone()))
+            };
+            let result = transport.serve_until(handler, serve_shutdown);
+            let _ = done_tx.send(result);
+        });
+        let mut client = UnixStream::connect(&endpoint).expect("raw client connect");
+        client
+            .write_all(b"{\"id\":1,\"method\":\"big\"}\n")
+            .expect("write request");
+        client.set_nonblocking(true).expect("nonblocking read");
+        let started = Instant::now();
+        let mut first_byte = false;
+        while started.elapsed() < Duration::from_secs(3) {
+            let mut byte = [0u8; 1];
+            match client.read(&mut byte) {
+                Ok(read) if read > 0 => {
+                    first_byte = true;
+                    break;
+                }
+                Ok(_) => break,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(5));
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        assert!(first_byte, "server should have started writing the large response");
+        // Client stops reading here; the server write is blocked behind the
+        // socket buffers. Shutdown must close the active socket promptly rather
+        // than waiting for the connection write timeout.
+        let shutdown_started = Instant::now();
+        shutdown.shutdown();
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("serve_until must finish promptly with slow reader")
+            .expect("serve result");
+        assert!(
+            shutdown_started.elapsed() < Duration::from_secs(1),
+            "shutdown blocked by slow reader for {:?}",
+            shutdown_started.elapsed()
+        );
+        serve.join().expect("join serve thread");
+        assert!(!endpoint.exists());
     }
 }

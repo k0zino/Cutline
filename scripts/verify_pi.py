@@ -72,6 +72,79 @@ def run_prompt(message):
     emit({"type": "agent_start"})
     emit({"type": "turn_start"})
 
+    if "SPEECH_MOCK_FLOW" in message:
+        project_id = os.environ["CUTLINE_PROJECT_ID"]
+        def text_json(payload):
+            assert payload.get("ok"), payload
+            return json.loads(payload["content"][0]["text"])
+        def show_call(call_id, tool, args):
+            assert args, args
+            emit({"type": "tool_execution_start", "toolCallId": call_id, "toolName": tool, "args": args})
+            payload = call_cutline(tool, args)
+            emit({
+                "type": "tool_execution_end",
+                "toolCallId": call_id,
+                "toolName": tool,
+                "result": {"content": payload.get("content") or [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}], "details": {"summary": payload.get("summary") or payload.get("error", "")}},
+                "isError": not payload.get("ok"),
+                "durationMs": 25,
+            })
+            return payload
+        transcribed = show_call("sp-t0", "transcribe_audio", {"target": "source", "id": "a1", "language": "zh", "compact": False})
+        assert text_json(transcribed).get("ok") is True, transcribed
+        built = show_call("sp0", "apply_edit", {"speech": {"action": "speech_index_build", "input": {
+            "project_id": project_id, "expected_revision": "v1", "snapshot_id": "idx-verify", "language": "zh", "compact": False
+        }}})
+        assert text_json(built)["snapshot_id"] == "idx-verify", built
+        page = show_call("sp1", "inspect_project", {"speech": {"action": "speech_index", "input": {
+            "index_snapshot": "idx-verify", "limit": 10, "compact": False
+        }}})
+        index_data = text_json(page)
+        sentence = index_data["sentences"][0]
+        edit_args = {
+            "schema": "cutline.speech.v1",
+            "project_id": project_id,
+            "expected_revision": "v1",
+            "index_snapshot": "idx-verify",
+            "request_id": "verify-pi-speech-1",
+            "edits": [{
+                "op": "remove_words",
+                "clip": sentence["clip_id"],
+                "first": sentence["words"][0]["word_id"],
+                "last_inclusive": sentence["words"][1]["word_id"],
+            }],
+            "proof": "none",
+            "compact": False,
+        }
+        first_edit = show_call("sp2", "apply_edit", edit_args)
+        first_data = text_json(first_edit)
+        assert first_data["revision_number"] == 2 and first_data["frames"] == 48, first_data
+        assert first_data["commit"]["preview_state"] == "playable", first_data
+        assert all(block["type"] == "text" for block in first_edit.get("content", [])), first_edit
+        replay_edit = show_call("sp3", "apply_edit", edit_args)
+        replay_data = text_json(replay_edit)
+        assert replay_data["replayed"] is True, replay_data
+        assert replay_data["commit"]["revision_id"] == first_data["commit"]["revision_id"], replay_data
+        assert replay_data["version_count"] == 2, replay_data
+        rebuilt = show_call("sp4", "apply_edit", {"speech": {"action": "speech_index_build", "input": {
+            "project_id": project_id, "expected_revision": "v2", "snapshot_id": "idx-verify-v2", "compact": True
+        }}})
+        assert rebuilt.get("ok") and "idx-verify-v2" in rebuilt["content"][0]["text"], rebuilt
+        emit({"type": "message_start", "message": {"role": "assistant", "content": []}})
+        emit({"type": "message_update", "assistantMessageEvent": {"type": "text_delta", "contentIndex": 0, "delta": "模拟 Pi 口播流程通过：建索引、按词删除、重复回调重放。"}})
+        emit({
+            "type": "message_end",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "模拟 Pi 口播流程通过：建索引、按词删除、重复回调重放。"}],
+                "usage": {"input": 210, "output": 30, "cacheRead": 50, "cacheWrite": 0, "totalTokens": 290, "cost": {"total": 0.0008}},
+            },
+        })
+        emit({"type": "turn_end", "message": {"role": "assistant"}, "toolResults": []})
+        emit({"type": "agent_end", "messages": [], "willRetry": False})
+        emit({"type": "agent_settled", "aborted": False})
+        return
+
     if "CHECK_INCREMENTAL_DELTA" in message:
         assert "[Project state unchanged:" in message, message
         emit({"type": "message_start", "message": {"role": "assistant", "content": []}})
@@ -343,12 +416,44 @@ def test_mock_pi_e2e():
         mock_pi = work / "mock_pi.py"
         mock_pi.write_text(MOCK_PI_SCRIPT)
         mock_pi.chmod(mock_pi.stat().st_mode | stat.S_IEXEC)
+        whisper_json = work / "whisper.json"
+        whisper_json.write_text(json.dumps({
+            "language": "zh",
+            "segments": [{
+                "start": 0.1,
+                "end": 1.9,
+                "text": "我们今天 我们今天讲三个问题",
+                "words": [
+                    {"word": w, "start": a, "end": b}
+                    for w, a, b in [
+                        ("我们", 0.1, 0.3), ("今天", 0.3, 0.5), ("我们", 0.5, 0.7),
+                        ("今天", 0.7, 0.9), ("讲", 0.9, 1.1), ("三个", 1.1, 1.4),
+                        ("问题", 1.4, 1.9),
+                    ]
+                ],
+            }],
+        }, ensure_ascii=False))
+        whisper_py = work / "fake_whisper.py"
+        whisper_py.write_text(
+            '#!/usr/bin/env python3\nimport os, sys\n'
+            'if len(sys.argv) <= 3:\n    print("9.9.9")\n'
+            'else:\n    sys.stdout.write(open(os.environ["CUTLINE_FAKE_WHISPER_JSON"], encoding="utf-8").read())\n'
+        )
+        whisper_py.chmod(whisper_py.stat().st_mode | stat.S_IEXEC)
+        whisper_model = work / "model.bin"
+        whisper_model.write_bytes(b"fake model bytes")
 
         server, origin = start_server({
             "CUTLINE_DATA": str(db),
             "CUTLINE_RUNTIME": "pi",
             "CUTLINE_PI": str(mock_pi),
             "FFMPEG": FFMPEG,
+            "CUTLINE_PYTHON": str(whisper_py),
+            "CUTLINE_WHISPER_MODEL": str(whisper_model),
+            "CUTLINE_WHISPER_MODEL_VERSION": "fake-v1",
+            "CUTLINE_FAKE_WHISPER_JSON": str(whisper_json),
+            "CUTLINE_WHISPER_CLI": "",
+            "CUTLINE_WHISPER_BIN": "",
         })
         try:
             # Verify /api/status, /api/models, /api/model, and Cache-Control headers
@@ -356,6 +461,13 @@ def test_mock_pi_e2e():
             assert status["runtime"] == "pi" and status["model_ready"] is True, status
             assert status["pi_provider"] == "mock-provider" and status["model"] == "mock-v1", status
             assert "no-store" in headers["Cache-Control"]
+            ext_text = (db / ".runtime/cutline-extension.ts").read_text()
+            assert ext_text == (ROOT / "extensions/cutline.ts").read_text()
+            assert ext_text.count("pi.registerTool({") == 4
+            for tool_name in ("inspect_project", "view_frames", "transcribe_audio", "apply_edit"):
+                assert f'name: "{tool_name}"' in ext_text
+            assert "speechQuerySchema" in ext_text and "speechMutationSchema" in ext_text
+            assert "cutline.speech.v1" in ext_text
 
             _, js_headers = req(origin, "/assets/app.js")
             assert "immutable" in js_headers["Cache-Control"], js_headers["Cache-Control"]
@@ -442,6 +554,22 @@ def test_mock_pi_e2e():
             assert "增量状态指纹命中" in done_delta["turns"][-1]["reply"]
             assert done_delta["turns"][-1]["usage"]["total_tokens"] == 138
 
+            # Verify simulated Pi speech flow reuses the shared app service inside the Pi turn:
+            # build index -> remove_words -> duplicate callback replay -> rebuild index.
+            req(origin, f"{purl}/turns", {"text": "SPEECH_MOCK_FLOW"}, expected=202)
+            done_speech = wait_turn(origin, purl)
+            speech_turn = done_speech["turns"][-1]
+            assert speech_turn["status"] == "done", speech_turn
+            assert "模拟 Pi 口播流程通过" in speech_turn["reply"], speech_turn
+            assert [s["tool"] for s in speech_turn["steps"]] == ["transcribe_audio", "apply_edit", "inspect_project", "apply_edit", "apply_edit", "apply_edit"], speech_turn["steps"]
+            assert all(s["status"] == "done" for s in speech_turn["steps"]), speech_turn["steps"]
+            assert len(done_speech["revisions"]) == 2, done_speech["revisions"]
+            assert done_speech["revisions"][1]["frames"] == 48, done_speech["revisions"][1]
+            assert done_speech["revisions"][1]["parent"] == done_speech["revisions"][0]["id"]
+            assert done_speech["current"] == done_speech["revisions"][1]["id"]
+            assert speech_turn["usage"]["total_tokens"] == 290, speech_turn["usage"]
+            assert len(done_speech["assets"]) == 1 and done_speech["assets"][0]["frames"] == 90
+
             # Verify internal tool bridge refuses requests when no turn is running
             req(origin, f"{purl}/internal/tool", {"tool": "inspect_project", "arguments": {}},
                 expected=403, headers={"X-Cutline-Internal-Token": "invalid"})
@@ -474,8 +602,8 @@ def test_mock_pi_e2e():
 def test_real_pi_boot():
     pi_bin = shutil.which("pi") or str(Path.home() / ".pi/agent/bin/pi")
     if not Path(pi_bin).is_file():
-        print("Skipping real Pi boot test (pi binary not found).")
-        return
+        print("Real Pi service/model turn NOT TESTED: pi binary not found; mock Pi results are separate.")
+        return False
     with tempfile.TemporaryDirectory(prefix="cutline-real-pi-") as tmp:
         db = Path(tmp) / "data"
         server, origin = start_server({
@@ -491,6 +619,9 @@ def test_real_pi_boot():
             prompt = db / ".runtime/prompt.md"
             skill = db / ".runtime/skills/cutline-editing/SKILL.md"
             assert ext.is_file() and prompt.is_file() and skill.is_file()
+            assert ext.read_text().count("pi.registerTool({") == 4
+            print("Real Pi boot probe passed: binary/models discovery and four-tool extension materialization only; no authorized model turn was executed.")
+            return True
         finally:
             stop_server(server)
 
@@ -498,8 +629,10 @@ def test_real_pi_boot():
 def main():
     assert BINARY.is_file(), f"Build Cutline first: {BINARY}"
     test_mock_pi_e2e()
-    test_real_pi_boot()
-    print("Cutline Pi RPC verification passed (native FFmpeg engine, no FilmCraft): RPC bridge, bash + import_media + look_at_frames + apply_edit + auto proof strip, SSE, abort, cache headers, corrupt-project tolerance, and real Pi 1.5.0 boot.")
+    real_pi = test_real_pi_boot()
+    print("Cutline Pi RPC verification passed (native FFmpeg engine, no FilmCraft): mock Pi bridge, bash + import_media + view_frames + legacy apply_edit, speech index/remove_words/duplicate replay, SSE, abort, cache headers, corrupt-project tolerance.")
+    if not real_pi:
+        print("Real Pi service/model turn remains NOT TESTED and is not claimed as accepted.")
 
 
 if __name__ == "__main__":

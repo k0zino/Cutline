@@ -39,7 +39,7 @@
 | **多轨与包装** | 极难手写复杂多轨/字幕/转场同步 | **真多轨**（最多 32 条画面轨，每轨视频独立支持声音、变速、缩放与自动避撞排轨）+ **主轨剪切自动跟随**（上层轨道、字幕、音效同步平移/裁切）+ **低 Token 批量剪辑**（传台词序号即可自动留句、去气口、铺双语短字幕） |
 | **极简低 Token 架构** | 每轮重复贴长 JSON 与百行命令 | **仅 4 个常驻核心工具** + 短代号（`a1`/`c1`/`ov1`/`cap1`）+ 增量单条补丁（`caption_ops`/`overlay_ops`）+ 低频功能（封面/声音搜索合成/导出）下沉至本地 `cutline` 命令行 + 每轮 Token 用量直显 |
 | **自由扩展能力** | 全开放 Shell | **同样全开放**（内嵌 Pi 保留 `bash` / `powershell` / `read` / `write` / `edit` + `cutline import`） |
-| **专业交接** | 只有最终 MP4 | 一键导出 **MP4** + **SRT 字幕** + **FCPXML 1.10**（含多轨道、字幕样式与音轨，供 DaVinci Resolve / Final Cut Pro 导入） |
+| **专业交接** | 只有最终 MP4 | 一键导出 **MP4**（只复制固定版本已有可播预览） + **SRT 字幕** + **FCPXML 1.10 文件层**（含多轨道、字幕样式与音轨；Final Cut Pro 真机导入与第三方宿主续剪未验证，不生成 Premiere 原生 `.prproj`/XMEML），并可由 MCP 交付固定版本工程包 |
 
 ---
 
@@ -76,7 +76,7 @@ flowchart LR
 ### 2. AI 原生感知闭环（看得全、听得懂、剪完自查）
 - **故事板扫片（`view_storyboard`）**：一次拉出覆盖任意时间段的多宫格缩略图，并在每格烧录精确 `f{帧号} MM:SS.s` 标签，单张图看清整段素材节奏，省下数倍 Token。
 - **帧精确语音转写（`transcribe_audio` + 「台词」面板）**：
-  - 自动探测本机离线引擎（优先 Python `faster-whisper` → `whisper-cli` → `whisper`），未安装时平滑回退云端 `/v1/audio/transcriptions`；
+  - 自动探测本机离线引擎（优先 Python `faster-whisper` → `whisper-cli` → `whisper`）；当前所有入口采用固定本地策略，本机引擎或模型不可用时返回结构化失败（`local_backend_unavailable` / `local_model_unavailable`），不会因 `OPENAI_API_KEY` 自动回退云端或下载模型，也不会把素材音频、画面帧或转写文本外传；
   - 输出与工程帧时钟严格对齐的句级/词级时间戳，并按素材落盘缓存；
   - 界面内置 **「台词」** 面板：支持关键词搜索台词、点击即跳转播放并选中精确区间、引用给 AI 删口癖/错句，以及 **「一键生成字幕轨」**（自动按当前时间线片段映射生成完整同步字幕）。
 - **剪完自动视觉核验**：每次 `apply_edit` 渲染完成后，引擎自动校验输出流并回传**切点/叠画/字幕关键帧核验拼图**给模型，让 AI 自己一眼检查字幕是否裁边、转场是否黑帧、画中画位置是否遮挡主体。
@@ -91,6 +91,29 @@ flowchart LR
 
 ---
 
+## 外部 Agent 宿主集成
+
+除内置 Pi 外，同一份 `cutline` 可执行文件通过 `cutline mcp serve`（stdio MCP + 共享 Skill）接入多个外部宿主；全部集成位于 [integrations/](integrations/)，共享同一套工具与同一份 Skill（六套本地适配副本与共享源逐字节一致，WorkBuddy 商店独立 Skill 保留专属 frontmatter 但同步新协议）：
+
+| 宿主 | 目录 | 接入形态 |
+|---|---|---|
+| Codex | [integrations/codex/](integrations/codex/) | 本地 marketplace + 插件 + Skill |
+| DeepSeek Harness (DSH) | [integrations/dsh/](integrations/dsh/) | Profile YAML patch + Skill |
+| Claude Code | [integrations/claude-code/](integrations/claude-code/) | 本地 marketplace + 插件 + Skill |
+| Qoder IDE / CLI | [integrations/qoder/](integrations/qoder/) | IDE 插件 ZIP + CLI MCP 配置 + Skill |
+| WorkBuddy | [integrations/workbuddy/](integrations/workbuddy/) | Connector（MCP + Skill）+ 独立 Skill 格式 |
+| OpenCode | [integrations/opencode/](integrations/opencode/) | `opencode.jsonc` 配置 + Skill + wrapper |
+
+MCP 只暴露 7 个受控工具：`project_open`、`project_locate`、`inspect_project`、`export_timeline`、`project_task`、`job_status`、`job_cancel`。无 Shell 宿主用受限的 `project_task` 完成打开/导入/看帧/转写/剪辑/预览/工作区内导出与任务取消；不提供任意 Shell 或宿主文件系统直读。wrapper 默认使用与桌面端一致的用户数据目录，安装态插件缓存不会回退仓库 `target`，需通过 `CUTLINE_BIN` 或 `PATH` 找到可执行文件；多个宿主共享同一项目与版本时确保 `CUTLINE_DATA` / `--data` 指向同一目录。详情、五组可核验示例与迁移说明见 [integrations/README.md](integrations/README.md) 和 [共享 Skill](integrations/shared/skills/cutline/SKILL.md)。
+
+- **打开/重开语义**：首次对未绑定项目调用 `project_open` / `project_task action="open"` 会创建或绑定项目并同步现有工作区（可能扫描并导入/规范化已有媒体、生成封面/海报等产物，不是纯只读；空目录只建项目绑定，不创建版本）；对已绑定项目重开复用现有绑定并返回当前状态，不重新扫描工作区新增文件，不把导出文件自动导入为素材；新增素材必须显式调用 `project_task action="import"`（路径必须位于授权工作区内）。
+- **导出覆盖语义**：默认拒绝覆盖已有目标并返回 `output_exists`（旧目标与字节保持不变）；`overwrite=true` 仅允许替换此前由本应用成功导出并记账、文件身份与内容摘要均未变的已知导出；不得把 `overwrite=true` 当作通用覆盖开关去替换任意同扩展名的普通文件、用户原始素材、未绑定新文件、符号链接/硬链接别名、项目数据、只读目标或越界路径；用户替换或修改后的旧导出也不能被静默覆盖，拒绝或失败不留下额外目录、暂存文件或半成品。
+- **固定版本成包交付**：`project_task action="export"` 支持 `format="package"`（schema `cutline.export.package.v1`，共享 Skill 的“成包交付”章节含完整输入/输出 schema 与可送入解析器的示例），按显式固定版本（`job=true` 入队时固定含 `current` 的 revision UUID，之后当前版本后移不改变目标）输出 `exports/handoff.fcpxml`、`exports/handoff.srt`、`manifest.json`、`media/`/`sounds/` 媒体副本与 `compatibility/version.json`、`compatibility/compatibility-report.json`、`compatibility/reconnect-report.json`、`compatibility/publish-report.json` 报告到授权工作区内相对目录（默认 `cutline-exports/cutline-v{N}-package`，沿用 B04 路径规则与越界/符号链接/数据目录拒绝）；响应报告实际路径、格式、版本、媒体、警告、目标软件步骤与兼容性状态。同项目同固定版本且完整未修改的包重发返回成功 `reused_existing=true`/`published=false`，不新建目录、不覆盖既有文件；既有包被修改/精修、含额外文件/缺失/篡改或不是本应用发布包时一律 `output_conflict` 且旧文件不变（`overwrite=true` 也不例外）；不同版本仅显式 `overwrite=true` 且为同项目完整旧包时按 D01 备份交换替换，失败回滚保留旧交付。成包为纯工程交付，不调用预览 worker/FFmpeg、不新增版本、不改 `project.json`，目标版本无预览也可交付；FCPXML 仅文件层、未在 Final Cut Pro 真机导入验证，**不是 Premiere 原生工程/.prproj**（Pr 仅可手动导入 SRT 并另建时间线，剪映/CapCut 未支持）；单文件 `format="mp4"` 只复制固定版本已有可播预览（`preview_copy`），不重新渲染、不重新编码；包内 FCPXML 媒体引用为同机绝对 `file://`，搬目录后先校验、未 relink 不得标为便携成功，重连步骤与真实旧/新引用见包内 `compatibility/reconnect-report.*`/`relink-report.*`。
+- **安全重试编辑**：外部 `project_task(action="apply_edit")` 必须显式给固定 `expected_revision`（只有空时间线用 JSON `null`；固定版本号/UUID），并带稳定 `request_id` 与真实 `project_id`；旧写法 `expected_revision:"current"`、省略父版或依赖 `compact` 自动补 current 均以 `-32602` 拒绝。成功/同号重放/提交后预览失败均返回顶层 `commit`（`request_id`、`committed`、`revision_id`、`revision_number`、`replayed`、`preview_state`）并保留 `project`/`result`/`summary` 与图片块；同号同内容重放返回原 UUID 且 `replayed=true`，不新建版本/turn，`commit.revision_id` 与当前游标分别读取。读取侧仍可用 `current`。
+- **预览、导出与边界**：普通 `preview` 查询只读；`preview input.retry=true` 对固定提交 UUID 恢复 `saved`/`failed`/缺失预览，不重剪、不增版；仅持久化 `Playable` 且固定 revision 目录内普通非符号链接预览文件可供查询/取帧/转写/MP4 导出/证明图，`failed/saved/pending/generating` 旧文件与符号链接/目录等按结构化错误拒绝，图片过大或不可用时返回 `images_omitted` + `retrieval`。SRT/FCPXML 为纯工程导出（不触发预览 worker）；MP4 只复制固定版本已有可播预览，不重渲染；FCPXML 1.10 尚未在 Final Cut Pro 真机导入验证。转写采用固定本地策略：当前所有实际入口（MCP/Agent/API/CLI）只使用本机离线引擎（`faster-whisper` / `whisper-cli` / `whisper`），不会因 `OPENAI_API_KEY` 自动回退云端或下载模型，也不会把素材音频、画面帧或转写文本外传；本机引擎或本地模型不可用时返回结构化失败（`local_backend_unavailable` / `local_model_unavailable`；MCP 业务码 `action_failed`）。`TranscribePolicy::explicit_cloud()` 仅存在于代码/策略层的显式 opt-in 类型定义，当前所有入口未启用；未来若显式接入云端，必须由调用方明确开启并取得用户授权、单独评估隐私/跨境/费用并同步更新文档。MCP 不借用 Pi 令牌或内部会话环境变量。`job=true` 仅支持 `import`/`transcribe`/`apply_edit`/`export`，入队即固定所选/默认 `current` 版本或素材 UUID，排队期间新建版本不改变目标；未知 `job_id` 返回结构化 `job_not_found`。排队或未提交准备阶段取消返回 `cancelled`（零后端写入、零版本、零导出）；运行中确认已提交/已发布时以 `completed` 返回真实 `commit` 凭据或固定版本产物，不谎报 `cancelled`；无法有限确认时保持 `running + cancel_requested=true + cancel_confirmation="pending_verification"`，先读取项目并用同一 `request_id` 重放，禁止自动换号。提交后预览取消/失败为 `completed + result.ok=false + result.error.code="preview_failed" + result.commit`（`committed=true`、`preview_state="failed"` 等），可对同一 UUID `preview retry=true` 恢复、不增版；终态与 `finished_at` 不可改写，重复取消幂等并保持 `finished_at`；`failed` 无 `result`，`cancelled` 仅确认未提交/未发布时给出且 `result/error=null`；图片结果仅省略图片并保留 `images_omitted` + `retrieval`。协议/清单/包装测试不等于真实客户端模型任务或真机验收。
+
+---
+
 ## Agent 工具设计（Pi 极简哲学）
 
 为将每轮对话的常驻上下文开销压到最低，Cutline 只向模型常驻暴露 **4 个高频核心剪辑工具**（全部支持 `a1`/`c1`/`ov1`/`cap1`/`s1` 短代号与紧凑文本返回），把封面、声音检索/合成、信号测量与导出全部下沉为按需调用的本地 `cutline` 子命令：
@@ -99,7 +122,7 @@ flowchart LR
 |---|---|---|
 | **常驻核心（4 个）** | `inspect_project` | 读取紧凑工程摘要（素材、多轨结构、缓存转写句数） |
 | | `view_frames` | 统一视觉工具：不传 `frames` 生成带帧号故事板接触表；传 `frames` 查看单帧细节 |
-| | `transcribe_audio` | 离线/云端语音转写，默认返回极省 Token 的 `#序号 [f入..出] 台词` 列表，按需查词级帧号 |
+| | `transcribe_audio` | 本机离线语音转写（当前固定本地策略，不会自动回退云端或下载模型），默认返回极省 Token 的 `#序号 [f入..出] 台词` 列表，按需查词级帧号 |
 | | `apply_edit` | 多轨剪辑核心：支持按台词序号留删句、切气口、自动铺字幕、主轨与 32 轨画面/字幕/音轨增量补丁，并只对变动处回传核验拼图与排版警告 |
 | **开放通用（Pi 内置）** | `bash` / `powershell` / `read` / `write` / `edit` | 跨平台终端执行与代码/文件操作 |
 | **按需 CLI（零常驻开销）** | `cutline import <video\|sound\|artwork> <path>` | 将 `work/` 生成的媒体导入当前工程 |
@@ -119,7 +142,7 @@ flowchart LR
 | Node.js | `22.12+` | 构建前端与运行内嵌 Pi |
 | **FFmpeg / FFprobe** | 任意现代版本 | **唯一必需的媒体引擎**（规范化、多轨渲染、取帧、混音与校验） |
 | [Pi](https://github.com/earendil-works/pi)（推荐） | `1.5+` | 默认 Agent 运行时（未安装时可回退 Responses API） |
-| `faster-whisper`（可选） | `pip install faster-whisper` | 开启全离线高精度语音转写（未安装时自动回退 `whisper-cli` / 云端 API） |
+| `faster-whisper`（可选） | `pip install faster-whisper` | 开启本机全离线高精度语音转写（未安装或缺少本地模型时返回结构化失败，不会自动回退云端或下载模型） |
 | 中文字体 | 系统自带或 Noto CJK | macOS/Windows 开箱使用系统字体；Linux 安装 `fontconfig` + `fonts-noto-cjk` |
 
 ### 本地构建与启动
@@ -148,8 +171,8 @@ cargo run --locked -- --open
 | `CUTLINE_PORT` | `8793` | 本机监听端口（桌面模式下自动分配随机端口） |
 | `CUTLINE_DATA` | `./data` | 工程与素材数据目录 |
 | `CUTLINE_MODEL` | Pi 默认 / `gpt-5.4-mini` | 覆盖启动默认模型（Pi 模式支持 `provider/model`） |
-| `CUTLINE_RESPONSES_URL` | `https://api.openai.com/v1/responses` | 直连 Responses API URL（兼作生图与云端语音转写前缀） |
-| `OPENAI_API_KEY` | 无 | 直连模式 / AI 封面生图 / 云端语音转写密钥 |
+| `CUTLINE_RESPONSES_URL` | `https://api.openai.com/v1/responses` | 直连 Responses API URL（用于直连模式与生图；当前转写固定本地策略，不用于自动云端转写） |
+| `OPENAI_API_KEY` | 无 | 直连模式 / AI 封面生图密钥；当前所有转写入口采用固定本地策略，不会因该密钥自动回退云端或下载模型（云端转写 opt-in 未接入） |
 | `CUTLINE_IMAGE_MODEL` | `gpt-image-2.5-flare` | 封面 AI 底图生成模型 |
 | `FFMPEG` / `FFPROBE` | `ffmpeg` / `ffprobe` | 自定义 FFmpeg / FFprobe 路径 |
 | `CUTLINE_FONT_SANS` / `SERIF` / `MEDIUM` | 自动探测 | 自定义字幕与封面字体路径（`.ttc` 可附 `#索引`） |
@@ -203,7 +226,7 @@ Cutline/
 │   ├── agent.rs           # 14 个剪辑原语、自动切点核验与直连 Responses 回退
 │   ├── project.rs         # 多轨时间线 IR（Clip/Overlay/Caption/Canvas/Split/SetClip）
 │   ├── render.rs          # 自研跨平台 FFmpeg 多轨渲染引擎（分块大工程）与 FCPXML 1.10 导出
-│   ├── transcribe.rs      # 多后端语音转写（faster-whisper / whisper-cli / whisper / 云端）与缓存
+│   ├── transcribe.rs      # 本机多后端语音转写（faster-whisper / whisper-cli / whisper；当前固定本地策略，不自动云端/下载模型）与缓存
 │   ├── media.rs           # 探测与自动规范化导入、故事板拼接、快取帧与输出校验
 │   ├── cover.rs & cover/  # 跨平台中文字体排版（封面 + 透明 RGBA 字幕 + 故事板帧号标签）
 │   ├── audio.rs & audio/  # Openverse 检索、LUFS/起音分析、程序化合成、干声无损重混
@@ -212,6 +235,7 @@ Cutline/
 │   └── time.rs / process.rs
 ├── src-tauri/             # Tauri v2 跨平台桌面端
 ├── extensions/            # 内嵌 Pi 扩展（cutline.ts）、规则（prompt.md）与剪辑工作流（SKILL.md）
+├── integrations/          # Codex / DSH / Claude Code / Qoder / WorkBuddy / OpenCode 宿主插件与共享 Skill
 ├── web/                   # React 19 + TypeScript + Vite 前端（多轨时间线、台词、声音、封面）
 ├── .github/workflows/     # GitHub Actions 三端自动测试、多轨 E2E 验收与 Tauri 打包
 └── scripts/

@@ -1,4 +1,11 @@
-use std::{collections::HashSet, env, fmt::Write as _, path::PathBuf, time::Duration};
+use std::{
+    collections::HashSet,
+    env,
+    fmt::{self, Write as _},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::Context;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -9,19 +16,51 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::{
-    audio::{self, catalog},
+    application::{
+        edit::{
+            ApplyEditPayload, EditResultContent, apply_generated_captions,
+            expand_high_level_ops, parse_legacy_edit_arguments,
+            preload_transcripts_for_revision, render_edit_result,
+        },
+        locate::ERR_PROJECT_MISMATCH,
+        speech::{
+            self as speech_app,
+            index::{
+                self as speech_index, SpeechIndexBuildRequest, SpeechIndexPageRequest,
+            },
+            natural::{self, NaturalAnalysisRecord, NaturalAnalysisRequest},
+            SpeechApplicationError, SpeechApplicationErrorCode,
+        },
+    },
+    audio::{
+        self, catalog,
+        windows::{
+            AUDIO_WINDOWS_SCHEMA_VERSION, AnalysisWindow, EventKind, SourceSpan,
+            WindowPlanRequest, WindowWord, WindowedTranscriptInput, plan_windows,
+        },
+    },
     cover::{self, Artwork, Design, Generation, Ratio},
     media::{self, Engines},
+    preview_tasks::worker as preview_worker,
     project::{
-        self, Asset, Caption, Edit, FrameSpan,
-        MAX_ASSETS, Operation, OverlayMode, Project, Revision,
+        self, Asset, Edit,
+        MAX_ASSETS, OverlayMode, Project, Revision,
         Selection, Status, ToolStep, Turn, TurnUsage,
     },
     render as video_render,
+    review::{
+        self as review_service, audition::SeamAuditionSideLabel, SeamAudioInput,
+        SeamPriorReviewInput, SeamReviewOptions,
+    },
+    session,
+    speech::{
+        self as speech_ir, SpeechEditRequest, SpeechFrameRange, SpeechPauseContext,
+        SpeechProtectedRange, SpeechRecordingDemoRange, SpeechRhythmMode,
+        SpeechRhythmPolicy, SpeechSpeakerProfile,
+    },
     store::Workspace,
-    subtitles::{self, AutoCaptionsRequest},
     time::Rate,
-    transcribe::{self, Transcript},
+    transcribe::{self, LocalBackendConfig, TranscribePolicy, Transcript},
 };
 
 pub const MAX_VIDEO_BYTES: u64 = 2 * 1024 * 1024 * 1024;
@@ -821,68 +860,6 @@ struct ExportTimelineRequest {
     id: Option<String>,
 }
 
-#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-enum ProofMode {
-    #[default]
-    Changed,
-    Overview,
-    None,
-}
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct SegmentCutRequest {
-    asset_id: Option<String>,
-    segments: Vec<usize>,
-    #[serde(default = "default_pad_frames")]
-    pad_frames: i64,
-    #[serde(default)]
-    punch_in: bool,
-}
-
-fn default_pad_frames() -> i64 { 3 }
-fn default_min_quiet_ms() -> u32 { 450 }
-fn default_pad_ms() -> u32 { 80 }
-
-#[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct TrimSilencesRequest {
-    asset_id: Option<String>,
-    #[serde(default = "default_min_quiet_ms")]
-    min_quiet_ms: u32,
-    #[serde(default = "default_pad_ms")]
-    pad_ms: u32,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ApplyEditPayload {
-    expected_revision: Option<String>,
-    #[serde(default)]
-    operations: Vec<Operation>,
-    keep_segments: Option<SegmentCutRequest>,
-    cut_segments: Option<SegmentCutRequest>,
-    trim_silences: Option<TrimSilencesRequest>,
-    auto_captions: Option<AutoCaptionsRequest>,
-    mix: Option<project::MixInput>,
-    #[serde(default)]
-    cue_ops: Vec<audio::CueOp>,
-    source_gain_db: Option<f32>,
-    duck_music: Option<bool>,
-    canvas: Option<project::Canvas>,
-    overlays: Option<Vec<project::OverlayInput>>,
-    #[serde(default)]
-    overlay_ops: Vec<project::OverlayOp>,
-    captions: Option<Vec<Caption>>,
-    #[serde(default)]
-    pub caption_ops: Vec<project::CaptionOp>,
-    #[serde(default)]
-    proof: ProofMode,
-    #[serde(default)]
-    compact: bool,
-}
-
 fn infer_sample_target(project: &Project, target: Option<SampleTarget>, raw_id: Option<&str>) -> anyhow::Result<(SampleTarget, Uuid, String)> {
     let hint = raw_id.map(str::trim).filter(|s| !s.is_empty());
     let chosen_target = match target {
@@ -947,30 +924,6 @@ fn format_compact_transcript(label: &str, rate: Rate, total_frames: i64, transcr
     out.trim_end().to_owned()
 }
 
-async fn ensure_asset_transcript(
-    engines: &Engines,
-    provider: &Provider,
-    workspace: &Workspace,
-    project: &Project,
-    asset_id: Uuid,
-) -> anyhow::Result<Transcript> {
-    let asset = project.asset(asset_id)?;
-    anyhow::ensure!(asset.has_audio, "素材 {} 不含原声音轨，无法按台词剪辑", project.asset_alias(asset_id));
-    let rate = project.rate.context("工程还没有帧率")?;
-    transcribe::transcribe(
-        engines,
-        provider,
-        &workspace.source_path(asset),
-        &workspace.asset_transcript_path(asset_id),
-        &workspace.dir,
-        rate,
-        asset.frames,
-        None,
-        false,
-    )
-    .await
-}
-
 fn normalize_design_background(project: &Project, mut arguments: Value) -> anyhow::Result<Value> {
     if let Some(bg) = arguments.get_mut("background").and_then(Value::as_object_mut)
         && let (Some(kind), Some(raw_id)) = (
@@ -997,6 +950,7 @@ pub async fn use_tool(
     workspace: &Workspace,
     turn_id: Uuid,
 ) -> anyhow::Result<Outcome> {
+    // `arguments` is still mutable because other tools normalize fields in place.
     let project = workspace.snapshot().await;
     match name {
         "inspect_project" => {
@@ -1293,19 +1247,7 @@ pub async fn use_tool(
             }
         }
         "apply_edit" => {
-            if !arguments.get("expected_revision").is_some() {
-                // Default to current revision when omitted in compact mode, while keeping strict concurrency safety when specified.
-                if arguments.get("compact").and_then(Value::as_bool) == Some(true) {
-                    arguments["expected_revision"] = match project.current {
-                        Some(_) => json!("current"),
-                        None => Value::Null,
-                    };
-                } else {
-                    anyhow::bail!("需要指定 expected_revision，空时间线请使用 null");
-                }
-            }
-            let mut payload: ApplyEditPayload = serde_json::from_value(arguments)
-                .map_err(|err| anyhow::anyhow!("剪辑操作或参数不符合工具定义：{err}"))?;
+            let mut payload: ApplyEditPayload = parse_legacy_edit_arguments(arguments, &project)?;
 
             // Expand high-level deterministic operations (keep_segments / cut_segments / trim_silences) into frame-exact Operations!
             expand_high_level_ops(engines, provider, workspace, &project, &mut payload).await?;
@@ -1319,7 +1261,7 @@ pub async fn use_tool(
                 &project,
                 turn,
                 Edit {
-                    expected_revision: payload.expected_revision,
+                    expected_revision: payload.expected_revision.take(),
                     operations: payload.operations,
                     mix: payload.mix,
                     cue_ops: payload.cue_ops,
@@ -1335,65 +1277,20 @@ pub async fn use_tool(
             )?;
 
             if let Some(spec) = &auto_captions {
-                let mut transcripts = std::collections::HashMap::new();
-                for clip in &revision.clips {
-                    if !transcripts.contains_key(&clip.asset_id)
-                        && project.asset(clip.asset_id).is_ok_and(|a| a.has_audio)
-                    {
-                        let tr = ensure_asset_transcript(engines, provider, workspace, &project, clip.asset_id).await?;
-                        transcripts.insert(clip.asset_id, tr);
-                    }
-                }
-                let captions = subtitles::generate(&revision, &transcripts, spec)?;
-                if let Some(prev) = project.current() {
-                    if prev.clips == revision.clips && prev.captions != captions {
-                        revision.focus_frame = project::first_caption_change(&prev.captions, &captions);
-                    }
-                    revision.captions = captions;
-                    anyhow::ensure!(!prev.visual_equals(&revision) || prev.mix != revision.mix, "字幕已是最新，时间线没有变化");
-                } else {
-                    revision.captions = captions;
-                }
+                let transcripts =
+                    preload_transcripts_for_revision(engines, provider, workspace, &project, &revision)
+                        .await?;
+                apply_generated_captions(&project, &mut revision, &transcripts, spec)?;
             }
 
-            let prev_rev = project.current();
-            let visual_changed = prev_rev.is_none_or(|prev| !prev.visual_equals(&revision));
-            let proof_frames = if visual_changed && proof_mode != ProofMode::None {
-                collect_proof_frames(prev_rev, &revision, proof_mode)
-            } else {
-                Vec::new()
-            };
-            let warnings = project::check_quality_warnings(&revision);
+            let view = render_edit_result(&project, project.current(), &revision, proof_mode, compact);
             let rev_id = revision.id;
             let rev_rate = revision.rate;
-            let summary = format!(
-                "第 {} 版 · {} 帧{}{} · 已检查音画",
-                revision.number,
-                revision.frames,
-                if revision.overlays.is_empty() { String::new() } else { format!(" · {} 轨画面", revision.track_count()) },
-                if revision.captions.is_empty() { String::new() } else { format!(" · {} 字幕", revision.captions.len()) },
-            );
-
-            let mut result = if compact {
-                let mut body = format_revision_digest(&project, &revision);
-                if !proof_frames.is_empty() {
-                    let _ = writeln!(body, "Proof frames: {:?}", proof_frames);
-                }
-                if !warnings.is_empty() {
-                    let _ = writeln!(body, "Warnings: {}", warnings.join("；"));
-                }
-                Outcome::plain(summary, body.trim_end().to_owned())
-            } else {
-                Outcome::text(
-                    summary,
-                    json!({
-                        "ok": true,
-                        "verified": true,
-                        "revision": revision,
-                        "proof_frames": proof_frames,
-                        "warnings": warnings,
-                    }),
-                )
+            let proof_frames = view.proof_frames.clone();
+            let summary = view.summary;
+            let mut result = match view.content {
+                EditResultContent::CompactText(text) => Outcome::plain(summary, text),
+                EditResultContent::Json(value) => Outcome::text(summary, value),
             };
 
             render(engines, workspace, &project, revision).await?;
@@ -1410,304 +1307,3023 @@ pub async fn use_tool(
     }
 }
 
-async fn expand_high_level_ops(
-    engines: &Engines,
-    provider: &Provider,
-    workspace: &Workspace,
-    project: &Project,
-    payload: &mut ApplyEditPayload,
-) -> anyhow::Result<()> {
-    if (payload.keep_segments.is_some() || payload.cut_segments.is_some())
-        && let Some(prev) = project.current()
-    {
-        let mut clears: Vec<Operation> = prev
-            .clips
-            .iter()
-            .map(|c| Operation::Remove { clip_id: c.id.to_string() })
-            .collect();
-        clears.append(&mut payload.operations);
-        payload.operations = clears;
+mod pi_speech {
+    use super::*;
+    use serde::de::Error as _;
+    use std::fs as std_fs;
+
+    const MAX_SPEECH_INDEX_PAGE_LIMIT: usize = 50;
+    const DEFAULT_SPEECH_INDEX_PAGE_LIMIT: usize = 10;
+    const MAX_SPEECH_CANDIDATE_PAGE_LIMIT: usize = 100;
+    const DEFAULT_SPEECH_CANDIDATE_PAGE_LIMIT: usize = 20;
+    const MAX_INLINE_ADOPTED_CANDIDATES: usize = 32;
+    const MAX_INLINE_EVIDENCE_GAPS: usize = 64;
+    const MAX_AUDIO_WINDOW_MS: u32 = 600_000;
+    const AUTO_WINDOW_MS: u32 = 60_000;
+    const AUTO_WINDOW_OVERLAP_MS: u32 = 2_000;
+    const LOCAL_ACOUSTIC_PAUSE_CONFIDENCE: f32 = 0.95;
+
+    #[derive(Debug, Clone)]
+    pub struct ToolFailure {
+        pub code: String,
+        pub message: String,
+        pub retryable: bool,
+        pub details: Value,
+        pub commit: Option<Value>,
     }
 
-    if let Some(keep) = payload.keep_segments.take() {
-        anyhow::ensure!(!keep.segments.is_empty(), "keep_segments 至少需要 1 个台词段号");
-        let aid = match keep.asset_id.as_deref() {
-            Some(raw) => project.resolve_asset_id(raw)?,
-            None => project.assets.first().context("工程还没有视频素材")?.id,
-        };
-        let asset = project.asset(aid)?;
-        let alias = project.asset_alias(aid);
-        let tr = ensure_asset_transcript(engines, provider, workspace, project, aid).await?;
-        let pad = keep.pad_frames.clamp(0, 60);
-        for (idx, seg_id) in keep.segments.iter().copied().enumerate() {
-            let seg = tr.segments.iter().find(|s| s.id == seg_id)
-                .with_context(|| format!("在 {alias} 的转写中找不到第 #{seg_id} 段台词"))?;
-            let in_f = (seg.start_frame - pad).clamp(0, asset.frames - 1);
-            let out_f = (seg.end_frame + pad).clamp(in_f + 1, asset.frames);
-            let scale = if keep.punch_in && idx % 2 == 1 { 1.12 } else { 1.0 };
-            payload.operations.push(Operation::Append {
-                asset_id: alias.clone(),
-                in_frame: in_f,
-                out_frame: out_f,
-                scale,
-                focus_x: 50,
-                focus_y: if keep.punch_in { 44 } else { 50 },
-                speed: 1.0,
-                gain_db: 0.0,
-                transition_in: None,
-            });
+    impl ToolFailure {
+        fn new(code: impl Into<String>, message: impl Into<String>) -> Self {
+            Self {
+                code: code.into(),
+                message: message.into(),
+                retryable: false,
+                details: json!({}),
+                commit: None,
+            }
+        }
+
+        fn retryable(mut self, retryable: bool) -> Self {
+            self.retryable = retryable;
+            self
+        }
+
+        fn details(mut self, details: Value) -> Self {
+            self.details = details;
+            self
+        }
+
+        fn with_commit(mut self, commit: Option<Value>) -> Self {
+            self.commit = commit;
+            self
+        }
+
+        fn cancelled() -> Self {
+            Self::new("cancelled", "操作已中止")
+                .retryable(true)
+                .details(json!({"reason": "cancelled", "speech_code": "cancelled"}))
         }
     }
 
-    if let Some(cut) = payload.cut_segments.take() {
-        anyhow::ensure!(!cut.segments.is_empty(), "cut_segments 至少需要 1 个台词段号");
-        let aid = match cut.asset_id.as_deref() {
-            Some(raw) => project.resolve_asset_id(raw)?,
-            None => project.assets.first().context("工程还没有视频素材")?.id,
-        };
-        let asset = project.asset(aid)?;
-        let alias = project.asset_alias(aid);
-        let tr = ensure_asset_transcript(engines, provider, workspace, project, aid).await?;
-        let pad = cut.pad_frames.clamp(0, 60);
-        let mut excluded: Vec<(i64, i64)> = Vec::new();
-        for seg_id in cut.segments {
-            let seg = tr.segments.iter().find(|s| s.id == seg_id)
-                .with_context(|| format!("在 {alias} 的转写中找不到第 #{seg_id} 段台词"))?;
-            let s = (seg.start_frame + pad).min(seg.end_frame - 1).max(0);
-            let e = (seg.end_frame - pad).max(s + 1).min(asset.frames);
-            excluded.push((s, e));
+    impl fmt::Display for ToolFailure {
+        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str(&self.message)
         }
-        excluded.sort_unstable();
-        if let Some(rev) = project.current() {
-            let mut tl_ranges = Vec::new();
-            for clip in rev.clips.iter().filter(|c| c.asset_id == aid) {
-                for &(es, ee) in &excluded {
-                    let ov_s = es.max(clip.in_frame);
-                    let ov_e = ee.min(clip.out_frame);
-                    if ov_s < ov_e {
-                        let ts = clip.start_frame + ((ov_s - clip.in_frame) as f64 / f64::from(clip.speed)).round() as i64;
-                        let te = (clip.start_frame + ((ov_e - clip.in_frame) as f64 / f64::from(clip.speed)).round() as i64)
-                            .max(ts + 1)
-                            .min(clip.end_frame());
-                        tl_ranges.push(FrameSpan { start_frame: ts, end_frame: te });
-                    }
-                }
-            }
-            if !tl_ranges.is_empty() {
-                payload.operations.insert(0, Operation::RemoveRanges { ranges: tl_ranges });
-            }
+    }
+
+    impl std::error::Error for ToolFailure {}
+
+    fn invalid_request(message: impl Into<String>) -> ToolFailure {
+        ToolFailure::new("invalid_request", message)
+            .details(json!({"reason": "invalid_request", "speech_code": "invalid_request"}))
+    }
+
+    fn invalid_request_reason(message: impl Into<String>, reason: &str) -> ToolFailure {
+        ToolFailure::new("invalid_request", message)
+            .details(json!({"reason": reason, "speech_code": "invalid_request"}))
+    }
+
+    fn ensure_not_cancelled(cancel: Option<&CancellationToken>) -> Result<(), ToolFailure> {
+        if cancel.is_some_and(CancellationToken::is_cancelled) {
+            Err(ToolFailure::cancelled())
         } else {
-            let mut cursor = 0;
-            for (es, ee) in excluded {
-                if cursor < es {
-                    payload.operations.push(Operation::Append {
-                        asset_id: alias.clone(),
-                        in_frame: cursor,
-                        out_frame: es,
-                        scale: 1.0,
-                        focus_x: 50,
-                        focus_y: 50,
-                        speed: 1.0,
-                        gain_db: 0.0,
-                        transition_in: None,
-                    });
-                }
-                cursor = cursor.max(ee);
-            }
-            if cursor < asset.frames {
-                payload.operations.push(Operation::Append {
-                    asset_id: alias,
-                    in_frame: cursor,
-                    out_frame: asset.frames,
-                    scale: 1.0,
-                    focus_x: 50,
-                    focus_y: 50,
-                    speed: 1.0,
-                    gain_db: 0.0,
-                    transition_in: None,
-                });
-            }
+            Ok(())
         }
     }
 
-    if let Some(trim) = payload.trim_silences.take() {
-        let rate = project.rate.context("工程还没有帧率")?;
-        let fps = rate.native_fps();
-        let min_q = trim.min_quiet_ms.max(150);
-        let pad_ms = trim.pad_ms.min(min_q / 3);
+    enum SpeechCommitAwait<T> {
+        Finished(T),
+        Cancelled,
+    }
 
-        if let Some(rev) = project.current() {
-            let dry = audio::original(&workspace.revision_dir(rev.id), project, rev)
-                .context("当前时间线不含原声，无法自动裁切静音")?;
-            let analysis = audio::analyze(engines, &dry, 0, 600_000).await?;
-            let mut ranges = Vec::new();
-            for (qs, qe) in analysis.quiet_ms {
-                if qe.saturating_sub(qs) >= min_q {
-                    let cs = qs + pad_ms;
-                    let ce = qe.saturating_sub(pad_ms);
-                    if ce > cs {
-                        let fs = ((f64::from(cs) / 1000.0) * fps).round() as i64;
-                        let fe = ((f64::from(ce) / 1000.0) * fps).round() as i64;
-                        let fs = fs.clamp(0, rev.frames - 1);
-                        let fe = fe.clamp(fs + 1, rev.frames);
-                        if fe > fs && !(fs == 0 && fe == rev.frames) {
-                            ranges.push(FrameSpan { start_frame: fs, end_frame: fe });
+    /// Lock-free evidence for this exact request_id. Deliberately never takes
+    /// the T07 directory lock (lookup_commit would deadlock against a pinned
+    /// commit future that already holds that non-reentrant lock).
+    fn commit_evidence_without_lock(workspace: &Workspace, request_id: &str) -> bool {
+        let ledger_path = workspace.dir.join(session::COMMIT_LEDGER_FILE);
+        match std_fs::symlink_metadata(&ledger_path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return true,
+            Ok(metadata) if !metadata.file_type().is_file() => return true,
+            Ok(_) => match std_fs::read(&ledger_path) {
+                Err(_) => return true,
+                Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+                    Ok(value) => {
+                        let object = value.as_object();
+                        let valid_envelope = object.is_some_and(|object| {
+                            object.len() == 2
+                                && object.contains_key("schema_version")
+                                && object.contains_key("requests")
+                                && object["schema_version"].as_u64()
+                                    == Some(u64::from(session::COMMIT_LEDGER_SCHEMA_VERSION))
+                                && object["requests"].is_object()
+                        });
+                        if !valid_envelope {
+                            // Semantically malformed ledger: wait for T07's
+                            // authoritative corrupt-ledger error.
+                            return true;
+                        }
+                        let requests =
+                            value["requests"].as_object().expect("validated object");
+                        for (id, record) in requests {
+                            if !valid_commit_record_shape(record) || session::validate_request_id(id).is_err() {
+                                return true;
+                            }
+                            if id == request_id {
+                                return true;
+                            }
                         }
                     }
+                    // Corrupt JSON ledger: wait for T07's authoritative error
+                    // rather than cancelling around an uncertain commit state.
+                    Err(_) => return true,
+                },
+            },
+        }
+        let journal_dir = workspace.dir.join(session::COMMIT_JOURNAL_DIR);
+        match std_fs::symlink_metadata(&journal_dir) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return false,
+            Err(_) => return true,
+            Ok(metadata) if !metadata.file_type().is_dir() => return true,
+            Ok(_) => {}
+        }
+        let entries = match std_fs::read_dir(&journal_dir) {
+            Ok(entries) => entries,
+            Err(_) => return true,
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return true;
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if name.starts_with('.') {
+                continue;
+            }
+            let Some(key) = name.strip_suffix(".json") else {
+                return true;
+            };
+            let Ok(file_type) = entry.file_type() else {
+                return true;
+            };
+            if !file_type.is_file() {
+                return true;
+            }
+            let Ok(bytes) = std_fs::read(entry.path()) else {
+                return true;
+            };
+            let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+                return true;
+            };
+            let Some(object) = value.as_object() else {
+                return true;
+            };
+            let valid_envelope = object.len() == 4
+                && object.contains_key("schema_version")
+                && object.contains_key("request_id")
+                && object.contains_key("state")
+                && object.contains_key("record")
+                && object["schema_version"].as_u64()
+                    == Some(u64::from(session::COMMIT_LEDGER_SCHEMA_VERSION))
+                && matches!(object["state"].as_str(), Some("pending" | "committed"))
+                && valid_commit_record_shape(&object["record"]);
+            let Some(entry_request_id) = object.get("request_id").and_then(Value::as_str) else {
+                return true;
+            };
+            if !valid_envelope
+                || session::validate_request_id(entry_request_id).is_err()
+                || session::request_id_key(entry_request_id) != key
+            {
+                // Any malformed journal entry makes load_commit_state return
+                // corrupt/host-storage; keep the live future to report it.
+                return true;
+            }
+            if entry_request_id == request_id {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn valid_commit_record_shape(value: &Value) -> bool {
+        let Some(object) = value.as_object() else {
+            return false;
+        };
+        if object.len() != 4
+            || !object.contains_key("parent")
+            || !object.contains_key("content")
+            || !object.contains_key("revision_id")
+            || !object.contains_key("revision_number")
+        {
+            return false;
+        }
+        let parent_ok = object["parent"].is_null()
+            || object["parent"]
+                .as_str()
+                .is_some_and(|parent| Uuid::parse_str(parent).is_ok());
+        let revision_ok = object["revision_id"]
+            .as_str()
+            .is_some_and(|id| Uuid::parse_str(id).is_ok());
+        let number_ok = object["revision_number"]
+            .as_u64()
+            .is_some_and(|number| number > 0 && usize::try_from(number).is_ok());
+        parent_ok && object["content"].is_string() && revision_ok && number_ok
+    }
+
+    /// Mirror C06 K3 cancellation semantics around T07 without ever acquiring
+    /// the directory lock while the pinned commit future may hold or wait for
+    /// it. If lock-free evidence (our journal record, committed ledger entry,
+    /// or corrupt ledger) proves the commit started/needs an authoritative
+    /// result, keep awaiting the live future; otherwise return Cancelled and
+    /// drop the not-yet-started future safely (T07 has no await between
+    /// acquiring the directory lock and writing the pending journal, so a
+    /// paused pre-journal future has written nothing).
+    async fn await_speech_commit<T, F>(
+        future: F,
+        workspace: &Arc<Workspace>,
+        request_id: &str,
+        cancel: &CancellationToken,
+    ) -> SpeechCommitAwait<T>
+    where
+        F: Future<Output = T>,
+    {
+        let mut future = Box::pin(future);
+        loop {
+            tokio::select! {
+                biased;
+                result = future.as_mut() => return SpeechCommitAwait::Finished(result),
+                _ = cancel.cancelled() => {
+                    if commit_evidence_without_lock(workspace, request_id) {
+                        return SpeechCommitAwait::Finished(future.as_mut().await);
+                    }
+                    return SpeechCommitAwait::Cancelled;
                 }
             }
-            if !ranges.is_empty() {
-                payload.operations.insert(0, Operation::RemoveRanges { ranges });
+        }
+    }
+
+    pub fn tool_is_speech_request(name: &str, arguments: &Value) -> bool {
+        match name {
+            "inspect_project" => arguments.get("speech").is_some_and(|value| !value.is_null()),
+            "apply_edit" => {
+                arguments.get("speech").is_some_and(|value| !value.is_null())
+                    || arguments.get("schema").is_some_and(|value| !value.is_null())
+            }
+            _ => false,
+        }
+    }
+
+    pub fn tool_requires_commit(name: &str, arguments: &Value) -> bool {
+        if name != "apply_edit" {
+            return false;
+        }
+        if arguments.get("schema").and_then(Value::as_str) == Some(speech_ir::SPEECH_EDIT_SCHEMA_V1) {
+            return true;
+        }
+        arguments
+            .get("speech")
+            .and_then(|value| value.get("action"))
+            .and_then(Value::as_str)
+            == Some("apply_pause_candidate")
+    }
+
+    pub async fn use_tool(
+        name: &str,
+        arguments: Value,
+        provider: &Provider,
+        engines: &Engines,
+        workspace: &Arc<Workspace>,
+        turn_id: Uuid,
+        cancel: CancellationToken,
+    ) -> anyhow::Result<Outcome> {
+        if tool_is_speech_request(name, &arguments) {
+            return dispatch_speech(name, arguments, engines, workspace, cancel)
+                .await
+                .map_err(anyhow::Error::new);
+        }
+        if cancel.is_cancelled() {
+            return Err(anyhow::Error::new(ToolFailure::cancelled()));
+        }
+        let legacy = super::use_tool(
+            name,
+            arguments,
+            provider,
+            engines,
+            workspace.as_ref(),
+            turn_id,
+        );
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(anyhow::Error::new(ToolFailure::cancelled())),
+            result = legacy => result,
+        }
+    }
+
+    async fn dispatch_speech(
+        name: &str,
+        arguments: Value,
+        engines: &Engines,
+        workspace: &Arc<Workspace>,
+        cancel: CancellationToken,
+    ) -> Result<Outcome, ToolFailure> {
+        ensure_not_cancelled(Some(&cancel))?;
+        match name {
+            "inspect_project" => {
+                let (action, input, _compact) = parse_speech_action(
+                    &arguments,
+                    &["speech_index", "speech_candidates", "speech_review", "speech_audition"],
+                    "inspect_project",
+                )?;
+                dispatch_speech_read(&action, input, engines, workspace, cancel).await
+            }
+            "apply_edit" => {
+                if arguments.get("speech").is_some_and(|value| !value.is_null()) {
+                    if arguments.get("schema").is_some_and(|value| !value.is_null()) {
+                        return Err(invalid_request_reason(
+                            "apply_edit 不能同时提交口播动作与 cutline.speech.v1",
+                            "mixed_speech_protocol",
+                        ));
+                    }
+                    let (action, input, compact) = parse_speech_action(
+                        &arguments,
+                        &[
+                            "speech_index_build",
+                            "speech_analyze",
+                            "apply_pause_candidate",
+                            "speech_preview_retry",
+                        ],
+                        "apply_edit",
+                    )?;
+                    dispatch_speech_write(&action, input, engines, workspace, cancel, compact).await
+                } else {
+                    handle_speech_apply_edit(&arguments, engines, workspace, cancel).await
+                }
+            }
+            _ => Err(invalid_request(format!("工具 {name} 不支持口播请求"))),
+        }
+    }
+
+    async fn dispatch_speech_read(
+        action: &str,
+        input: Value,
+        engines: &Engines,
+        workspace: &Arc<Workspace>,
+        cancel: CancellationToken,
+    ) -> Result<Outcome, ToolFailure> {
+        match action {
+            "speech_index" => handle_speech_index(&input, workspace, &cancel).await,
+            "speech_candidates" => handle_speech_candidates(&input, workspace, &cancel).await,
+            "speech_review" => handle_speech_review(&input, workspace, &cancel).await,
+            "speech_audition" => handle_speech_audition(&input, engines, workspace, &cancel).await,
+            _ => Err(invalid_request_reason(
+                format!("inspect_project 不支持口播动作 {action}"),
+                "speech_action_not_allowed",
+            )),
+        }
+    }
+
+    async fn dispatch_speech_write(
+        action: &str,
+        input: Value,
+        engines: &Engines,
+        workspace: &Arc<Workspace>,
+        cancel: CancellationToken,
+        outer_compact: bool,
+    ) -> Result<Outcome, ToolFailure> {
+        match action {
+            "speech_index_build" => handle_speech_index_build(&input, workspace, &cancel).await,
+            "speech_analyze" => handle_speech_analyze(&input, engines, workspace, &cancel).await,
+            "apply_pause_candidate" => {
+                handle_apply_pause_candidate(&input, engines, workspace, &cancel, outer_compact).await
+            }
+            "speech_preview_retry" => {
+                handle_speech_preview_retry(&input, engines, workspace, &cancel).await
+            }
+            _ => Err(invalid_request_reason(
+                format!("apply_edit 不支持口播动作 {action}"),
+                "speech_action_not_allowed",
+            )),
+        }
+    }
+
+    fn parse_speech_action(
+        arguments: &Value,
+        allowed: &[&str],
+        tool: &str,
+    ) -> Result<(String, Value, bool), ToolFailure> {
+        let object = arguments
+            .as_object()
+            .ok_or_else(|| invalid_request("工具参数需要对象"))?;
+        let compact = match object.get("compact") {
+            None => false,
+            Some(Value::Bool(flag)) => *flag,
+            Some(_) => return Err(invalid_request("compact 必须是布尔值")),
+        };
+        for key in object.keys() {
+            if key != "speech" && key != "compact" {
+                return Err(invalid_request_reason(
+                    format!("{tool} 口播请求不能混入手动字段 {key}"),
+                    "mixed_manual_fields",
+                ));
+            }
+        }
+        let speech = object
+            .get("speech")
+            .and_then(Value::as_object)
+            .ok_or_else(|| invalid_request("speech 需要对象"))?;
+        for key in speech.keys() {
+            if key != "action" && key != "input" {
+                return Err(invalid_request_reason(
+                    format!("speech 含未知字段 {key}"),
+                    "unknown_field",
+                ));
+            }
+        }
+        let action = speech
+            .get("action")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| invalid_request("speech.action 需要非空字符串"))?
+            .to_owned();
+        if !allowed.contains(&action.as_str()) {
+            return Err(invalid_request_reason(
+                format!("{tool} 不支持口播动作 {action}"),
+                "speech_action_not_allowed",
+            ));
+        }
+        let mut input = match speech.get("input") {
+            None => json!({}),
+            Some(Value::Object(_)) => speech["input"].clone(),
+            Some(_) => return Err(invalid_request("speech.input 需要对象")),
+        };
+        if action != "apply_pause_candidate"
+            && let Some(object) = input.as_object_mut()
+        {
+            object.entry("compact").or_insert(json!(compact));
+        }
+        Ok((action, input, compact))
+    }
+
+    fn de_non_null_string<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        match Option::<String>::deserialize(deserializer)? {
+            Some(value) => Ok(Some(value)),
+            None => Err(D::Error::custom("可选字段不能为 null；请省略该字段")),
+        }
+    }
+
+    fn de_non_null<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+        T: Deserialize<'de>,
+    {
+        match Option::<T>::deserialize(deserializer)? {
+            Some(value) => Ok(Some(value)),
+            None => Err(D::Error::custom("可选字段不能为 null；请省略该字段")),
+        }
+    }
+
+    fn default_index_limit() -> usize {
+        DEFAULT_SPEECH_INDEX_PAGE_LIMIT
+    }
+
+    fn default_candidate_limit() -> usize {
+        DEFAULT_SPEECH_CANDIDATE_PAGE_LIMIT
+    }
+
+    fn default_review_limit() -> usize {
+        review_service::REVIEW_PAGE_DEFAULT_LIMIT
+    }
+
+    fn default_true() -> bool {
+        true
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct SpeechIndexBuildInput {
+        #[serde(default, deserialize_with = "de_non_null_string")]
+        project_id: Option<String>,
+        expected_revision: Value,
+        #[serde(default, deserialize_with = "de_non_null_string")]
+        snapshot_id: Option<String>,
+        #[serde(default, deserialize_with = "de_non_null_string")]
+        language: Option<String>,
+        #[serde(default)]
+        compact: bool,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct SpeechIndexInput {
+        index_snapshot: String,
+        #[serde(default)]
+        offset: usize,
+        #[serde(default = "default_index_limit")]
+        limit: usize,
+        #[serde(default, deserialize_with = "de_non_null_string")]
+        clip_id: Option<String>,
+        #[serde(default)]
+        compact: bool,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct SpeechAnalyzeInput {
+        #[serde(default, deserialize_with = "de_non_null_string")]
+        project_id: Option<String>,
+        expected_revision: String,
+        index_snapshot: String,
+        #[serde(default, deserialize_with = "de_non_null_string")]
+        mode: Option<String>,
+        #[serde(default, deserialize_with = "de_non_null")]
+        audio_windows: Option<Value>,
+        #[serde(default, deserialize_with = "de_non_null")]
+        recording_demo_ranges: Option<Value>,
+        #[serde(default, deserialize_with = "de_non_null")]
+        protected_ranges: Option<Value>,
+        #[serde(default, deserialize_with = "de_non_null")]
+        speaker_profiles: Option<Value>,
+        #[serde(default, deserialize_with = "de_non_null")]
+        pause_contexts: Option<Value>,
+        #[serde(default, deserialize_with = "de_non_null")]
+        policy: Option<Value>,
+        #[serde(default = "default_true")]
+        auto_audio: bool,
+        #[serde(default)]
+        compact: bool,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct SpeechCandidatesInput {
+        #[serde(default, deserialize_with = "de_non_null_string")]
+        project_id: Option<String>,
+        index_snapshot: String,
+        #[serde(default, deserialize_with = "de_non_null_string")]
+        analysis_id: Option<String>,
+        #[serde(default, deserialize_with = "de_non_null_string")]
+        kind: Option<String>,
+        #[serde(default)]
+        offset: usize,
+        #[serde(default = "default_candidate_limit")]
+        limit: usize,
+        #[serde(default)]
+        compact: bool,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct ApplyPauseCandidateInput {
+        project_id: String,
+        expected_revision: String,
+        index_snapshot: String,
+        request_id: String,
+        candidate_id: String,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct SpeechReviewInput {
+        version: String,
+        #[serde(default, deserialize_with = "de_non_null_string")]
+        project_id: Option<String>,
+        #[serde(default, deserialize_with = "de_non_null_string")]
+        seam_id: Option<String>,
+        #[serde(default)]
+        offset: usize,
+        #[serde(default = "default_review_limit")]
+        limit: usize,
+        #[serde(default, deserialize_with = "de_non_null")]
+        prior_review: Option<Value>,
+        #[serde(default, deserialize_with = "de_non_null_string")]
+        prior_review_fingerprint: Option<String>,
+        #[serde(default, deserialize_with = "de_non_null")]
+        audio: Option<Value>,
+        #[serde(default)]
+        compact: bool,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct SpeechAuditionInput {
+        version: String,
+        #[serde(default, deserialize_with = "de_non_null_string")]
+        project_id: Option<String>,
+        seam_id: String,
+        #[serde(default, deserialize_with = "de_non_null")]
+        context_ms: Option<u32>,
+        #[serde(default, deserialize_with = "de_non_null_string")]
+        side: Option<String>,
+        #[serde(default)]
+        compact: bool,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct SpeechPreviewRetryInput {
+        version: String,
+        #[serde(default, deserialize_with = "de_non_null_string")]
+        project_id: Option<String>,
+        #[serde(default)]
+        compact: bool,
+    }
+
+    fn parse_typed<T: for<'de> Deserialize<'de>>(input: &Value, action: &str) -> Result<T, ToolFailure> {
+        if !input.is_object() {
+            return Err(invalid_request(format!("{action} 需要 input 对象")));
+        }
+        serde_json::from_value(input.clone())
+            .map_err(|_| invalid_request(format!("{action} 的 input 参数无效")))
+    }
+
+    fn parse_nested<T: for<'de> Deserialize<'de>>(
+        value: Option<&Value>,
+        action: &str,
+    ) -> Result<Option<T>, ToolFailure> {
+        match value {
+            None => Ok(None),
+            Some(value) => serde_json::from_value(value.clone())
+                .map(Some)
+                .map_err(|_| invalid_request(format!("{action} 的嵌套参数无效"))),
+        }
+    }
+
+    fn is_safe_identifier(raw: &str, max_bytes: usize) -> bool {
+        !raw.is_empty()
+            && raw.len() <= max_bytes
+            && raw.trim() == raw
+            && !raw.chars().any(char::is_control)
+    }
+
+    fn validate_snapshot_id(raw: &str, field: &str) -> Result<(), ToolFailure> {
+        if !is_safe_identifier(raw, speech_app::MAX_SPEECH_IDENTIFIER_LEN) {
+            return Err(invalid_request_reason(
+                format!("{field} 不能为空、含首尾空白/控制字符或超过最大长度"),
+                "invalid_identifier",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_fixed_revision_string(raw: &str, field: &str) -> Result<(), ToolFailure> {
+        if raw.trim().is_empty()
+            || raw.trim() != raw
+            || raw.chars().any(char::is_control)
+            || matches!(
+                raw.to_ascii_lowercase().as_str(),
+                "null" | "none" | "empty" | "current" | "latest"
+            )
+        {
+            return Err(invalid_request_reason(
+                format!("{field} 必须是固定版本号或版本 UUID；不接受空值、current/latest 或伪 null"),
+                "non_fixed_expected_revision",
+            ));
+        }
+        Ok(())
+    }
+
+    fn validate_expected_revision_value(
+        value: &Value,
+        field: &str,
+        allow_null: bool,
+    ) -> Result<(), ToolFailure> {
+        match value {
+            Value::Null if allow_null => Ok(()),
+            Value::String(raw) => validate_fixed_revision_string(raw, field),
+            _ => Err(invalid_request_reason(
+                format!(
+                    "{field} 必须是固定版本号/UUID{}",
+                    if allow_null { " 或显式 JSON null（仅空时间线）" } else { "" }
+                ),
+                "invalid_expected_revision",
+            )),
+        }
+    }
+
+    fn validate_optional_project_id(
+        project: &Project,
+        raw: Option<&str>,
+        field: &str,
+    ) -> Result<(), ToolFailure> {
+        if let Some(raw) = raw {
+            let parsed = Uuid::parse_str(raw).map_err(|_| {
+                invalid_request_reason(format!("{field} 需要有效的 UUID"), "invalid_project_uuid")
+            })?;
+            if parsed != project.id {
+                return Err(ToolFailure::new(
+                    ERR_PROJECT_MISMATCH,
+                    "项目身份不匹配",
+                )
+                .details(json!({
+                    "reason": "project_id_mismatch",
+                    "field": field,
+                    "speech_code": "project_mismatch",
+                })));
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_required_project_id(
+        project: &Project,
+        raw: &str,
+        field: &str,
+    ) -> Result<(), ToolFailure> {
+        validate_optional_project_id(project, Some(raw), field)
+    }
+
+    fn resolve_fixed_revision(
+        project: &Project,
+        raw: &str,
+        field: &str,
+    ) -> Result<Uuid, ToolFailure> {
+        validate_fixed_revision_string(raw, field)?;
+        project.resolve_revision_id(raw).map_err(|_| {
+            ToolFailure::new("revision_not_found", "找不到指定的剪辑版本").details(json!({
+                "reason": "revision_not_found",
+                "field": field,
+                "speech_code": "revision_not_found",
+            }))
+        })
+    }
+
+    fn safe_token(raw: &str, max_bytes: usize) -> Option<&str> {
+        (!raw.is_empty()
+            && raw.len() <= max_bytes
+            && !raw.chars().any(char::is_control)
+            && raw
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-')))
+        .then_some(raw)
+    }
+
+    fn copy_safe_scalar(target: &mut serde_json::Map<String, Value>, key: &str, value: &Value) {
+        match value {
+            Value::Bool(_) | Value::Null => {
+                target.insert(key.to_owned(), value.clone());
+            }
+            Value::Number(number) if number.is_i64() || number.is_u64() => {
+                target.insert(key.to_owned(), value.clone());
+            }
+            Value::String(text) if text.len() <= 256 && !text.chars().any(char::is_control) => {
+                target.insert(key.to_owned(), value.clone());
+            }
+            _ => {}
+        }
+    }
+
+    fn safe_frame_range(value: &Value) -> Option<Value> {
+        let object = value.as_object()?;
+        let start = object.get("start_frame")?.as_i64()?;
+        let end = object.get("end_frame")?.as_i64()?;
+        Some(json!({"start_frame": start, "end_frame": end}))
+    }
+
+    fn sanitize_speech_context(context: &Value) -> serde_json::Map<String, Value> {
+        let mut details = serde_json::Map::new();
+        let Some(object) = context.as_object() else {
+            return details;
+        };
+        for key in [
+            "reason",
+            "state",
+            "field",
+            "candidate_id",
+            "analysis_id",
+            "snapshot_id",
+            "request_id",
+            "expected_revision",
+            "resolved_revision_id",
+            "snapshot_resolved_revision_id",
+            "revision_id",
+            "parent_revision_id",
+            "revision_number",
+            "available_versions",
+            "project_unchanged",
+            "retryable",
+            "committed",
+            "seams_repaired",
+            "cache_code",
+            "transcribe_code",
+            "backend",
+            "mode",
+            "kind",
+            "existing_kind",
+            "existing_revision_id",
+            "clip",
+            "first",
+            "last_inclusive",
+            "join",
+            "amount",
+            "edit_index",
+            "source_id",
+            "asset_id",
+            "snapshot_revision_id",
+            "current_revision_id",
+            "protection_code",
+            "lock_id",
+            "repairable",
+            "repair_action",
+            "source",
+        ] {
+            if let Some(value) = object.get(key) {
+                copy_safe_scalar(&mut details, key, value);
+            }
+        }
+        if let Some(reason) = details.get("reason").and_then(Value::as_str)
+            && safe_token(reason, 96).is_none()
+        {
+            details.remove("reason");
+        }
+        for key in [
+            "source_range",
+            "timeline_range",
+            "removed_source_range",
+            "removed_timeline_range",
+            "recoverable_source_range",
+            "pause_source_range",
+            "gap_source_range",
+        ] {
+            if let Some(value) = object.get(key).and_then(safe_frame_range) {
+                details.insert(key.to_owned(), value);
+            }
+        }
+        if let Some(value) = object.get("object").and_then(Value::as_object) {
+            let mut safe = serde_json::Map::new();
+            for key in [
+                "kind",
+                "id",
+                "clip_id",
+                "caption_id",
+                "overlay_id",
+                "source",
+                "reason",
+                "lock_id",
+            ] {
+                if let Some(item) = value.get(key) {
+                    copy_safe_scalar(&mut safe, key, item);
+                }
+            }
+            if !safe.is_empty() {
+                details.insert("object".to_owned(), Value::Object(safe));
+            }
+        }
+        details
+    }
+
+    fn speech_error_message(
+        code: SpeechApplicationErrorCode,
+        reason: Option<&str>,
+    ) -> &'static str {
+        match reason {
+            Some("no_timeline") | Some("no_main_track_clips") => {
+                "当前项目还没有可索引的时间线，请先建立初始明确版本或转写源素材"
+            }
+            Some("asset_without_audio") | Some("source_audio_missing") => {
+                "源素材没有音频轨，无法转写或建立口播索引"
+            }
+            Some("cache_missing") | Some("legacy_cache_unverified") | Some("cache_incomplete") => {
+                "没有可用的可信源转写，请先对源素材执行本地转写"
+            }
+            Some("cache_identity_mismatch") | Some("config_fingerprint_mismatch") => {
+                "转写缓存身份或配置已变化，请重新转写后建立新索引"
+            }
+            Some("revision_not_current") | Some("revision_geometry_changed")
+            | Some("source_changed") | Some("asset_frames_changed")
+            | Some("transcript_digest_mismatch") | Some("cache_corrupt") => {
+                "口播索引已过期或源/转写已变化，请对当前固定版本重新构建索引"
+            }
+            Some("missing_word_timing") => {
+                "转写缺少词级时间，不能执行逐词删除；已保留原句并返回缺口原因"
+            }
+            Some("locked_region") => "目标位于锁定或人工保护区域，已拒绝修改",
+            Some("parent_conflict") | Some("resolved_parent_mismatch") => {
+                "版本已变化，请读取当前版本并用新的固定父版重试"
+            }
+            Some("request_id_reused_with_different_content") => "请求号已用于不同内容的编辑",
+            Some("candidate_not_found") => "找不到指定的口播候选，请重新读取候选列表",
+            Some("analysis_not_found") => "找不到指定的自然模式分析记录",
+            Some("unknown_snapshot") | Some("analysis_not_found_snapshot") => {
+                "找不到指定的口播索引快照，请先建立或读取索引"
+            }
+            _ => match code {
+                SpeechApplicationErrorCode::UnknownSnapshot => "找不到指定的口播索引快照",
+                SpeechApplicationErrorCode::InvalidSnapshot => "口播索引快照无效或缺少可信证据",
+                SpeechApplicationErrorCode::InvalidTiming => "口播时间/词安全窗口不满足约束",
+                SpeechApplicationErrorCode::InvalidRequest => "口播请求或候选无效",
+                SpeechApplicationErrorCode::ProjectMismatch => "项目身份不匹配",
+                SpeechApplicationErrorCode::RevisionNotFound => "找不到指定的剪辑版本",
+                SpeechApplicationErrorCode::StaleRevision
+                | SpeechApplicationErrorCode::StaleSnapshot => "口播索引或父版本已过期",
+                SpeechApplicationErrorCode::LockedRegion => "目标位于锁定或人工保护区域",
+                SpeechApplicationErrorCode::Conflict
+                | SpeechApplicationErrorCode::SnapshotConflict => "口播状态或请求号冲突",
+                SpeechApplicationErrorCode::StoreLocked => "Cutline 数据目录正被另一个进程使用",
+                SpeechApplicationErrorCode::CorruptRecord => "口播记录损坏，已拒绝处理",
+                SpeechApplicationErrorCode::Storage => "无法写入口播记录",
+                SpeechApplicationErrorCode::InvalidPlan => "无法在项目上执行口播编辑",
+                SpeechApplicationErrorCode::AssetMappingMissing
+                | SpeechApplicationErrorCode::AssetMappingInvalid => "索引素材映射无效或缺失",
+            },
+        }
+    }
+
+    fn speech_error_to_failure(error: SpeechApplicationError) -> ToolFailure {
+        let reason = error
+            .context
+            .get("reason")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let retryable = error
+            .context
+            .get("retryable")
+            .and_then(Value::as_bool)
+            .unwrap_or(matches!(
+                error.code,
+                SpeechApplicationErrorCode::Storage | SpeechApplicationErrorCode::StoreLocked
+            ));
+        let mut details = sanitize_speech_context(&error.context);
+        details.insert("speech_code".into(), json!(error.code.as_str()));
+        if !details.contains_key("reason") {
+            details.insert("reason".into(), json!(error.code.as_str()));
+        }
+        if let Some(speech_error) = &error.speech_error {
+            details.insert("speech_error_code".into(), json!(speech_error.code.as_str()));
+            if speech_error.path.len() <= 128
+                && !speech_error.path.chars().any(char::is_control)
+            {
+                details.insert("speech_error_path".into(), json!(speech_error.path));
+            }
+            for (key, value) in sanitize_speech_context(&speech_error.context) {
+                details.entry(key).or_insert(value);
+            }
+        }
+        let commit = if error
+            .context
+            .get("committed")
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            let revision_id = error
+                .context
+                .get("revision_id")
+                .and_then(Value::as_str)
+                .and_then(|raw| Uuid::parse_str(raw).ok());
+            let revision_number = error
+                .context
+                .get("revision_number")
+                .and_then(Value::as_u64);
+            let request_id = error
+                .context
+                .get("request_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            match (revision_id, revision_number, request_id) {
+                (Some(revision_id), Some(revision_number), Some(request_id)) => Some(json!({
+                    "request_id": request_id,
+                    "committed": true,
+                    "revision_id": revision_id,
+                    "revision_number": revision_number,
+                    "replayed": false,
+                    "preview_state": "failed",
+                })),
+                _ => None,
             }
         } else {
-            let aid = match trim.asset_id.as_deref() {
-                Some(raw) => project.resolve_asset_id(raw)?,
-                None => project.assets.first().context("工程还没有视频素材")?.id,
-            };
-            let asset = project.asset(aid)?;
-            let alias = project.asset_alias(aid);
-            let analysis = audio::analyze(engines, &workspace.source_path(asset), 0, 600_000).await?;
-            let mut quiet_frames: Vec<(i64, i64)> = Vec::new();
-            for (qs, qe) in analysis.quiet_ms {
-                if qe.saturating_sub(qs) >= min_q {
-                    let cs = qs + pad_ms;
-                    let ce = qe.saturating_sub(pad_ms);
-                    if ce > cs {
-                        let fs = (((f64::from(cs) / 1000.0) * fps).round() as i64).clamp(0, asset.frames - 1);
-                        let fe = (((f64::from(ce) / 1000.0) * fps).round() as i64).clamp(fs + 1, asset.frames);
-                        quiet_frames.push((fs, fe));
+            None
+        };
+        ToolFailure::new(
+            error.code.as_str(),
+            speech_error_message(error.code, reason.as_deref()),
+        )
+        .retryable(retryable)
+        .details(Value::Object(details))
+        .with_commit(commit)
+    }
+
+    fn review_error_to_failure(error: review_service::ReviewError) -> ToolFailure {
+        let mut details = sanitize_speech_context(&error.context);
+        let code = error.code.as_str().to_owned();
+        details.insert("review_code".into(), json!(code));
+        if !details.contains_key("reason") {
+            details.insert("reason".into(), json!(error.code.as_str()));
+        }
+        ToolFailure::new(
+            error.code.as_str(),
+            error.code.safe_message(),
+        )
+        .retryable(error.retryable)
+        .details(Value::Object(details))
+    }
+
+    fn preview_state_name(state: project::PreviewState) -> &'static str {
+        match state {
+            project::PreviewState::Saved => "saved",
+            project::PreviewState::Pending => "pending",
+            project::PreviewState::Generating => "generating",
+            project::PreviewState::Playable => "playable",
+            project::PreviewState::Failed => "failed",
+        }
+    }
+
+    async fn settle_speech_preview(
+        engines: &Engines,
+        workspace: &Arc<Workspace>,
+        revision_id: Uuid,
+        replayed: bool,
+        cancel: Option<&CancellationToken>,
+    ) -> (String, Option<Value>) {
+        let report = if replayed {
+            preview_worker::inspect_preview(workspace, revision_id).await
+        } else {
+            preview_worker::generate_preview_cancellable(
+                engines,
+                workspace.clone(),
+                revision_id,
+                cancel.cloned().unwrap_or_default(),
+            )
+            .await
+        };
+        match report {
+            Ok(report) => {
+                let error = report.error.map(|error| {
+                    json!({"code": error.code, "message": error.message})
+                });
+                (preview_state_name(report.state).to_owned(), error)
+            }
+            Err(_) => (
+                "failed".to_owned(),
+                Some(json!({"code": "preview_failed", "message": "预览生成失败"})),
+            ),
+        }
+    }
+
+    fn commit_json(
+        request_id: &str,
+        revision_id: Uuid,
+        revision_number: usize,
+        replayed: bool,
+        preview_state: &str,
+        preview_error: &Option<Value>,
+    ) -> Value {
+        let mut commit = json!({
+            "request_id": request_id,
+            "committed": true,
+            "revision_id": revision_id,
+            "revision_number": revision_number,
+            "replayed": replayed,
+            "preview_state": preview_state,
+        });
+        if let Some(error) = preview_error {
+            commit["preview_error"] = error.clone();
+        }
+        commit
+    }
+
+    fn extract_speech_presentation(input: &Value) -> Result<(Value, bool), ToolFailure> {
+        let Some(map) = input.as_object() else {
+            return Err(invalid_request("apply_edit.input 需要对象"));
+        };
+        let mut stripped = map.clone();
+        match stripped.remove("proof") {
+            None => {}
+            Some(Value::String(raw)) if matches!(raw.as_str(), "changed" | "overview" | "none") => {}
+            Some(_) => {
+                return Err(invalid_request_reason(
+                    "apply_edit.proof 必须为 changed/overview/none",
+                    "invalid_speech_presentation",
+                ))
+            }
+        }
+        let compact = match stripped.remove("compact") {
+            None => false,
+            Some(Value::Bool(flag)) => flag,
+            Some(_) => return Err(invalid_request("apply_edit.compact 必须是布尔值")),
+        };
+        Ok((Value::Object(stripped), compact))
+    }
+
+    async fn handle_speech_apply_edit(
+        input: &Value,
+        engines: &Engines,
+        workspace: &Arc<Workspace>,
+        cancel: CancellationToken,
+    ) -> Result<Outcome, ToolFailure> {
+        ensure_not_cancelled(Some(&cancel))?;
+        let snapshot = workspace.snapshot().await;
+        let (strict_input, compact) = extract_speech_presentation(input)?;
+        let parsed = speech_ir::parse_speech_request_value(&strict_input).map_err(|_| {
+            invalid_request_reason(
+                "口播请求无效或混入手动剪辑字段",
+                "invalid_speech_request",
+            )
+        })?;
+        let requested_project = Uuid::parse_str(&parsed.project_id).map_err(|_| {
+            invalid_request_reason("project_id 需要有效的 UUID", "invalid_project_uuid")
+        })?;
+        if requested_project != snapshot.id {
+            return Err(ToolFailure::new(ERR_PROJECT_MISMATCH, "项目身份不匹配").details(
+                json!({"reason": "project_id_mismatch", "speech_code": "project_mismatch"}),
+            ));
+        }
+        let revision_id =
+            resolve_fixed_revision(&snapshot, &parsed.expected_revision, "expected_revision")?;
+        validate_snapshot_id(&parsed.index_snapshot, "index_snapshot")?;
+        session::validate_request_id(&parsed.request_id).map_err(|_| {
+            invalid_request_reason("apply_edit.request_id 无效", "invalid_request_id")
+        })?;
+        let normalized = SpeechEditRequest {
+            schema: parsed.schema,
+            project_id: snapshot.id.to_string(),
+            expected_revision: revision_id.to_string(),
+            index_snapshot: parsed.index_snapshot,
+            request_id: parsed.request_id,
+            edits: parsed.edits,
+        };
+        let normalized_value = serde_json::to_value(&normalized)
+            .map_err(|_| invalid_request("无法序列化口播请求"))?;
+        let request_id = normalized.request_id.clone();
+        ensure_not_cancelled(Some(&cancel))?;
+        let outcome = match await_speech_commit(
+            speech_app::submit_speech_edit_value(workspace, &normalized_value),
+            workspace,
+            &request_id,
+            &cancel,
+        )
+        .await
+        {
+            SpeechCommitAwait::Finished(Ok(outcome)) => outcome,
+            SpeechCommitAwait::Finished(Err(error)) => {
+                return Err(speech_error_to_failure(error));
+            }
+            SpeechCommitAwait::Cancelled => return Err(ToolFailure::cancelled()),
+        };
+        let snapshot_after = workspace.snapshot().await;
+        let revision = snapshot_after
+            .revision(outcome.revision_id)
+            .cloned()
+            .map_err(|_| {
+                let commit = commit_json(
+                    &request_id,
+                    outcome.revision_id,
+                    outcome.revision_number,
+                    outcome.replayed,
+                    "failed",
+                    &None,
+                );
+                ToolFailure::new("storage", "已提交版本无法在项目清单中读回")
+                    .retryable(true)
+                    .details(json!({
+                        "committed": true,
+                        "revision_id": outcome.revision_id,
+                        "revision_number": outcome.revision_number,
+                        "speech_code": "storage",
+                        "reason": "committed_revision_unavailable",
+                    }))
+                    .with_commit(Some(commit))
+            })?;
+        let (preview_state, preview_error) =
+            settle_speech_preview(engines, workspace, outcome.revision_id, outcome.replayed, Some(&cancel)).await;
+        let commit = commit_json(
+            &outcome.request_id,
+            outcome.revision_id,
+            outcome.revision_number,
+            outcome.replayed,
+            &preview_state,
+            &preview_error,
+        );
+        let summary = format!(
+            "口播剪辑 · 第 {} 版 · {} 帧{}{}",
+            outcome.revision_number,
+            revision.frames,
+            if outcome.replayed { " · 重放原提交" } else { "" },
+            if outcome.seams_repaired { " · 接缝记录已修复" } else { "" },
+        );
+        if preview_state == "failed" {
+            return Err(ToolFailure::new(
+                "preview_failed",
+                format!("版本 {} 已提交，但预览生成失败", outcome.revision_id),
+            )
+            .retryable(true)
+            .details(json!({
+                "committed": true,
+                "revision_id": outcome.revision_id,
+                "revision_number": outcome.revision_number,
+                "replayed": outcome.replayed,
+                "preview_state": "failed",
+                "preview_error": preview_error,
+                "speech_code": "preview_failed",
+                "reason": "preview_failed",
+            }))
+            .with_commit(Some(commit)));
+        }
+        let result = json!({
+            "ok": true,
+            "kind": "speech_edit",
+            "schema": speech_ir::SPEECH_EDIT_SCHEMA_V1,
+            "request_id": outcome.request_id,
+            "project_id": outcome.project_id,
+            "snapshot_id": outcome.snapshot_id,
+            "parent_revision": outcome.parent_revision_id.to_string(),
+            "parent_revision_id": outcome.parent_revision_id,
+            "revision_id": outcome.revision_id,
+            "revision_number": outcome.revision_number,
+            "frames": revision.frames,
+            "rate": revision.rate,
+            "replayed": outcome.replayed,
+            "seams_repaired": outcome.seams_repaired,
+            "current_revision_id": outcome.current_revision_id,
+            "version_count": outcome.version_count,
+            "asset_map_digest": outcome.asset_map_digest,
+            "operations": outcome.operations,
+            "seam_records": outcome.seam_records,
+            "join_records": outcome.join_records,
+            "preview_state": preview_state,
+            "preview_error": preview_error,
+            "commit": commit,
+        });
+        if compact {
+            Ok(Outcome::plain(
+                summary,
+                format!(
+                    "speech_edit v{} frames={} revision_id={} revision_number={} request_id={} replayed={} seams={} joins={} preview_state={}",
+                    outcome.revision_number,
+                    revision.frames,
+                    outcome.revision_id,
+                    outcome.revision_number,
+                    outcome.request_id,
+                    outcome.replayed,
+                    outcome.seam_records.len(),
+                    outcome.join_records.len(),
+                    preview_state,
+                ),
+            ))
+        } else {
+            Ok(Outcome::text(summary, result))
+        }
+    }
+
+    async fn handle_speech_index_build(
+        input: &Value,
+        workspace: &Arc<Workspace>,
+        cancel: &CancellationToken,
+    ) -> Result<Outcome, ToolFailure> {
+        ensure_not_cancelled(Some(cancel))?;
+        let parsed: SpeechIndexBuildInput = parse_typed(input, "speech_index_build")?;
+        validate_expected_revision_value(&parsed.expected_revision, "expected_revision", true)?;
+        if let Some(snapshot_id) = &parsed.snapshot_id {
+            validate_snapshot_id(snapshot_id, "snapshot_id")?;
+        }
+        if let Some(language) = &parsed.language
+            && (language.trim().is_empty()
+                || language.len() > 64
+                || language.chars().any(char::is_control))
+        {
+            return Err(invalid_request("speech_index_build.language 无效"));
+        }
+        let snapshot = workspace.snapshot().await;
+        validate_optional_project_id(&snapshot, parsed.project_id.as_deref(), "project_id")?;
+        let resolved_revision_id = match &parsed.expected_revision {
+            Value::Null => {
+                if snapshot.revisions.is_empty() {
+                    return Err(ToolFailure::new(
+                        "revision_not_found",
+                        "当前项目还没有时间线版本，请先转写源素材并建立明确的初始版本",
+                    )
+                    .details(json!({
+                        "reason": "no_timeline",
+                        "speech_code": "revision_not_found",
+                        "available_versions": 0,
+                        "project_unchanged": true,
+                    })));
+                }
+                return Err(invalid_request_reason(
+                    "当前项目已有时间线；请显式提供固定版本号或 UUID 构建口播索引",
+                    "non_fixed_expected_revision",
+                ));
+            }
+            Value::String(raw) => match snapshot.resolve_revision_id(raw) {
+                Ok(id) => id,
+                Err(_) => {
+                    let reason = if snapshot.revisions.is_empty() {
+                        "no_timeline"
+                    } else {
+                        "revision_not_found"
+                    };
+                    return Err(ToolFailure::new(
+                        "revision_not_found",
+                        if reason == "no_timeline" {
+                            "当前项目还没有时间线版本，请先转写源素材并建立明确的初始版本"
+                        } else {
+                            "找不到指定的固定版本；请先读取项目当前版本"
+                        },
+                    )
+                    .details(json!({
+                        "reason": reason,
+                        "speech_code": "revision_not_found",
+                        "available_versions": snapshot.revisions.len(),
+                        "project_unchanged": true,
+                    })));
+                }
+            },
+            _ => return Err(invalid_request("expected_revision 参数无效")),
+        };
+        let revision = snapshot
+            .revision(resolved_revision_id)
+            .cloned()
+            .map_err(|_| ToolFailure::new("revision_not_found", "找不到指定的固定版本"))?;
+        if revision.clips.is_empty() {
+            return Err(ToolFailure::new(
+                "revision_not_found",
+                "当前版本没有主轨片段，不能建立口播索引；请先创建包含音频源素材的版本",
+            )
+            .details(json!({
+                "reason": "no_main_track_clips",
+                "speech_code": "invalid_snapshot",
+                "revision_id": resolved_revision_id,
+                "project_unchanged": true,
+            })));
+        }
+        let snapshot_id = parsed.snapshot_id.clone().unwrap_or_else(|| {
+            format!(
+                "idx-v{}-{}",
+                revision.number,
+                &crate::session::publish::sha256_hex(resolved_revision_id.as_bytes())[..8]
+            )
+        });
+        validate_snapshot_id(&snapshot_id, "snapshot_id")?;
+        let mut language = parsed.language.clone();
+        if language.is_none() {
+            let mut inferred: Option<Option<String>> = None;
+            let mut consistent = true;
+            let mut seen_assets = std::collections::BTreeSet::new();
+            for clip in &revision.clips {
+                if !seen_assets.insert(clip.asset_id) {
+                    continue;
+                }
+                let cache_path = workspace.asset_transcript_path(clip.asset_id);
+                let Ok(bytes) = std_fs::read(cache_path) else {
+                    continue;
+                };
+                let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+                    continue;
+                };
+                let entry_language = match value.get("key").and_then(|key| key.get("language")) {
+                    Some(Value::String(text)) => Some(text.clone()),
+                    Some(Value::Null) | None => None,
+                    Some(_) => {
+                        consistent = false;
+                        break;
+                    }
+                };
+                if let Some(previous) = &inferred {
+                    if previous != &entry_language {
+                        consistent = false;
+                        break;
+                    }
+                } else {
+                    inferred = Some(entry_language);
+                }
+            }
+            if consistent {
+                language = inferred.flatten();
+            }
+        }
+        let request = SpeechIndexBuildRequest {
+            snapshot_id: snapshot_id.clone(),
+            project_id: snapshot.id,
+            revision: resolved_revision_id.to_string(),
+            language,
+            policy: TranscribePolicy::local_only(),
+            backend: LocalBackendConfig::from_env(),
+        };
+        let built = natural::build_and_register_natural_index(workspace, request)
+            .await
+            .map_err(speech_error_to_failure)?;
+        ensure_not_cancelled(Some(cancel))?;
+        let record = speech_app::load_speech_index(workspace, &snapshot_id)
+            .map_err(speech_error_to_failure)?
+            .ok_or_else(|| {
+                ToolFailure::new("storage", "索引写入后无法重新读取")
+                    .retryable(true)
+                    .details(json!({"reason": "index_read_after_write_failed"}))
+            })?;
+        let (clips, sentences, words, degraded_sentences) = {
+            let mut sentences = 0usize;
+            let mut words = 0usize;
+            let mut degraded = 0usize;
+            for clip in &built.document.clips {
+                for sentence in &clip.sentences {
+                    sentences += 1;
+                    if sentence.degraded {
+                        degraded += 1;
+                    }
+                    words += sentence.words.len();
+                }
+            }
+            (built.document.clips.len(), sentences, words, degraded)
+        };
+        let summary = format!(
+            "口播索引 {} 已建立 · 版本 {} · {} 恢复候选",
+            snapshot_id,
+            revision.number,
+            built.restore_candidates.candidates.len()
+        );
+        let result = json!({
+            "snapshot_id": built.document.snapshot_id,
+            "project_id": built.document.project_id,
+            "revision_id": resolved_revision_id,
+            "revision_number": revision.number,
+            "revision_frames": record.binding.as_ref().map(|binding| binding.revision_frames),
+            "rate": record.timing.rate,
+            "binding_fingerprint": built.binding.fingerprint,
+            "asset_map_digest": built.binding.asset_map_digest,
+            "clips": clips,
+            "sentences": sentences,
+            "words": words,
+            "degraded_sentences": degraded_sentences,
+            "gap_count": built.document.gaps.len(),
+            "joins": joins_summary(&built),
+            "restore_candidate_count": built.restore_candidates.candidates.len(),
+            "restore_candidates_verified": built.restore_candidates.committed_record_verified,
+        });
+        if parsed.compact {
+            Ok(Outcome::plain(
+                summary,
+                format!(
+                    "index={} revision_id={} version={} clips={} sentences={} words={} gaps={} restore_candidates={} binding={}",
+                    built.document.snapshot_id,
+                    resolved_revision_id,
+                    revision.number,
+                    clips,
+                    sentences,
+                    words,
+                    built.document.gaps.len(),
+                    built.restore_candidates.candidates.len(),
+                    built.binding.fingerprint,
+                ),
+            ))
+        } else {
+            Ok(Outcome::text(summary, result))
+        }
+    }
+
+    fn joins_summary(built: &speech_index::BuiltSpeechIndex) -> Value {
+        Value::Array(
+            built
+                .snapshot
+                .joins
+                .iter()
+                .map(|join| {
+                    json!({
+                        "id": join.id,
+                        "left_source": join.left_source,
+                        "right_source": join.right_source,
+                        "breath_available": join.breath_available,
+                        "state": join.state,
+                        "locked": join.locked,
+                        "protected": join.protected,
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    fn joins_from_record(record: &speech_app::SpeechIndexRecord) -> Value {
+        Value::Array(
+            record
+                .snapshot
+                .joins
+                .iter()
+                .map(|join| {
+                    let timing = record.timing.joins.iter().find(|item| item.id == join.id);
+                    json!({
+                        "id": join.id,
+                        "left_source": join.left_source,
+                        "right_source": join.right_source,
+                        "breath_available": join.breath_available,
+                        "state": join.state,
+                        "locked": join.locked,
+                        "protected": join.protected,
+                        "timeline_frame": timing.map(|item| item.timeline_frame),
+                        "left_source_frame": timing.map(|item| item.left_source_frame),
+                        "right_source_frame": timing.map(|item| item.right_source_frame),
+                        "recoverable_source_range": timing.map(|item| {
+                            SpeechFrameRange::new(
+                                item.recoverable_source_start_frame,
+                                item.recoverable_source_end_frame,
+                            )
+                        }),
+                    })
+                })
+                .collect(),
+        )
+    }
+
+    async fn handle_speech_index(
+        input: &Value,
+        workspace: &Arc<Workspace>,
+        cancel: &CancellationToken,
+    ) -> Result<Outcome, ToolFailure> {
+        ensure_not_cancelled(Some(cancel))?;
+        let parsed: SpeechIndexInput = parse_typed(input, "speech_index")?;
+        validate_snapshot_id(&parsed.index_snapshot, "index_snapshot")?;
+        if parsed.limit == 0 || parsed.limit > MAX_SPEECH_INDEX_PAGE_LIMIT {
+            return Err(invalid_request_reason(
+                format!("speech_index.limit 需在 1..={MAX_SPEECH_INDEX_PAGE_LIMIT} 之间"),
+                "invalid_page_limit",
+            ));
+        }
+        if let Some(clip_id) = &parsed.clip_id
+            && !is_safe_identifier(clip_id, speech_app::MAX_SPEECH_IDENTIFIER_LEN)
+        {
+            return Err(invalid_request("speech_index.clip_id 无效"));
+        }
+        let snapshot = workspace.snapshot().await;
+        let record = speech_app::load_speech_index(workspace, &parsed.index_snapshot)
+            .map_err(speech_error_to_failure)?
+            .ok_or_else(|| {
+                ToolFailure::new("unknown_snapshot", "找不到指定的口播索引快照").details(json!({
+                    "reason": "unknown_snapshot",
+                    "speech_code": "unknown_snapshot",
+                    "snapshot_id": parsed.index_snapshot,
+                }))
+            })?;
+        let request = SpeechIndexPageRequest {
+            offset: parsed.offset,
+            limit: parsed.limit,
+            clip_id: parsed.clip_id.clone(),
+        };
+        let page = speech_index::read_speech_index_page(workspace, &parsed.index_snapshot, &request)
+            .map_err(speech_error_to_failure)?;
+        let freshness = match speech_index::validate_speech_index_freshness(
+            workspace,
+            &snapshot,
+            &record,
+        ) {
+            Ok(freshness) => json!({
+                "fresh": freshness.fresh,
+                "state": freshness.state,
+                "checked_transcripts": freshness.checked_transcripts,
+                "binding_fingerprint": freshness.binding_fingerprint,
+            }),
+            Err(error)
+                if matches!(
+                    error.code,
+                    SpeechApplicationErrorCode::StaleSnapshot
+                        | SpeechApplicationErrorCode::StaleRevision
+                ) =>
+            {
+                json!({
+                    "fresh": false,
+                    "state": "stale",
+                    "code": error.code.as_str(),
+                    "reason": error.context.get("reason").cloned().unwrap_or(Value::Null),
+                    "message": speech_error_message(error.code, error.context.get("reason").and_then(Value::as_str)),
+                })
+            }
+            Err(error) => return Err(speech_error_to_failure(error)),
+        };
+        let restore_candidates = speech_index::collect_restore_candidates(
+            workspace,
+            &snapshot,
+            record.resolved_revision_id,
+        )
+        .map_err(speech_error_to_failure)?;
+        let revision_number = snapshot
+            .revision(record.resolved_revision_id)
+            .ok()
+            .map(|revision| revision.number);
+        let mut result = serde_json::to_value(&page)
+            .map_err(|_| ToolFailure::new("storage", "无法序列化索引分页"))?;
+        if let Some(object) = result.as_object_mut() {
+            object.insert("revision_number".into(), json!(revision_number));
+            object.insert("freshness".into(), freshness.clone());
+            object.insert("joins".into(), joins_from_record(&record));
+            object.insert(
+                "restore_candidates".into(),
+                serde_json::to_value(&restore_candidates.candidates).unwrap_or_else(|_| json!([])),
+            );
+            object.insert(
+                "restore_candidates_verified".into(),
+                json!(restore_candidates.committed_record_verified),
+            );
+        }
+        let summary = format!(
+            "口播索引 {} · 第 {} 句起 {} 句（共 {} 句 / {} 词 / {} 缺口）",
+            parsed.index_snapshot,
+            page.offset,
+            page.sentences.len(),
+            page.total_sentences,
+            page.total_words,
+            page.total_gaps,
+        );
+        ensure_not_cancelled(Some(cancel))?;
+        if parsed.compact {
+            let mut text = format!(
+                "index={} total_sentences={} total_words={} total_gaps={} next_offset={:?} fresh={}\n",
+                parsed.index_snapshot,
+                page.total_sentences,
+                page.total_words,
+                page.total_gaps,
+                page.next_offset,
+                freshness["fresh"],
+            );
+            for sentence in &page.sentences {
+                let _ = writeln!(
+                    text,
+                    "s{} clip={} sentence={} words={}..{} display={} degraded={}",
+                    sentence.ordinal,
+                    sentence.clip_id,
+                    sentence.sentence_id,
+                    sentence.first_word_id.as_deref().unwrap_or("-"),
+                    sentence.last_word_id.as_deref().unwrap_or("-"),
+                    sentence.display_excerpt,
+                    sentence.degraded,
+                );
+                if !sentence.words.is_empty() {
+                    let words: Vec<String> = sentence
+                        .words
+                        .iter()
+                        .map(|word| format!("{}:{}", word.word_id, word.text))
+                        .collect();
+                    let _ = writeln!(text, "  words {}", words.join(" "));
+                }
+            }
+            for join in record.snapshot.joins.iter() {
+                let _ = writeln!(
+                    text,
+                    "join={} breath={} locked={} protected={}",
+                    join.id, join.breath_available, join.locked, join.protected
+                );
+            }
+            Ok(Outcome::plain(summary, text.trim_end().to_owned()))
+        } else {
+            Ok(Outcome::text(summary, result))
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct AnalyzeOptions {
+        mode: SpeechRhythmMode,
+        audio_windows: Option<Vec<WindowedTranscriptInput>>,
+        recording_demo_ranges: Vec<SpeechRecordingDemoRange>,
+        protected_ranges: Vec<SpeechProtectedRange>,
+        speaker_profiles: Option<Vec<SpeechSpeakerProfile>>,
+        pause_contexts: Vec<SpeechPauseContext>,
+        policy: SpeechRhythmPolicy,
+    }
+
+    fn parse_analyze_options(input: &SpeechAnalyzeInput) -> Result<AnalyzeOptions, ToolFailure> {
+        let mode = match input.mode.as_deref() {
+            None | Some("natural") => SpeechRhythmMode::Natural,
+            Some("tight") => SpeechRhythmMode::Tight,
+            Some("preserve_original") => SpeechRhythmMode::PreserveOriginal,
+            _ => {
+                return Err(invalid_request_reason(
+                    "speech_analyze.mode 仅支持 natural/tight/preserve_original",
+                    "invalid_analyze_mode",
+                ))
+            }
+        };
+        let audio_windows = match input.audio_windows.as_ref() {
+            None => None,
+            Some(value @ Value::Array(_)) => Some(
+                serde_json::from_value::<Vec<WindowedTranscriptInput>>(value.clone())
+                    .map_err(|_| invalid_request("speech_analyze.audio_windows 无效"))?,
+            ),
+            Some(_) => return Err(invalid_request("speech_analyze.audio_windows 必须是数组")),
+        };
+        let recording_demo_ranges = parse_nested::<Vec<SpeechRecordingDemoRange>>(
+            input.recording_demo_ranges.as_ref(),
+            "speech_analyze",
+        )?
+        .unwrap_or_default();
+        let protected_ranges = parse_nested::<Vec<SpeechProtectedRange>>(
+            input.protected_ranges.as_ref(),
+            "speech_analyze",
+        )?
+        .unwrap_or_default();
+        let speaker_profiles = parse_nested::<Vec<SpeechSpeakerProfile>>(
+            input.speaker_profiles.as_ref(),
+            "speech_analyze",
+        )?;
+        let pause_contexts = parse_nested::<Vec<SpeechPauseContext>>(
+            input.pause_contexts.as_ref(),
+            "speech_analyze",
+        )?
+        .unwrap_or_default();
+        let policy = parse_nested::<SpeechRhythmPolicy>(input.policy.as_ref(), "speech_analyze")?
+            .unwrap_or_default();
+        Ok(AnalyzeOptions {
+            mode,
+            audio_windows,
+            recording_demo_ranges,
+            protected_ranges,
+            speaker_profiles,
+            pause_contexts,
+            policy,
+        })
+    }
+
+    fn frames_to_ms_checked(frames: i64, rate: Rate) -> Option<u32> {
+        if frames <= 0 || rate.num == 0 || rate.den == 0 {
+            return None;
+        }
+        let value = (i128::from(frames) * 1000 * i128::from(rate.den)
+            + i128::from(rate.num) / 2)
+            / i128::from(rate.num);
+        u32::try_from(value).ok()
+    }
+
+    fn clip_span_to_window(window: SourceSpan, span: SourceSpan) -> Option<SourceSpan> {
+        let start = window.start_ms.max(span.start_ms);
+        let end = window.end_ms.min(span.end_ms);
+        (start < end).then(|| SourceSpan::new(start, end))
+    }
+
+    fn public_analysis_error(
+        reason: &'static str,
+        code: SpeechApplicationErrorCode,
+        message: &'static str,
+    ) -> ToolFailure {
+        ToolFailure::new(code.as_str(), message).details(json!({
+            "reason": reason,
+            "speech_code": code.as_str(),
+            "project_unchanged": true,
+        }))
+    }
+
+    async fn build_auto_audio_windows(
+        engines: &Engines,
+        workspace: &Arc<Workspace>,
+        project: &Project,
+        record: &speech_app::SpeechIndexRecord,
+    ) -> Result<Vec<WindowedTranscriptInput>, ToolFailure> {
+        let binding = record.binding.as_ref().ok_or_else(|| {
+            public_analysis_error(
+                "unbound_legacy_snapshot",
+                SpeechApplicationErrorCode::StaleSnapshot,
+                "自动音频窗口只支持已绑定可信转写的 schema 2 索引快照",
+            )
+        })?;
+        if binding.transcripts.is_empty() {
+            return Err(public_analysis_error(
+                "missing_transcript_binding",
+                SpeechApplicationErrorCode::InvalidSnapshot,
+                "索引快照没有可用的源转写绑定",
+            ));
+        }
+        let mut outputs = Vec::with_capacity(binding.transcripts.len());
+        for entry in &binding.transcripts {
+            let asset = project.asset(entry.asset_id).map_err(|_| {
+                public_analysis_error(
+                    "asset_not_found",
+                    SpeechApplicationErrorCode::AssetMappingInvalid,
+                    "索引绑定的源素材不在当前项目中",
+                )
+            })?;
+            if !asset.has_audio {
+                return Err(public_analysis_error(
+                    "asset_without_audio",
+                    SpeechApplicationErrorCode::InvalidSnapshot,
+                    "源素材没有音频轨，无法转写或建立口播索引",
+                ));
+            }
+            let duration_ms = frames_to_ms_checked(asset.frames, entry.rate).ok_or_else(|| {
+                public_analysis_error(
+                    "invalid_duration",
+                    SpeechApplicationErrorCode::InvalidTiming,
+                    "无法根据素材帧数和帧率计算音频时长",
+                )
+            })?;
+            if duration_ms == 0 || duration_ms > MAX_AUDIO_WINDOW_MS {
+                return Err(public_analysis_error(
+                    "audio_analysis_duration_unsupported",
+                    SpeechApplicationErrorCode::InvalidRequest,
+                    "自动音频证据当前仅支持最长 600 秒素材；更长时间线请显式提供 audio_windows",
+                ));
+            }
+            let transcript = crate::transcribe::load_verified_transcript(
+                &workspace.asset_transcript_path(asset.id),
+                &entry.cache_key,
+            )
+            .await
+            .map_err(|error| {
+                ToolFailure::new(
+                    SpeechApplicationErrorCode::InvalidSnapshot.as_str(),
+                    "没有可用的可信源转写，请先对源素材执行本地转写",
+                )
+                .details(json!({
+                    "reason": error.code.as_str(),
+                    "speech_code": "invalid_snapshot",
+                    "cache_code": error.code.as_str(),
+                    "asset_id": asset.id,
+                    "project_unchanged": true,
+                }))
+            })?;
+            let analysis = crate::audio::analyze(
+                engines,
+                &workspace.source_path(asset),
+                0,
+                duration_ms,
+            )
+            .await
+            .map_err(|_| {
+                public_analysis_error(
+                    "audio_analysis_failed",
+                    SpeechApplicationErrorCode::InvalidSnapshot,
+                    "无法分析源素材音频（素材可能无音轨或无法解码）",
+                )
+            })?;
+            let plan = plan_windows(&WindowPlanRequest {
+                duration_ms,
+                window_ms: AUTO_WINDOW_MS.min(duration_ms),
+                overlap_ms: AUTO_WINDOW_OVERLAP_MS
+                    .min(AUTO_WINDOW_MS.min(duration_ms).saturating_sub(1)),
+            })
+            .map_err(|_| {
+                public_analysis_error(
+                    "audio_window_plan_failed",
+                    SpeechApplicationErrorCode::InvalidRequest,
+                    "无法规划音频证据窗口",
+                )
+            })?;
+            let mut windows = Vec::with_capacity(plan.windows.len());
+            for planned in &plan.windows {
+                let mut window = AnalysisWindow {
+                    window_id: planned.window_id.clone(),
+                    span: planned.span,
+                    engine: Some(transcript.engine.clone()),
+                    model: Some(entry.model_version.clone()),
+                    language: transcript
+                        .language
+                        .clone()
+                        .or_else(|| entry.language.clone()),
+                    words: Vec::new(),
+                    segments: Vec::new(),
+                    events: Vec::new(),
+                };
+                for segment in &transcript.segments {
+                    let segment_span = SourceSpan::new(segment.start_ms, segment.end_ms);
+                    if let Some(clipped) = clip_span_to_window(planned.span, segment_span) {
+                        if !segment.text.trim().is_empty()
+                            && segment.text.chars().count() <= 256
+                            && !segment.text.chars().any(char::is_control)
+                        {
+                            window.segments.push(crate::audio::windows::WindowSegment {
+                                text: segment.text.clone(),
+                                span: clipped,
+                                confidence: None,
+                            });
+                        }
+                    }
+                    for word in &segment.words {
+                        let word_span = SourceSpan::new(word.start_ms, word.end_ms);
+                        let Some(clipped) = clip_span_to_window(planned.span, word_span) else {
+                            continue;
+                        };
+                        if word.word.trim().is_empty()
+                            || word.word.chars().count() > 256
+                            || word.word.chars().any(char::is_control)
+                        {
+                            continue;
+                        }
+                        window.words.push(WindowWord {
+                            text: word.word.clone(),
+                            span: clipped,
+                            confidence: None,
+                        });
                     }
                 }
-            }
-            quiet_frames.sort_unstable();
-            let mut cursor = 0;
-            for (qs, qe) in quiet_frames {
-                if cursor < qs {
-                    payload.operations.push(Operation::Append {
-                        asset_id: alias.clone(),
-                        in_frame: cursor,
-                        out_frame: qs,
-                        scale: 1.0,
-                        focus_x: 50,
-                        focus_y: 50,
-                        speed: 1.0,
-                        gain_db: 0.0,
-                        transition_in: None,
-                    });
+                for &(start_ms, end_ms) in &analysis.quiet_ms {
+                    let span = SourceSpan::new(start_ms, end_ms);
+                    if let Some(clipped) = clip_span_to_window(planned.span, span) {
+                        window.events.push(crate::audio::windows::WindowEvent {
+                            kind: EventKind::Quiet,
+                            span: clipped,
+                            confidence: Some(LOCAL_ACOUSTIC_PAUSE_CONFIDENCE),
+                        });
+                    }
                 }
-                cursor = cursor.max(qe);
+                windows.push(window);
             }
-            if cursor < asset.frames {
-                payload.operations.push(Operation::Append {
-                    asset_id: alias,
-                    in_frame: cursor,
-                    out_frame: asset.frames,
-                    scale: 1.0,
-                    focus_x: 50,
-                    focus_y: 50,
-                    speed: 1.0,
-                    gain_db: 0.0,
-                    transition_in: None,
-                });
-            }
+            outputs.push(WindowedTranscriptInput {
+                schema_version: AUDIO_WINDOWS_SCHEMA_VERSION,
+                source_id: entry.source_id.clone(),
+                duration_ms,
+                windows,
+            });
+        }
+        Ok(outputs)
+    }
+
+    fn default_speaker_profile(
+        record: &speech_app::SpeechIndexRecord,
+        project: &Project,
+    ) -> SpeechSpeakerProfile {
+        let rate = record
+            .timing
+            .rate
+            .or(project.rate)
+            .unwrap_or(Rate { num: 25, den: 1 });
+        let fps = rate.native_fps().max(1.0);
+        let median = ((0.48 * fps).round() as i64).max(1);
+        let p90 = ((0.80 * fps).round() as i64).max(median);
+        let min_breath = ((0.20 * fps).round() as i64).max(1).min(p90);
+        let sentence_ids: Vec<String> = record
+            .snapshot
+            .clips
+            .iter()
+            .flat_map(|clip| clip.sentences.iter().map(|sentence| sentence.id.clone()))
+            .collect();
+        SpeechSpeakerProfile {
+            speaker_id: "speaker-default".into(),
+            sentence_ids,
+            median_pause_frames: median,
+            p90_pause_frames: p90,
+            min_breath_frames: Some(min_breath),
+            natural_keep_ratio: None,
+            tight_keep_ratio: None,
+            preserve_keep_ratio: None,
+            confidence: Some(0.98),
         }
     }
-    Ok(())
-}
 
-/// Diff-aware visual proof sampler: focuses on newly added or modified cut transitions,
-/// modified multi-track overlays, and evenly spread modified captions across the entire timeline.
-fn collect_proof_frames(prev: Option<&Revision>, revision: &Revision, mode: ProofMode) -> Vec<i64> {
-    if revision.frames <= 0 || mode == ProofMode::None {
-        return Vec::new();
+    fn analysis_record_result(record: &NaturalAnalysisRecord, replayed: bool) -> Value {
+        let word_total = record.adopted_word_candidates.len();
+        let pause_total = record.adopted_pause_candidates.len();
+        let gap_total = record.evidence_gaps.len();
+        let word_candidates: Vec<Value> = record
+            .adopted_word_candidates
+            .iter()
+            .take(MAX_INLINE_ADOPTED_CANDIDATES)
+            .filter_map(|item| serde_json::to_value(item).ok())
+            .collect();
+        let pause_candidates: Vec<Value> = record
+            .adopted_pause_candidates
+            .iter()
+            .take(MAX_INLINE_ADOPTED_CANDIDATES)
+            .filter_map(|item| serde_json::to_value(item).ok())
+            .collect();
+        let gaps: Vec<Value> = record
+            .evidence_gaps
+            .iter()
+            .take(MAX_INLINE_EVIDENCE_GAPS)
+            .filter_map(|gap| serde_json::to_value(gap).ok())
+            .collect();
+        let truncated = word_total > MAX_INLINE_ADOPTED_CANDIDATES
+            || pause_total > MAX_INLINE_ADOPTED_CANDIDATES
+            || gap_total > MAX_INLINE_EVIDENCE_GAPS;
+        json!({
+            "analysis_id": record.analysis_id,
+            "replayed": replayed,
+            "project_id": record.project_id,
+            "revision_id": record.revision_id,
+            "snapshot_id": record.snapshot_id,
+            "binding_fingerprint": record.binding_fingerprint,
+            "protection_fingerprint": record.protection_fingerprint,
+            "audio_evidence_digest": record.audio_evidence_digest,
+            "mode": record.mode,
+            "planning_only": record.planning_only,
+            "counts": {
+                "candidates": record.candidate_report.candidates.len(),
+                "adopted_word_candidates": word_total,
+                "adopted_pause_candidates": pause_total,
+                "evidence_gaps": gap_total,
+                "audio_sources": record.audio_sources.len(),
+            },
+            "audio_sources": record.audio_sources,
+            "candidate_summary": record.candidate_report.summary,
+            "adopted_word_candidates": word_candidates,
+            "adopted_pause_candidates": pause_candidates,
+            "evidence_gaps": gaps,
+            "evidence_gaps_truncated": gap_total > MAX_INLINE_EVIDENCE_GAPS,
+            "truncated": truncated,
+            "record_checksum": record.checksum,
+        })
     }
-    let last = revision.frames - 1;
-    if mode == ProofMode::Overview {
-        let count = 8usize.min(revision.frames as usize);
-        let mut frames: Vec<i64> = if count == 1 {
-            vec![0]
-        } else {
-            (0..count).map(|i| (i as i64 * last) / (count as i64 - 1)).collect()
+
+    fn compact_analysis_summary(record: &NaturalAnalysisRecord, replayed: bool) -> String {
+        let mut text = format!(
+            "analysis={} replayed={} mode={} planning_only={} revision={} snapshot={}\nwords={} pauses={} gaps={} candidates={}\n",
+            record.analysis_id,
+            replayed,
+            record.mode.as_str(),
+            record.planning_only,
+            record.revision_id,
+            record.snapshot_id,
+            record.adopted_word_candidates.len(),
+            record.adopted_pause_candidates.len(),
+            record.evidence_gaps.len(),
+            record.candidate_report.candidates.len(),
+        );
+        for candidate in record.adopted_word_candidates.iter().take(8) {
+            let _ = writeln!(
+                text,
+                "word candidate={} clip={} words={}..{} source={:?} timeline={:?} conf={:.2}",
+                candidate.candidate_id,
+                candidate.clip_id,
+                candidate.first_word_id,
+                candidate.last_word_id,
+                candidate.source_range,
+                candidate.timeline_range,
+                candidate.confidence.score,
+            );
+        }
+        for candidate in record.adopted_pause_candidates.iter().take(8) {
+            let _ = writeln!(
+                text,
+                "pause candidate={} clip={} pause={} removed_source={:?} removed_timeline={:?} conf={:.2}",
+                candidate.candidate_id,
+                candidate.clip_id,
+                candidate.pause_id,
+                candidate.removed_source_range,
+                candidate.removed_timeline_range,
+                candidate.confidence.score,
+            );
+        }
+        for gap in record.evidence_gaps.iter().take(4) {
+            let _ = writeln!(
+                text,
+                "gap reason={:?} clip={:?} pause={:?} detail={}",
+                gap.reason, gap.clip_id, gap.pause_id, gap.detail
+            );
+        }
+        text
+    }
+
+    async fn handle_speech_analyze(
+        input: &Value,
+        engines: &Engines,
+        workspace: &Arc<Workspace>,
+        cancel: &CancellationToken,
+    ) -> Result<Outcome, ToolFailure> {
+        ensure_not_cancelled(Some(cancel))?;
+        let parsed: SpeechAnalyzeInput = parse_typed(input, "speech_analyze")?;
+        validate_fixed_revision_string(&parsed.expected_revision, "expected_revision")?;
+        validate_snapshot_id(&parsed.index_snapshot, "index_snapshot")?;
+        let options = parse_analyze_options(&parsed)?;
+        let snapshot = workspace.snapshot().await;
+        validate_optional_project_id(&snapshot, parsed.project_id.as_deref(), "project_id")?;
+        if snapshot.revisions.is_empty() {
+            return Err(ToolFailure::new(
+                "revision_not_found",
+                "当前项目还没有时间线版本，请先转写源素材并建立明确的初始版本",
+            )
+            .details(json!({
+                "reason": "no_timeline",
+                "speech_code": "revision_not_found",
+                "available_versions": 0,
+                "project_unchanged": true,
+            })));
+        }
+        let record = speech_app::load_speech_index(workspace, &parsed.index_snapshot)
+            .map_err(speech_error_to_failure)?
+            .ok_or_else(|| {
+                ToolFailure::new("unknown_snapshot", "找不到指定的口播索引快照").details(json!({
+                    "reason": "unknown_snapshot",
+                    "speech_code": "unknown_snapshot",
+                    "snapshot_id": parsed.index_snapshot,
+                }))
+            })?;
+        let resolved_revision_id =
+            resolve_fixed_revision(&snapshot, &parsed.expected_revision, "expected_revision")?;
+        let audio_windows = match options.audio_windows {
+            Some(explicit) => explicit,
+            None if parsed.auto_audio => {
+                build_auto_audio_windows(engines, workspace, &snapshot, &record).await?
+            }
+            None => Vec::new(),
         };
-        frames.sort_unstable();
-        frames.dedup();
-        return frames;
-    }
-
-    let mut picks = Vec::new();
-    let mut push = |f: i64| {
-        let clamped = f.clamp(0, last);
-        if !picks.contains(&clamped) && picks.len() < 8 {
-            picks.push(clamped);
+        let speaker_profiles = match options.speaker_profiles {
+            Some(profiles) => profiles,
+            None => vec![default_speaker_profile(&record, &snapshot)],
+        };
+        ensure_not_cancelled(Some(cancel))?;
+        let request = NaturalAnalysisRequest {
+            project_id: snapshot.id,
+            expected_revision: resolved_revision_id.to_string(),
+            index_snapshot: parsed.index_snapshot.clone(),
+            mode: options.mode,
+            audio_windows,
+            recording_demo_ranges: options.recording_demo_ranges,
+            protected_ranges: options.protected_ranges,
+            speaker_profiles,
+            pause_contexts: options.pause_contexts,
+            policy: options.policy,
+        };
+        let outcome = natural::analyze_natural_speech(workspace, request)
+            .await
+            .map_err(speech_error_to_failure)?;
+        ensure_not_cancelled(Some(cancel))?;
+        let summary = format!(
+            "自然模式分析 {} · 词候选 {} · 停顿候选 {} · 缺口 {}{}",
+            outcome.analysis_id,
+            outcome.record.adopted_word_candidates.len(),
+            outcome.record.adopted_pause_candidates.len(),
+            outcome.record.evidence_gaps.len(),
+            if outcome.replayed { " · 重放" } else { "" },
+        );
+        if parsed.compact {
+            Ok(Outcome::plain(
+                summary,
+                compact_analysis_summary(&outcome.record, outcome.replayed),
+            ))
+        } else {
+            Ok(Outcome::text(
+                summary,
+                analysis_record_result(&outcome.record, outcome.replayed),
+            ))
         }
-    };
-
-    push(revision.focus_frame);
-    if revision.focus_frame > 0 {
-        push(revision.focus_frame - 1);
     }
 
-    // Check changed/new cut points across ALL spine clips (not just the first 2!).
-    let prev_cuts: HashSet<(Uuid, i64)> = prev
-        .map(|p| p.clips.iter().skip(1).map(|c| (c.asset_id, c.in_frame)).collect())
-        .unwrap_or_default();
-    let changed_cuts: Vec<i64> = revision
-        .clips
-        .iter()
-        .skip(1)
-        .filter(|c| !prev_cuts.contains(&(c.asset_id, c.in_frame)))
-        .map(|c| c.start_frame)
-        .collect();
-    for cut_f in spread_sample(&changed_cuts, 3) {
-        if cut_f > 0 {
-            push(cut_f - 1);
+    async fn handle_speech_candidates(
+        input: &Value,
+        workspace: &Arc<Workspace>,
+        cancel: &CancellationToken,
+    ) -> Result<Outcome, ToolFailure> {
+        ensure_not_cancelled(Some(cancel))?;
+        let parsed: SpeechCandidatesInput = parse_typed(input, "speech_candidates")?;
+        validate_snapshot_id(&parsed.index_snapshot, "index_snapshot")?;
+        if let Some(analysis_id) = &parsed.analysis_id {
+            validate_snapshot_id(analysis_id, "analysis_id")?;
         }
-        push(cut_f);
+        if let Some(kind) = &parsed.kind
+            && !matches!(kind.as_str(), "word" | "pause" | "all")
+        {
+            return Err(invalid_request_reason(
+                "speech_candidates.kind 仅支持 word/pause/all",
+                "invalid_candidate_kind",
+            ));
+        }
+        if parsed.limit == 0 || parsed.limit > MAX_SPEECH_CANDIDATE_PAGE_LIMIT {
+            return Err(invalid_request_reason(
+                format!("speech_candidates.limit 需在 1..={MAX_SPEECH_CANDIDATE_PAGE_LIMIT} 之间"),
+                "invalid_page_limit",
+            ));
+        }
+        let snapshot = workspace.snapshot().await;
+        validate_optional_project_id(&snapshot, parsed.project_id.as_deref(), "project_id")?;
+        let record = speech_app::load_speech_index(workspace, &parsed.index_snapshot)
+            .map_err(speech_error_to_failure)?
+            .ok_or_else(|| {
+                ToolFailure::new("unknown_snapshot", "找不到指定的口播索引快照").details(json!({
+                    "reason": "unknown_snapshot",
+                    "speech_code": "unknown_snapshot",
+                    "snapshot_id": parsed.index_snapshot,
+                }))
+            })?;
+        let analyses = natural::list_natural_analyses(workspace)
+            .map_err(speech_error_to_failure)?;
+        let mut selected = Vec::new();
+        let mut found_analysis = parsed.analysis_id.is_none();
+        let kind_filter = parsed.kind.as_deref().unwrap_or("all");
+        for analysis in &analyses {
+            if analysis.snapshot_id != parsed.index_snapshot {
+                continue;
+            }
+            if let Some(analysis_id) = &parsed.analysis_id {
+                if &analysis.analysis_id != analysis_id {
+                    continue;
+                }
+                found_analysis = true;
+            }
+            if matches!(kind_filter, "word" | "all") {
+                for candidate in &analysis.adopted_word_candidates {
+                    selected.push((
+                        format!("{}:{}", candidate.candidate_id, analysis.analysis_id),
+                        json!({
+                            "analysis_id": analysis.analysis_id,
+                            "kind": "word",
+                            "candidate": candidate,
+                        }),
+                    ));
+                }
+            }
+            if matches!(kind_filter, "pause" | "all") {
+                for candidate in &analysis.adopted_pause_candidates {
+                    selected.push((
+                        format!("{}:{}", candidate.candidate_id, analysis.analysis_id),
+                        json!({
+                            "analysis_id": analysis.analysis_id,
+                            "kind": "pause",
+                            "candidate": candidate,
+                        }),
+                    ));
+                }
+            }
+        }
+        if !found_analysis {
+            return Err(invalid_request_reason(
+                "找不到指定的自然模式分析记录",
+                "analysis_not_found",
+            )
+            .details(json!({
+                "reason": "analysis_not_found",
+                "speech_code": "invalid_request",
+                "analysis_id": parsed.analysis_id,
+            })));
+        }
+        selected.sort_by(|left, right| left.0.cmp(&right.0));
+        let total = selected.len();
+        let start = parsed.offset.min(total);
+        let end = start.saturating_add(parsed.limit).min(total);
+        let items: Vec<Value> = selected[start..end].iter().map(|(_, value)| value.clone()).collect();
+        let next_offset = (end < total).then_some(end);
+        let summary = format!(
+            "自然模式候选 {} 项 · 返回 {} 项",
+            total,
+            end.saturating_sub(start)
+        );
+        ensure_not_cancelled(Some(cancel))?;
+        if parsed.compact {
+            let mut text = format!(
+                "candidates index={} total={} offset={} returned={} next={:?}\n",
+                parsed.index_snapshot,
+                total,
+                start,
+                items.len(),
+                next_offset
+            );
+            for item in &items {
+                let candidate_id = item["candidate"]["candidate_id"].as_str().unwrap_or("-");
+                let clip = item["candidate"]["clip_id"].as_str().unwrap_or("-");
+                let kind = item["kind"].as_str().unwrap_or("-");
+                let _ = writeln!(
+                    text,
+                    "{} candidate={} clip={} analysis={}",
+                    kind, candidate_id, clip, item["analysis_id"]
+                );
+            }
+            Ok(Outcome::plain(summary, text.trim_end().to_owned()))
+        } else {
+            Ok(Outcome::text(
+                summary,
+                json!({
+                    "index_snapshot": parsed.index_snapshot,
+                    "project_id": record.project_id,
+                    "revision_id": record.resolved_revision_id,
+                    "offset": start,
+                    "limit": parsed.limit,
+                    "total": total,
+                    "returned": items.len(),
+                    "next_offset": next_offset,
+                    "items": items,
+                }),
+            ))
+        }
     }
 
-    // Check changed/new multi-track overlays across ALL tracks.
-    let changed_ovs: Vec<i64> = revision
-        .overlays
-        .iter()
-        .filter(|ov| prev.is_none_or(|p| !p.overlays.contains(ov)))
-        .map(|ov| (ov.start_frame + ov.end_frame) / 2)
-        .collect();
-    for f in spread_sample(&changed_ovs, 2) {
-        push(f);
+    async fn handle_apply_pause_candidate(
+        input: &Value,
+        engines: &Engines,
+        workspace: &Arc<Workspace>,
+        cancel: &CancellationToken,
+        outer_compact: bool,
+    ) -> Result<Outcome, ToolFailure> {
+        ensure_not_cancelled(Some(cancel))?;
+        let parsed: ApplyPauseCandidateInput = parse_typed(input, "apply_pause_candidate")?;
+        Uuid::parse_str(&parsed.project_id).map_err(|_| {
+            invalid_request_reason("project_id 需要有效的 UUID", "invalid_project_uuid")
+        })?;
+        validate_fixed_revision_string(&parsed.expected_revision, "expected_revision")?;
+        validate_snapshot_id(&parsed.index_snapshot, "index_snapshot")?;
+        session::validate_request_id(&parsed.request_id).map_err(|_| {
+            invalid_request_reason("apply_pause_candidate.request_id 无效", "invalid_request_id")
+        })?;
+        validate_snapshot_id(&parsed.candidate_id, "candidate_id")?;
+        let snapshot = workspace.snapshot().await;
+        validate_required_project_id(&snapshot, &parsed.project_id, "project_id")?;
+        let parent_id =
+            resolve_fixed_revision(&snapshot, &parsed.expected_revision, "expected_revision")?;
+        let request = natural::PauseCandidateApplyRequest {
+            project_id: snapshot.id,
+            expected_revision: parent_id.to_string(),
+            index_snapshot: parsed.index_snapshot,
+            request_id: parsed.request_id.clone(),
+            candidate_id: parsed.candidate_id,
+        };
+        let request_id = request.request_id.clone();
+        ensure_not_cancelled(Some(cancel))?;
+        let outcome = match await_speech_commit(
+            natural::apply_pause_candidate(workspace, request),
+            workspace,
+            &request_id,
+            cancel,
+        )
+        .await
+        {
+            SpeechCommitAwait::Finished(Ok(outcome)) => outcome,
+            SpeechCommitAwait::Finished(Err(error)) => {
+                return Err(speech_error_to_failure(error));
+            }
+            SpeechCommitAwait::Cancelled => return Err(ToolFailure::cancelled()),
+        };
+        let snapshot_after = workspace.snapshot().await;
+        let revision = snapshot_after
+            .revision(outcome.revision_id)
+            .cloned()
+            .map_err(|_| {
+                let commit = commit_json(
+                    &outcome.request_id,
+                    outcome.revision_id,
+                    outcome.revision_number,
+                    outcome.replayed,
+                    "failed",
+                    &None,
+                );
+                ToolFailure::new("storage", "已提交停顿版本无法在项目清单中读回")
+                    .retryable(true)
+                    .details(json!({
+                        "committed": true,
+                        "revision_id": outcome.revision_id,
+                        "revision_number": outcome.revision_number,
+                        "speech_code": "storage",
+                        "reason": "committed_revision_unavailable",
+                    }))
+                    .with_commit(Some(commit))
+            })?;
+        let (preview_state, preview_error) = settle_speech_preview(
+            engines,
+            workspace,
+            outcome.revision_id,
+            outcome.replayed,
+            Some(cancel),
+        )
+        .await;
+        let commit = commit_json(
+            &outcome.request_id,
+            outcome.revision_id,
+            outcome.revision_number,
+            outcome.replayed,
+            &preview_state,
+            &preview_error,
+        );
+        let summary = format!(
+            "停顿候选缩短 · 第 {} 版 · {} 帧{}{}",
+            outcome.revision_number,
+            revision.frames,
+            if outcome.replayed { " · 重放原提交" } else { "" },
+            if outcome.seams_repaired { " · 接缝记录已修复" } else { "" },
+        );
+        if preview_state == "failed" {
+            return Err(ToolFailure::new(
+                "preview_failed",
+                format!("版本 {} 已提交，但预览生成失败", outcome.revision_id),
+            )
+            .retryable(true)
+            .details(json!({
+                "committed": true,
+                "revision_id": outcome.revision_id,
+                "revision_number": outcome.revision_number,
+                "replayed": outcome.replayed,
+                "preview_state": "failed",
+                "preview_error": preview_error,
+                "speech_code": "preview_failed",
+                "reason": "preview_failed",
+            }))
+            .with_commit(Some(commit)));
+        }
+        let result = json!({
+            "ok": true,
+            "kind": "pause_trim",
+            "request_id": outcome.request_id,
+            "project_id": outcome.project_id,
+            "index_snapshot": outcome.index_snapshot,
+            "parent_revision": outcome.parent_revision_id.to_string(),
+            "parent_revision_id": outcome.parent_revision_id,
+            "revision_id": outcome.revision_id,
+            "revision_number": outcome.revision_number,
+            "frames": revision.frames,
+            "rate": revision.rate,
+            "replayed": outcome.replayed,
+            "seams_repaired": outcome.seams_repaired,
+            "current_revision_id": outcome.current_revision_id,
+            "version_count": outcome.version_count,
+            "analysis_ids": outcome.analysis_ids,
+            "candidate_ids": outcome.candidate_ids,
+            "removed_source_range": outcome.removed_source_range,
+            "removed_timeline_range": outcome.removed_timeline_range,
+            "restored_source_range": outcome.restored_source_range,
+            "restored_timeline_range": outcome.restored_timeline_range,
+            "pause_seam": outcome.pause_seam,
+            "record_checksum": outcome.record.checksum,
+            "preview_state": preview_state,
+            "preview_error": preview_error,
+            "commit": commit,
+        });
+        if outer_compact {
+            Ok(Outcome::plain(
+                summary,
+                format!(
+                    "pause_trim v{} frames={} revision_id={} request_id={} candidates={} replayed={} preview_state={}",
+                    outcome.revision_number,
+                    revision.frames,
+                    outcome.revision_id,
+                    outcome.request_id,
+                    outcome.candidate_ids.join(","),
+                    outcome.replayed,
+                    preview_state,
+                ),
+            ))
+        } else {
+            Ok(Outcome::text(summary, result))
+        }
     }
 
-    // Check changed/new captions spread across start, middle, and end (not just captions[0]!).
-    let previous_caps: std::collections::HashMap<_, _> = prev.into_iter()
-        .flat_map(|r| r.captions.iter().map(|c| (c.id, c))).collect();
-    let changed_caps: Vec<i64> = revision
-        .captions
-        .iter()
-        .filter(|cap| previous_caps.get(&cap.id) != Some(cap))
-        .map(|cap| (cap.start_frame + cap.end_frame) / 2)
-        .collect();
-    for f in spread_sample(&changed_caps, 3) {
-        push(f);
+    async fn handle_speech_review(
+        input: &Value,
+        workspace: &Arc<Workspace>,
+        cancel: &CancellationToken,
+    ) -> Result<Outcome, ToolFailure> {
+        ensure_not_cancelled(Some(cancel))?;
+        let parsed: SpeechReviewInput = parse_typed(input, "speech_review")?;
+        validate_fixed_revision_string(&parsed.version, "version")?;
+        if let Some(seam_id) = &parsed.seam_id
+            && !is_safe_identifier(seam_id, 128)
+        {
+            return Err(invalid_request("speech_review.seam_id 无效"));
+        }
+        if parsed.limit == 0 || parsed.limit > review_service::REVIEW_PAGE_MAX_LIMIT {
+            return Err(invalid_request_reason(
+                format!(
+                    "speech_review.limit 需在 1..={} 之间",
+                    review_service::REVIEW_PAGE_MAX_LIMIT
+                ),
+                "invalid_page_limit",
+            ));
+        }
+        if parsed.offset > 1_000_000 {
+            return Err(invalid_request("speech_review.offset 过大"));
+        }
+        let prior_review: Option<SeamPriorReviewInput> = match parsed.prior_review.as_ref() {
+            None => None,
+            Some(value) => Some(
+                serde_json::from_value(value.clone())
+                    .map_err(|_| invalid_request("speech_review.prior_review 无效"))?,
+            ),
+        };
+        let audio: Option<SeamAudioInput> = match parsed.audio.as_ref() {
+            None => None,
+            Some(value) => Some(
+                serde_json::from_value(value.clone())
+                    .map_err(|_| invalid_request("speech_review.audio 无效"))?,
+            ),
+        };
+        if let Some(fingerprint) = &parsed.prior_review_fingerprint
+            && (fingerprint.is_empty()
+                || fingerprint.len() > 256
+                || fingerprint.chars().any(char::is_control))
+        {
+            return Err(invalid_request("speech_review.prior_review_fingerprint 无效"));
+        }
+        let snapshot = workspace.snapshot().await;
+        validate_optional_project_id(&snapshot, parsed.project_id.as_deref(), "project_id")?;
+        let revision_id = review_service::resolve_fixed_revision(&snapshot, &parsed.version)
+            .map_err(review_error_to_failure)?;
+        let options = SeamReviewOptions {
+            audio,
+            prior_review,
+            prior_review_fingerprint: parsed.prior_review_fingerprint.clone(),
+            generated_for: None,
+        };
+        let report = if let Some(seam_id) = &parsed.seam_id {
+            review_service::build_revision_seam_review_for_id(
+                workspace,
+                &snapshot,
+                revision_id,
+                seam_id,
+                &options,
+            )
+        } else {
+            review_service::build_revision_seam_review(
+                workspace,
+                &snapshot,
+                revision_id,
+                &options,
+                parsed.offset,
+                parsed.limit,
+            )
+        }
+        .map_err(review_error_to_failure)?;
+        ensure_not_cancelled(Some(cancel))?;
+        let summary = format!(
+            "接缝审片 v{} · {} 处接缝 · 返回 {} 条 · 高风险 {} · 未人工确认",
+            report.revision_number,
+            report.pagination.total_seams,
+            report.pagination.returned,
+            report.automatic_detection.summary.high_risk,
+        );
+        if parsed.compact {
+            let text = format!(
+                "{}\ncontent_fingerprint={}\nmanual_status={:?} confirmed_by_human={} auto_approved={}",
+                report.text_evidence,
+                report.content_fingerprint,
+                report.manual_judgment.status,
+                report.manual_judgment.confirmed_by_human,
+                report.manual_judgment.auto_approved,
+            );
+            Ok(Outcome::plain(summary, text))
+        } else {
+            Ok(Outcome::text(
+                summary,
+                serde_json::to_value(&report)
+                    .map_err(|_| ToolFailure::new("storage", "无法序列化风险报告"))?,
+            ))
+        }
     }
 
-    push(0);
-    push(last);
-    picks.sort_unstable();
-    picks.dedup();
-    picks.truncate(8);
-    picks
+    async fn handle_speech_audition(
+        input: &Value,
+        engines: &Engines,
+        workspace: &Arc<Workspace>,
+        cancel: &CancellationToken,
+    ) -> Result<Outcome, ToolFailure> {
+        ensure_not_cancelled(Some(cancel))?;
+        let parsed: SpeechAuditionInput = parse_typed(input, "speech_audition")?;
+        validate_fixed_revision_string(&parsed.version, "version")?;
+        if !is_safe_identifier(&parsed.seam_id, 128) {
+            return Err(invalid_request("speech_audition.seam_id 无效"));
+        }
+        if let Some(context_ms) = parsed.context_ms
+            && !(100..=30_000).contains(&context_ms)
+        {
+            return Err(invalid_request("speech_audition.context_ms 需在 100..=30000 之间"));
+        }
+        if let Some(side) = &parsed.side
+            && !matches!(side.as_str(), "a" | "b")
+        {
+            return Err(invalid_request("speech_audition.side 仅支持 a/b"));
+        }
+        let snapshot = workspace.snapshot().await;
+        validate_optional_project_id(&snapshot, parsed.project_id.as_deref(), "project_id")?;
+        let revision_id = review_service::resolve_fixed_revision(&snapshot, &parsed.version)
+            .map_err(review_error_to_failure)?;
+        let outcome = review_service::ensure_seam_audition(
+            engines,
+            workspace,
+            revision_id,
+            &parsed.seam_id,
+            parsed.context_ms,
+        )
+        .await
+        .map_err(review_error_to_failure)?;
+        ensure_not_cancelled(Some(cancel))?;
+        let cache_key = outcome.manifest.cache_key.clone();
+        let audio_references = json!([
+            {
+                "side": "a",
+                "role": outcome.manifest.a.role,
+                "revision_id": outcome.manifest.a.revision_id,
+                "audio_url": outcome.manifest.a.audio_url,
+                "workspace_relative_audio": format!("review/auditions/{cache_key}/a.m4a"),
+                "artifact_sha256": outcome.manifest.a.artifact_sha256,
+                "size_bytes": outcome.manifest.a.size_bytes,
+                "codec": outcome.manifest.a.codec,
+                "sample_rate": outcome.manifest.a.sample_rate,
+                "channels": outcome.manifest.a.channels,
+                "cut_marker_ms": outcome.manifest.a.cut_marker_ms,
+                "window_start_ms": outcome.manifest.a.window_start_ms,
+                "window_end_ms": outcome.manifest.a.window_end_ms,
+                "window_duration_ms": outcome.manifest.a.window_duration_ms,
+                "truncated_start": outcome.manifest.a.truncated_start,
+                "truncated_end": outcome.manifest.a.truncated_end,
+            },
+            {
+                "side": "b",
+                "role": outcome.manifest.b.role,
+                "revision_id": outcome.manifest.b.revision_id,
+                "audio_url": outcome.manifest.b.audio_url,
+                "workspace_relative_audio": format!("review/auditions/{cache_key}/b.m4a"),
+                "artifact_sha256": outcome.manifest.b.artifact_sha256,
+                "size_bytes": outcome.manifest.b.size_bytes,
+                "codec": outcome.manifest.b.codec,
+                "sample_rate": outcome.manifest.b.sample_rate,
+                "channels": outcome.manifest.b.channels,
+                "cut_marker_ms": outcome.manifest.b.cut_marker_ms,
+                "window_start_ms": outcome.manifest.b.window_start_ms,
+                "window_end_ms": outcome.manifest.b.window_end_ms,
+                "window_duration_ms": outcome.manifest.b.window_duration_ms,
+                "truncated_start": outcome.manifest.b.truncated_start,
+                "truncated_end": outcome.manifest.b.truncated_end,
+            }
+        ]);
+        let verified_audio = if let Some(side) = parsed.side.as_deref() {
+            let label = SeamAuditionSideLabel::parse(side).ok_or_else(|| {
+                invalid_request("speech_audition.side 仅支持 a/b")
+            })?;
+            let (_, audio) = review_service::load_seam_audition_audio(
+                engines,
+                workspace,
+                revision_id,
+                &parsed.seam_id,
+                label,
+                parsed.context_ms,
+            )
+            .await
+            .map_err(review_error_to_failure)?;
+            json!({
+                "side": audio.side.as_str(),
+                "revision_id": audio.revision_id,
+                "seam_id": audio.seam_id,
+                "cut_marker_ms": audio.cut_marker_ms,
+                "input_fingerprint": audio.input_fingerprint,
+                "content_sha256": audio.content_sha256,
+                "size_bytes": audio.bytes.len(),
+                "audio_note": "仅返回校验后的引用与摘要，不内联音频字节；用本机相对 audio_url 或工作区相对文件打开试听",
+            })
+        } else {
+            Value::Null
+        };
+        let mut result = serde_json::to_value(&outcome)
+            .map_err(|_| ToolFailure::new("storage", "无法序列化试听清单"))?;
+        if let Some(object) = result.as_object_mut() {
+            object.insert("audio_references".into(), audio_references);
+            object.insert("verified_audio".into(), verified_audio);
+            object.insert(
+                "approval_note".into(),
+                json!("试听生成不记录人工认可；approval 字段保持 false"),
+            );
+        }
+        let summary = format!(
+            "接缝试听 v{} · {} · 缓存{}",
+            outcome.manifest.child_revision_number,
+            parsed.seam_id,
+            if outcome.cache.hit { "命中" } else { "生成" },
+        );
+        if parsed.compact {
+            let a = &outcome.manifest.a;
+            let b = &outcome.manifest.b;
+            Ok(Outcome::plain(
+                summary,
+                format!(
+                    "seam={} parent={} child={} context_ms={} hit={} cut_marker_ms={} a={} b={}",
+                    parsed.seam_id,
+                    outcome.manifest.parent_revision_id,
+                    outcome.manifest.child_revision_id,
+                    outcome.manifest.context_ms,
+                    outcome.cache.hit,
+                    outcome.manifest.a.cut_marker_ms,
+                    a.audio_url,
+                    b.audio_url,
+                ),
+            ))
+        } else {
+            Ok(Outcome::text(summary, result))
+        }
+    }
+
+    async fn handle_speech_preview_retry(
+        input: &Value,
+        engines: &Engines,
+        workspace: &Arc<Workspace>,
+        cancel: &CancellationToken,
+    ) -> Result<Outcome, ToolFailure> {
+        ensure_not_cancelled(Some(cancel))?;
+        let parsed: SpeechPreviewRetryInput = parse_typed(input, "speech_preview_retry")?;
+        validate_fixed_revision_string(&parsed.version, "version")?;
+        let snapshot = workspace.snapshot().await;
+        validate_optional_project_id(&snapshot, parsed.project_id.as_deref(), "project_id")?;
+        let revision_id = review_service::resolve_fixed_revision(&snapshot, &parsed.version)
+            .map_err(review_error_to_failure)?;
+        let outcome = review_service::retry_revision_preview(
+            engines,
+            workspace,
+            snapshot.id,
+            revision_id,
+        )
+        .await
+        .map_err(review_error_to_failure)?;
+        ensure_not_cancelled(Some(cancel))?;
+        let summary = format!(
+            "固定版本预览{} · v{} · 状态 {}",
+            if outcome.preview_changed { "已重试" } else { "检查" },
+            outcome.revision_number,
+            preview_state_name(outcome.state),
+        );
+        if parsed.compact {
+            Ok(Outcome::plain(
+                summary,
+                format!(
+                    "revision={} number={} state={} outcome={} preview_changed={} new_version={} version_count={}",
+                    outcome.revision_id,
+                    outcome.revision_number,
+                    preview_state_name(outcome.state),
+                    outcome.outcome,
+                    outcome.preview_changed,
+                    outcome.new_version,
+                    outcome.version_count,
+                ),
+            ))
+        } else {
+            Ok(Outcome::text(
+                summary,
+                serde_json::to_value(&outcome)
+                    .map_err(|_| ToolFailure::new("storage", "无法序列化预览重试结果"))?,
+            ))
+        }
+    }
+
+    #[cfg(test)]
+    mod commit_wait_tests {
+        use super::*;
+
+        async fn test_workspace(name: &str) -> (tempfile::TempDir, Arc<Workspace>) {
+            let temp = tempfile::tempdir().expect("tempdir");
+            let store = crate::store::Store::open(&temp.path().join("data")).expect("store");
+            let project = store.create(name.to_owned()).await.expect("create");
+            let workspace = store.get(project.id).await.expect("workspace");
+            (temp, workspace)
+        }
+
+
+        fn write_valid_pending_journal(workspace: &Workspace, request_id: &str) {
+            let journal_dir = workspace.dir.join(session::COMMIT_JOURNAL_DIR);
+            std::fs::create_dir_all(&journal_dir).expect("journal dir");
+            let path = journal_dir.join(format!("{}.json", session::request_id_key(request_id)));
+            let value = json!({
+                "schema_version": session::COMMIT_LEDGER_SCHEMA_VERSION,
+                "request_id": request_id,
+                "state": "pending",
+                "record": {
+                    "parent": null,
+                    "content": "{}",
+                    "revision_id": Uuid::new_v4().to_string(),
+                    "revision_number": 1
+                }
+            });
+            std::fs::write(path, serde_json::to_vec(&value).unwrap()).expect("write journal");
+        }
+
+        #[tokio::test]
+        async fn pending_commit_future_cancelled_before_evidence_returns_cancelled() {
+            let (_temp, workspace) = test_workspace("cancel-wait").await;
+            let before = workspace.snapshot().await;
+            let cancel = CancellationToken::new();
+            cancel.cancel();
+            let result: SpeechCommitAwait<Result<i32, ()>> = await_speech_commit(
+                std::future::pending::<Result<i32, ()>>(),
+                &workspace,
+                "req-cancel-pending",
+                &cancel,
+            )
+            .await;
+            assert!(matches!(result, SpeechCommitAwait::Cancelled));
+            let after = workspace.snapshot().await;
+            assert_eq!(after.revisions.len(), before.revisions.len());
+            assert_eq!(after.current, before.current);
+        }
+
+        #[tokio::test]
+        async fn directory_lock_held_pending_future_cancel_returns_cancelled_without_deadlock() {
+            let (_temp, workspace) = test_workspace("cancel-dir-lock-held").await;
+            let cancel = CancellationToken::new();
+            cancel.cancel();
+            let holder = workspace.clone();
+            let (acquired_tx, acquired_rx) = tokio::sync::oneshot::channel();
+            let future = async move {
+                let _guard = session::lock_protection_directory(&holder.dir).await;
+                let _ = acquired_tx.send(());
+                std::future::pending::<Result<i32, ()>>().await
+            };
+            let result = tokio::time::timeout(
+                Duration::from_millis(500),
+                await_speech_commit(future, &workspace, "req-dir-lock-held", &cancel),
+            )
+            .await
+            .expect("must not deadlock while cancelled future holds the directory lock");
+            assert!(matches!(result, SpeechCommitAwait::Cancelled));
+            acquired_rx.await.expect("future acquired directory lock");
+            let reacquired = tokio::time::timeout(
+                Duration::from_millis(500),
+                session::lock_protection_directory(&workspace.dir),
+            )
+            .await
+            .expect("dropping cancelled future must release the directory lock");
+            drop(reacquired);
+        }
+
+        #[tokio::test]
+        async fn directory_lock_waiting_future_cancel_returns_cancelled_without_deadlock() {
+            let (_temp, workspace) = test_workspace("cancel-dir-lock-wait").await;
+            let held_guard = session::lock_protection_directory(&workspace.dir).await;
+            let cancel = CancellationToken::new();
+            cancel.cancel();
+            let holder = workspace.clone();
+            let future = async move {
+                let _guard = session::lock_protection_directory(&holder.dir).await;
+                let _ = std::future::pending::<()>().await;
+                1i32
+            };
+            let result = tokio::time::timeout(
+                Duration::from_millis(500),
+                await_speech_commit(future, &workspace, "req-dir-lock-wait", &cancel),
+            )
+            .await
+            .expect("cancelled future waiting for directory lock must not deadlock");
+            assert!(matches!(result, SpeechCommitAwait::Cancelled));
+            drop(held_guard);
+        }
+
+        #[tokio::test]
+        async fn valid_journal_with_directory_lock_is_awaited_after_cancel() {
+            let (_temp, workspace) = test_workspace("cancel-started").await;
+            let cancel = CancellationToken::new();
+            cancel.cancel();
+            let request_id = "req-cancel-journal";
+            let journal_dir = workspace.dir.join(session::COMMIT_JOURNAL_DIR);
+            let marker_path =
+                journal_dir.join(format!("{}.json", session::request_id_key(request_id)));
+            let (tx, rx) = tokio::sync::oneshot::channel::<i32>();
+            let holder = workspace.clone();
+            let journal_for_future = marker_path.clone();
+            let future = async move {
+                let _guard = session::lock_protection_directory(&holder.dir).await;
+                write_valid_pending_journal(&holder, "req-cancel-journal");
+                assert_eq!(&journal_for_future, &holder.dir.join(session::COMMIT_JOURNAL_DIR)
+                    .join(format!("{}.json", session::request_id_key("req-cancel-journal"))));
+                rx.await.expect("authoritative result")
+            };
+            let marker_for_joiner = marker_path.clone();
+            let joiner = tokio::spawn(async move {
+                while !marker_for_joiner.is_file() {
+                    tokio::task::yield_now().await;
+                }
+                let _ = tx.send(7);
+            });
+            let result = tokio::time::timeout(
+                Duration::from_secs(2),
+                await_speech_commit(future, &workspace, request_id, &cancel),
+            )
+            .await
+            .expect("valid journal evidence must be awaited without directory-lock deadlock");
+            joiner.await.expect("joiner");
+            assert!(matches!(result, SpeechCommitAwait::Finished(7)));
+            // The journal written by this test is a legal pending record (not
+            // corrupt): an unlocked lookup succeeds as Ok(None) after the lock
+            // is released.
+            let lookup = tokio::time::timeout(
+                Duration::from_millis(500),
+                session::lookup_commit(&workspace, request_id),
+            )
+            .await
+            .expect("directory lock released after future completion");
+            assert!(matches!(lookup, Ok(None)), "valid pending journal must not be corrupt: {lookup:?}");
+        }
+
+        #[tokio::test]
+        async fn committed_ledger_request_is_evidence_and_awaits_replay_result_after_cancel() {
+            let (_temp, workspace) = test_workspace("cancel-replay").await;
+            let request_id = "req-cancel-replay";
+            let rev_id = Uuid::new_v4();
+            let revision = Revision {
+                id: rev_id,
+                number: 1,
+                parent: None,
+                actor: "test".into(),
+                turn_id: Uuid::new_v4(),
+                clips: Vec::new(),
+                rate: Rate { num: 25, den: 1 },
+                width: 0,
+                height: 0,
+                frames: 0,
+                focus_frame: 0,
+                mix: crate::audio::Mix {
+                    source_gain_db: 0.0,
+                    duck_music: false,
+                    cues: Vec::new(),
+                },
+                overlays: Vec::new(),
+                captions: Vec::new(),
+            };
+            workspace
+                .update(|project| {
+                    project.rate = Some(Rate { num: 25, den: 1 });
+                    project.revisions.push(revision);
+                    project.current = Some(rev_id);
+                    Ok(())
+                })
+                .await
+                .expect("seed committed revision");
+            let ledger = json!({
+                "schema_version": session::COMMIT_LEDGER_SCHEMA_VERSION,
+                "requests": {
+                    request_id: {
+                        "parent": null,
+                        "content": "{}",
+                        "revision_id": rev_id.to_string(),
+                        "revision_number": 1
+                    }
+                }
+            });
+            std::fs::write(
+                workspace.dir.join(session::COMMIT_LEDGER_FILE),
+                serde_json::to_vec(&ledger).unwrap(),
+            )
+            .expect("write ledger");
+            let lookup = session::lookup_commit(&workspace, request_id)
+                .await
+                .expect("valid committed ledger");
+            assert!(lookup.is_some());
+            assert!(commit_evidence_without_lock(&workspace, request_id));
+            let cancel = CancellationToken::new();
+            cancel.cancel();
+            let future = async {
+                tokio::task::yield_now().await;
+                42i32
+            };
+            let result = tokio::time::timeout(
+                Duration::from_millis(500),
+                await_speech_commit(future, &workspace, request_id, &cancel),
+            )
+            .await
+            .expect("committed replay evidence must await the live future");
+            assert!(matches!(result, SpeechCommitAwait::Finished(42)));
+        }
+
+        #[tokio::test]
+        async fn semantically_malformed_ledger_is_conservative_evidence() {
+            let (_temp, workspace) = test_workspace("cancel-bad-ledger-shape").await;
+            std::fs::write(
+                workspace.dir.join(session::COMMIT_LEDGER_FILE),
+                b"{\"schema_version\":1,\"requests\":[]}",
+            )
+            .expect("write malformed ledger");
+            assert!(commit_evidence_without_lock(&workspace, "req-bad-shape"));
+            let cancel = CancellationToken::new();
+            cancel.cancel();
+            let future = async {
+                tokio::task::yield_now().await;
+                Err::<i32, &'static str>("authoritative-bad-shape")
+            };
+            let result = tokio::time::timeout(
+                Duration::from_millis(500),
+                await_speech_commit(future, &workspace, "req-bad-shape", &cancel),
+            )
+            .await
+            .expect("malformed ledger must await the live future");
+            assert!(matches!(
+                result,
+                SpeechCommitAwait::Finished(Err("authoritative-bad-shape"))
+            ));
+        }
+
+        #[tokio::test]
+        async fn unrelated_valid_pending_journal_does_not_block_cancel() {
+            let (_temp, workspace) = test_workspace("cancel-other-journal").await;
+            write_valid_pending_journal(&workspace, "req-someone-else");
+            assert!(!commit_evidence_without_lock(&workspace, "req-ours"));
+            let cancel = CancellationToken::new();
+            cancel.cancel();
+            let result: SpeechCommitAwait<Result<i32, ()>> = await_speech_commit(
+                std::future::pending::<Result<i32, ()>>(),
+                &workspace,
+                "req-ours",
+                &cancel,
+            )
+            .await;
+            assert!(matches!(result, SpeechCommitAwait::Cancelled));
+            // The unrelated legal journal remains untouched and loadable.
+            let lookup = session::lookup_commit(&workspace, "req-someone-else")
+                .await
+                .expect("valid unrelated journal");
+            assert!(lookup.is_none());
+        }
+
+        #[tokio::test]
+        async fn corrupt_ledger_is_conservative_evidence_and_waits_for_authoritative_error() {
+            let (_temp, workspace) = test_workspace("cancel-corrupt-ledger").await;
+            std::fs::write(
+                workspace.dir.join(session::COMMIT_LEDGER_FILE),
+                b"{not valid ledger json",
+            )
+            .expect("write corrupt ledger");
+            assert!(commit_evidence_without_lock(&workspace, "req-corrupt"));
+            let cancel = CancellationToken::new();
+            cancel.cancel();
+            let future = async {
+                tokio::task::yield_now().await;
+                Err::<i32, &'static str>("authoritative-corrupt-ledger")
+            };
+            let result = tokio::time::timeout(
+                Duration::from_millis(500),
+                await_speech_commit(future, &workspace, "req-corrupt", &cancel),
+            )
+            .await
+            .expect("corrupt ledger evidence must await the live future");
+            assert!(matches!(result, SpeechCommitAwait::Finished(Err("authoritative-corrupt-ledger"))));
+        }
+    }
 }
 
-fn spread_sample(items: &[i64], max_picks: usize) -> Vec<i64> {
-    if items.len() <= max_picks {
-        return items.to_vec();
-    }
-    if max_picks <= 1 {
-        return vec![items[items.len() / 2]];
-    }
-    (0..max_picks)
-        .map(|i| items[(i * (items.len() - 1)) / (max_picks - 1)])
-        .collect()
-}
+pub use pi_speech::ToolFailure;
+pub use pi_speech::tool_is_speech_request;
+pub use pi_speech::tool_requires_commit;
+pub use pi_speech::use_tool as use_pi_tool;
+
 
 /// Unified 4-tool definitions for the Responses API fallback (matching the 4 core Pi extension tools).
 fn definitions() -> Vec<Value> {

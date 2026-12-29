@@ -11,6 +11,10 @@ interface ToolResponse {
 	summary?: string;
 	content?: ContentBlock[];
 	error?: string;
+	code?: string;
+	retryable?: boolean;
+	details?: Record<string, unknown>;
+	commit?: Record<string, unknown>;
 }
 
 const idRef = (description = "Short alias (a1, c1, ov1, cap1, s1, img1, v1, current) or UUID.") =>
@@ -159,6 +163,124 @@ const cueOpSchema = Type.Union([
 	Type.Object({ op: StringEnum(["clear"] as const) }, { additionalProperties: false }),
 ]);
 
+const speechEditSchema = Type.Union([
+	Type.Object({
+		op: StringEnum(["remove_words"] as const),
+		clip: Type.String({ description: "Clip instance short ID from the speech index, e.g. c1" }),
+		first: Type.String({ description: "First word short ID from the speech index" }),
+		last_inclusive: Type.String({ description: "Last included word short ID from the speech index" }),
+	}, { additionalProperties: false }),
+	Type.Object({
+		op: StringEnum(["restore_pause"] as const),
+		join: Type.String({ description: "Recoverable join short ID from the speech index" }),
+		amount: StringEnum(["one_breath"] as const),
+	}, { additionalProperties: false }),
+	Type.Object({
+		op: StringEnum(["cover_speech"] as const),
+		clip: Type.String(),
+		sentence: Type.String(),
+		shot: Type.String(),
+	}, { additionalProperties: false }),
+]);
+
+const speechQuerySchema = Type.Union([
+	Type.Object({
+		action: StringEnum(["speech_index"] as const),
+		input: Type.Optional(Type.Object({
+			index_snapshot: Type.String(),
+			offset: Type.Optional(frame()),
+			limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 50 })),
+			clip_id: Type.Optional(Type.String()),
+			compact: Type.Optional(Type.Boolean()),
+		}, { additionalProperties: false })),
+	}, { additionalProperties: false }),
+	Type.Object({
+		action: StringEnum(["speech_candidates"] as const),
+		input: Type.Optional(Type.Object({
+			project_id: Type.Optional(Type.String()),
+			index_snapshot: Type.String(),
+			analysis_id: Type.Optional(Type.String()),
+			kind: Type.Optional(StringEnum(["word", "pause", "all"] as const)),
+			offset: Type.Optional(frame()),
+			limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })),
+			compact: Type.Optional(Type.Boolean()),
+		}, { additionalProperties: false })),
+	}, { additionalProperties: false }),
+	Type.Object({
+		action: StringEnum(["speech_review"] as const),
+		input: Type.Optional(Type.Object({
+			version: Type.String(),
+			project_id: Type.Optional(Type.String()),
+			seam_id: Type.Optional(Type.String()),
+			offset: Type.Optional(frame()),
+			limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })),
+			prior_review: Type.Optional(Type.Unknown()),
+			prior_review_fingerprint: Type.Optional(Type.String()),
+			audio: Type.Optional(Type.Unknown()),
+			compact: Type.Optional(Type.Boolean()),
+		}, { additionalProperties: false })),
+	}, { additionalProperties: false }),
+	Type.Object({
+		action: StringEnum(["speech_audition"] as const),
+		input: Type.Optional(Type.Object({
+			version: Type.String(),
+			project_id: Type.Optional(Type.String()),
+			seam_id: Type.String(),
+			context_ms: Type.Optional(Type.Integer({ minimum: 100, maximum: 30000 })),
+			side: Type.Optional(StringEnum(["a", "b"] as const)),
+			compact: Type.Optional(Type.Boolean()),
+		}, { additionalProperties: false })),
+	}, { additionalProperties: false }),
+]);
+
+const speechMutationSchema = Type.Union([
+	Type.Object({
+		action: StringEnum(["speech_index_build"] as const),
+		input: Type.Optional(Type.Object({
+			project_id: Type.Optional(Type.String()),
+			expected_revision: Type.Union([Type.String(), Type.Null()]),
+			snapshot_id: Type.Optional(Type.String()),
+			language: Type.Optional(Type.String({ maxLength: 64 })),
+			compact: Type.Optional(Type.Boolean()),
+		}, { additionalProperties: false })),
+	}, { additionalProperties: false }),
+	Type.Object({
+		action: StringEnum(["speech_analyze"] as const),
+		input: Type.Optional(Type.Object({
+			project_id: Type.Optional(Type.String()),
+			expected_revision: Type.String(),
+			index_snapshot: Type.String(),
+			mode: Type.Optional(StringEnum(["natural", "tight", "preserve_original"] as const)),
+			audio_windows: Type.Optional(Type.Array(Type.Unknown())),
+			recording_demo_ranges: Type.Optional(Type.Array(Type.Unknown())),
+			protected_ranges: Type.Optional(Type.Array(Type.Unknown())),
+			speaker_profiles: Type.Optional(Type.Array(Type.Unknown())),
+			pause_contexts: Type.Optional(Type.Array(Type.Unknown())),
+			policy: Type.Optional(Type.Unknown()),
+			auto_audio: Type.Optional(Type.Boolean()),
+			compact: Type.Optional(Type.Boolean()),
+		}, { additionalProperties: false })),
+	}, { additionalProperties: false }),
+	Type.Object({
+		action: StringEnum(["apply_pause_candidate"] as const),
+		input: Type.Optional(Type.Object({
+			project_id: Type.String(),
+			expected_revision: Type.String(),
+			index_snapshot: Type.String(),
+			request_id: Type.String({ minLength: 1, maxLength: 256 }),
+			candidate_id: Type.String(),
+		}, { additionalProperties: false })),
+	}, { additionalProperties: false }),
+	Type.Object({
+		action: StringEnum(["speech_preview_retry"] as const),
+		input: Type.Optional(Type.Object({
+			version: Type.String(),
+			project_id: Type.Optional(Type.String()),
+			compact: Type.Optional(Type.Boolean()),
+		}, { additionalProperties: false })),
+	}, { additionalProperties: false }),
+]);
+
 async function callCutline(tool: string, args: Record<string, unknown>, signal?: AbortSignal) {
 	const baseUrl = process.env.CUTLINE_URL;
 	const projectId = process.env.CUTLINE_PROJECT_ID;
@@ -177,7 +299,20 @@ async function callCutline(tool: string, args: Record<string, unknown>, signal?:
 	const payload = (await response.json().catch(() => null)) as ToolResponse | null;
 	if (!response.ok || !payload?.ok) {
 		const msg = payload?.error || `Cutline tool failed (HTTP ${response.status})`;
-		return { content: [{ type: "text" as const, text: `Error: ${msg}` }], details: { summary: msg }, isError: true };
+		const structured = payload && (payload.code || payload.details || payload.commit)
+			? JSON.stringify({
+				code: payload.code,
+				retryable: payload.retryable,
+				details: payload.details,
+				commit: payload.commit,
+			})
+			: "";
+		const text = structured ? `Error: ${msg}\n${structured}` : `Error: ${msg}`;
+		return {
+			content: [{ type: "text" as const, text }],
+			details: { summary: msg, code: payload?.code, retryable: payload?.retryable, details: payload?.details, commit: payload?.commit },
+			isError: true,
+		};
 	}
 	return {
 		content: payload.content ?? [{ type: "text" as const, text: "ok" }],
@@ -189,8 +324,11 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "inspect_project",
 		label: "Inspect Project",
-		description: "Read compact Cutline project state (short IDs a1, c1, ov1, cap1, s1, img1, v1). Pass detail='json' only when raw file paths are needed.",
-		parameters: Type.Object({ detail: Type.Optional(StringEnum(["compact", "json"] as const)) }, { additionalProperties: false }),
+		description: "Read compact Cutline project state (short IDs a1, c1, ov1, cap1, s1, img1, v1). Pass detail='json' only when raw file paths are needed. Optional `speech` queries the same speech service used by MCP: speech_index (short clip/sentence/word/join IDs), speech_candidates, speech_review, speech_audition (read-only).",
+		parameters: Type.Object({
+			detail: Type.Optional(StringEnum(["compact", "json"] as const)),
+			speech: Type.Optional(speechQuerySchema),
+		}, { additionalProperties: false }),
 		async execute(_id, params, signal) {
 			return callCutline("inspect_project", params, signal);
 		},
@@ -233,10 +371,16 @@ export default function (pi: ExtensionAPI) {
 	pi.registerTool({
 		name: "apply_edit",
 		label: "Apply Edit",
-		description: "Apply non-destructive multi-track edits in one render pass. Supports transcript cuts (`keep_segments`/`cut_segments`), `trim_silences`, `auto_captions`, Track 1 `operations`, unlimited upper tracks (`overlay_ops` with `track`, `speed`, `scale`, `gain_db`), incremental `caption_ops`/`cue_ops`, and `proof` ('changed'|'overview'|'none').",
+		description: "Apply non-destructive multi-track edits in one render pass. Supports transcript cuts (`keep_segments`/`cut_segments`), `trim_silences`, `auto_captions`, Track 1 `operations`, unlimited upper tracks (`overlay_ops` with `track`, `speed`, `scale`, `gain_db`), incremental `caption_ops`/`cue_ops`, and `proof` ('changed'|'overview'|'none'). Speech (K5): pass strict `schema='cutline.speech.v1'` with project_id/expected_revision/index_snapshot/request_id/edits (remove_words/restore_pause/cover_speech using short IDs, no hand-calculated frames); or pass `speech:{action,input}` for speech_index_build, speech_analyze, apply_pause_candidate, speech_preview_retry. Never mix manual and speech fields.",
 		executionMode: "sequential",
 		parameters: Type.Object({
 			expected_revision: Type.Optional(Type.Union([idRef("null, 'current', or v1..vN"), Type.Null()])),
+			schema: Type.Optional(StringEnum(["cutline.speech.v1"] as const)),
+			project_id: Type.Optional(Type.String({ description: "Project UUID (required for cutline.speech.v1 requests)." })),
+			request_id: Type.Optional(Type.String({ minLength: 1, maxLength: 256, description: "Stable idempotency key for one edit intent." })),
+			index_snapshot: Type.Optional(Type.String({ description: "Registered speech index snapshot ID." })),
+			edits: Type.Optional(Type.Array(speechEditSchema, { minItems: 1, maxItems: 64 })),
+			speech: Type.Optional(speechMutationSchema),
 			canvas: Type.Optional(StringEnum(["native", "16:9", "9:16", "1:1", "3:4", "4:3"] as const)),
 			keep_segments: Type.Optional(Type.Object({
 				asset_id: Type.Optional(idRef("a1")),

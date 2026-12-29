@@ -76,6 +76,13 @@ Standalone MCP stdio server (no running Cutline/Pi session required):
   cutline mcp serve [--data <dir>] [--verbose]
   cutline mcp --help
   Newline-delimited JSON-RPC 2.0 on stdin/stdout (stdout protocol only). EOF exits 0.
+  project_task apply_edit requires an explicit fixed expected_revision (plus project_id and a
+  stable request_id for retry-safe edits), returns a top-level commit credential, and replays
+  the original revision without duplicate versions; see `cutline mcp --help`.
+  Local owner routing: when a Cutline desktop/local service holds the data-directory .lock,
+  standalone CLI locate/inspect and MCP tools reuse that service's existing Store/Workspace
+  over the trusted local owner channel; without a service they run standalone. Legacy CLI
+  project open against the same online data owner keeps the existing store_locked behavior.
 
 Project commands (inside Cutline Pi work/ shell):
   cutline import <video|sound|artwork> <path> [--name <title>]
@@ -683,8 +690,7 @@ fn parse_mcp_serve_args(args: &[String]) -> Result<McpServeArgs, ApplicationErro
 fn print_mcp_help() {
     println!(
         "{}",
-        "\
-Cutline MCP stdio server
+        r##"Cutline MCP stdio server
 
 Usage:
   cutline mcp serve [--data <dir>] [--verbose]
@@ -693,15 +699,29 @@ Usage:
 Transport:
   Newline-delimited JSON-RPC 2.0 on stdin/stdout (MCP stdio, UTF-8).
   stdout carries only protocol JSON; diagnostics go to stderr and are silent unless --verbose.
-  EOF on stdin waits for received requests, cancels active jobs and exits with status 0.
+  EOF on stdin cancels active jobs and unstarted/queued request tasks, cleans up owned resources,
+  and exits with status 0.
   Notifications (objects without id, including malformed params/method) never receive a response.
   JSON parse errors return -32700 id:null; invalid requests with id return -32600/-32602.
+  Protocol-level unknown method/tool/action/parameter errors keep their JSON-RPC codes (-32601 for
+  unknown method, -32602 for invalid tool/action/parameters, -32600 for invalid request) with fixed
+  safe messages and do not echo client-supplied method/tool/action/parameter text.
+  apply_edit business errors stay isError=true with structured error.code (project_mismatch,
+  parent_conflict, request_conflict, revision_not_found, workspace_busy, preview_failed, etc.)
+  and post-commit preview failures retain the top-level commit credential.
   JSON-RPC batch arrays are accepted only after initialize negotiates 2025-03-26 or 2024-11-05;
   2025-06-18, uninitialized and unknown versions reject arrays with -32600 id:null.
 
 Data directory (fixed for the server session):
   --data <dir>  >  non-empty CUTLINE_DATA  >  ./data
   Tool arguments cannot override the data directory; workspace folders inside it are rejected.
+  When a Cutline desktop/local service owns this data directory, tool calls route through the
+  trusted local owner channel to that service's existing Store/Workspace (same application
+  validation, commit ledger, preview and protection rules); without a service they run
+  standalone. Job ids stay session-local, while job cancel, protocol cancellation and EOF
+  propagate to the owner task; lost responses replay by request_id without a new version.
+  Owner-channel results over capacity keep the small commit/result envelope with
+  images_omitted=true plus retrieval, or a retryable structured result_too_large error.
 
 Methods:
   initialize, notifications/initialized, ping, tools/list, tools/call,
@@ -709,30 +729,121 @@ Methods:
 
 Tools:
   project_open { folder }
-    Creates/binds a project and syncs its workspace; may import/normalize media and generate
-    poster/cover files (not pure read-only; creates no timeline revision).
+    Opens/creates and binds a project. The first open of an unbound project syncs the workspace
+    (may import/normalize media and generate poster/cover files; not pure read-only; creates no
+    timeline revision). Reopening a bound project reuses the binding without rescanning or
+    automatically importing original/delivered files; new media must use project_task
+    action="import".
   project_locate { folder }
     Read-only lookup of an already-bound project; never scans or creates data/projects.
   inspect_project { folder, compact?, detail?, project_id? }
     Read-only timeline inspection (Store lock and interrupted running-turn recovery still apply).
-  export_timeline { folder, format: \"fcpxml\"|\"srt\", version?, project_id?, job? }
-    Read-only FCPXML 1.10 / SRT text export (no files written, no new revision); job=true returns
+  export_timeline { folder, format: "fcpxml"|"srt", version?, project_id?, job? }
+    Read-only FCPXML 1.10 / SRT text export (no files written, no new revision); job=true resolves
+    and pins the selected/default/current version to a fixed revision UUID at enqueue and returns
     a queryable job id. FCPXML output is not verified by importing into Final Cut Pro.
+  project_task { folder, action, input?, job? }
+    Restricted workflow for no-shell hosts. action: open | import | view_frames | transcribe |
+    apply_edit | preview | export | speech_index_build | speech_index | speech_analyze |
+    speech_candidates | apply_pause_candidate | speech_review | speech_audition |
+    speech_preview_retry | job_status | job_cancel. import/export paths must stay inside
+    the authorized workspace folder; no arbitrary shell commands or host filesystem reads are
+    accepted. job=true is supported for import, transcribe, apply_edit, export,
+    speech_index_build, speech_analyze and apply_pause_candidate; it returns a
+    queryable job id, and export/transcribe selectors (default/current) are pinned to a fixed
+    revision/asset UUID at enqueue before execution; speech actions require explicit fixed
+    expected_revision/version values.
+    Speech workflow (K5): apply_edit with input.schema="cutline.speech.v1" is split into the
+    strict speech application layer (only schema/project_id/expected_revision/index_snapshot/
+    request_id/edits; manual frame operations in the same input are rejected before any write).
+    remove_words and restore_pause use short index IDs; speech_index_build builds sidecar
+    evidence from a fixed revision's transcription without adding a version; speech_index,
+    speech_candidates and speech_review are paginated read-only queries (review defaults to the
+    top 3 risks); speech_analyze and apply_pause_candidate analyze/recover natural pause
+    candidates using explicit or bounded local audio windows; speech_audition returns A/B
+    relative audition references (no audio bytes or absolute paths); speech_preview_retry
+    recovers a fixed revision preview via the B02 worker without adding a version. Reusing a
+    request_id returns the same commit credential; unknown fields, stale indexes/parents,
+    locked/protected regions and scope errors commit nothing. Speech actions are implemented
+    and tested with synthetic/offline inputs; real human audio/ASR/models remain unverified.
+    apply_edit input is strict: expected_revision is required and must be an explicit fixed
+    version alias/UUID (or JSON null only for an empty timeline); missing values, string
+    null/none/empty and current/latest aliases are rejected with -32602 before any turn/job/write.
+    request_id requires the real project_id; unknown or mixed-protocol fields are -32602.
+    One stable request_id replays the original committed revision (replayed=true) without a new
+    turn, version or preview. Success, replay and post-commit preview failure include top-level
+    commit {request_id, committed, revision_id, revision_number, replayed, preview_state} while
+    preserving project/result/summary and image blocks; oversized image blocks are omitted with a
+    small commit/result envelope and retrieval recipe. Replay with proof frames extracts the proof
+    image read-only from the fixed revision's existing preview; if the preview is unavailable or
+    extraction fails, images_omitted plus an executable retrieval recipe are returned instead.
+    import input {kind: "video"|"sound"|"artwork", path, name?, compact?}; transcribe input
+    {target?, id?, language?, force?, words_for?, compact?}; view_frames input
+    {target?, id?, frames?, start_frame?, end_frame?, count?, cols?, compact?}; preview input
+    {version?, project_id?, retry?}; export input
+    {format: "srt"|"fcpxml"|"mp4", version?, project_id?, path?, overwrite?}.
+  preview action input {version?, project_id?, retry?}: normal preview queries are read-only;
+    preview retry=true recovers/generates preview for the fixed committed revision UUID. Preview five
+    persisted states are saved/pending/generating/playable/failed; only a trusted regular
+    non-symlink file inside the fixed revision directory whose persisted state is playable is
+    served (legacy projects without preview records derive playable from a trusted regular file).
+    failed/saved/pending/generating reject stale preview files without reading, exporting or
+    transcribing; symlink/directory/special/outside targets report preview_missing or
+    untrusted_preview_path and are never read; permission/IO errors fail closed as
+    preview_permission_error/preview_io_error. Trusted preview bytes are copied to a private
+    temp file before FFmpeg/frame/export/transcription reads to avoid TOCTOU and cleaned
+    afterward; hard links remain a local revision-dir write trust boundary. Proof images that are
+    unavailable/untrusted/oversized return images_omitted=true plus retrieval.
+  project_task export: SRT/FCPXML are pure project/text exports that do not trigger the preview
+    worker or FFmpeg and create no revision; MP4 only copies the fixed revision's trusted,
+    playable preview without re-encoding and creates no new revision. Default target conflict
+    returns output_exists without touching the old file. overwrite=true only permits replacing a
+    known export previously recorded by this application whose recorded identity, size and
+    SHA-256 digest are unchanged; it is not a general overwrite switch. Rejections leave old
+    files/ledger/workspace unchanged; FCPXML remains unverified in Final Cut Pro.
   job_status { job_id }
+    Query an export_timeline or project_task job in this server session (queued/running/completed/
+    failed/cancelled, timestamps, result or structured error). Completed carries the success
+    result or a commit-bearing error envelope (result.ok=false, result.error.code, result.commit,
+    e.g. preview_failed) and must be read via result.ok/error.code/result.commit; failed carries
+    error.code/message and no result; cancelled carries no result/error.
   job_cancel { job_id }
+    Request cancellation of a job in this server session. A queued job cancels immediately with
+    zero backend invocation, zero version and zero export. A running job cancels as cancelled
+    only when its work can be confirmed uncommitted/unpublished; once an edit commit or export
+    publish is authoritative, cancellation settles as completed with the real commit credential
+    or actual fixed version/artifact (never falsely cancelled/null). While confirmation is
+    unconfirmed, state stays running with cancel_requested=true and
+    cancel_confirmation="pending_verification". Terminal jobs are immutable: completed/failed/
+    cancelled states and finished_at never change, and repeated cancel is idempotent. For
+    job=true, a post-commit preview failure is completed with result.ok=false,
+    result.error.code="preview_failed" and result.commit preserved. job=true selectors using
+    current/default are pinned at enqueue before execution.
 
 Contracts and limits:
   Optional string fields (detail, project_id, version) are omitted or strings; explicit null is
-  rejected with -32602. Unknown fields are rejected with -32602.
+  rejected with -32602. Unknown fields are rejected with -32602. For apply_edit, explicit
+  expected_revision:null is accepted for an empty timeline (and rejected as parent_conflict once
+  a version exists); other omitted/floating parent forms are rejected.
   Default limits: stdin line 2 MiB, output JSON value 32 MiB, job result 8 MiB, max 64 jobs.
   Output limits count compact JSON value bytes, not including the trailing newline.
   Oversized input lines return -32600 id:null; oversized output/tool results become structured
   errors; oversized job results fail as result_too_large; the job table evicts the oldest
   terminal job first and rejects new jobs with job_limit_exceeded when all 64 are active.
+  Transcription uses a fixed local policy: only local ASR engines (faster-whisper/whisper-cli/
+  whisper) are used; it will not call cloud transcription or download models automatically.
+  Missing local engine/model returns structured failure local_backend_unavailable /
+  local_model_unavailable (MCP business code action_failed). TranscribePolicy::explicit_cloud is
+  only an explicit opt-in type definition and is not enabled by any current entry point.
+  The top-level tool set remains exactly seven tools: project_open, project_locate,
+  inspect_project, export_timeline, project_task, job_status, job_cancel.
 
-Current coverage: the six tools above only. Dedicated import_media, transcription, editing,
-preview, cover/audio helpers and export-to-disk are not registered yet; FCPXML text output has
-not been validated by importing into Final Cut Pro."
+Current coverage: project_open, project_locate, inspect_project, export_timeline,
+project_task (restricted open/import/view evidence/transcribe/edit/preview/export/speech
+index-build, analysis, candidates, pause-candidate, review, audition and preview retry + job
+dispatch), job_status and job_cancel. project_task accepts only strict action inputs and
+workspace-confined media/export paths; there is still no arbitrary shell/read/write tool and
+FCPXML text output has not been validated by importing into Final Cut Pro."##
     );
 }
 

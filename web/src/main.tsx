@@ -1,7 +1,15 @@
-import { useEffect, useLayoutEffect, useRef, useState, type DragEvent, type FormEvent } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type FormEvent } from "react";
 import { createRoot } from "react-dom/client";
 import * as Tooltip from "@radix-ui/react-tooltip";
-import { fcpxmlPath, folderBasename, moviePath, projectEntry, projectPath, request, srtPath, type Design, type EditAction, type Entry, type Health, type LibraryTab, type Mix, type Project, type Revision, type Selection, type Turn, type UpdateProject, type WorkspaceSyncResponse } from "./api";
+import { apiFailureFrom, fcpxmlPath, folderBasename, moviePath, projectEntry, projectPath, request, requestJson, srtPath, type Caption, type CaptionSaveResult, type Design, type EditAction, type Entry, type Health, type LibraryTab, type Mix, type Project, type Revision, type Selection, type Turn, type UpdateProject, type WorkspaceSyncResponse } from "./api";
+import {
+  beginRequest, canApplyFallbackResponse, canApplyRefreshResponse, classifyIncomingProject,
+  clearOwnProjection, createOwnWriteState, createRequestGate, diffExternalPending,
+  externalChangeNotice, finishRequest, invalidateRequests, isActiveRequest, isFreshProjectSnapshot,
+  makeRefreshPreserve, projectCurrentPath, projectEditsPath, projectVersionMeta,
+  projectVersionSignature, pruneOwnWriteState, registerOwnProjection, registerOwnTurn,
+  shouldKeepTargetOnRefresh, type ExternalPendingVersions, type RefreshPreserve,
+} from "./reviewState";
 import { newDesign } from "./CoverEditor";
 import { Conversation, selectionLabel } from "./Conversation";
 import { Icon, IconButton } from "./Icon";
@@ -33,6 +41,7 @@ function App() {
   const [panel, setPanel] = useState<Panel | null>(null);
   const [redo, setRedo] = useState<string[]>([]);
   const [dismissed, setDismissed] = useState<string>();
+  const [externalPending, setExternalPending] = useState<ExternalPendingVersions | null>(null);
   const [sidebarChoice, setSidebarChoice] = useState<boolean | null>(null);
   const [desktop, setDesktop] = useState(() => window.matchMedia(wideScreen).matches);
   const [previewTab, setPreviewTab] = useState<PreviewTab | null>(null);
@@ -49,9 +58,32 @@ function App() {
   const filePicker = useRef<HTMLInputElement>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
   const previous = useRef<{ project: string; current: string | null; count: number } | null>(null);
+  const projectRef = useRef<Project | null>(project);
+  const ownWriteRef = useRef(createOwnWriteState());
+  const refreshPreserveRef = useRef<RefreshPreserve | null>(null);
+  const refreshGateRef = useRef(createRequestGate());
+  const refreshAbortRef = useRef<AbortController | null>(null);
+  const fallbackGateRef = useRef(createRequestGate());
+  const fallbackAbortRef = useRef<AbortController | null>(null);
+  const externalSeqRef = useRef(0);
+  const externalPendingRef = useRef<ExternalPendingVersions | null>(null);
+  const projectLoadGateRef = useRef(createRequestGate());
+  const projectLoadAbortRef = useRef<AbortController | null>(null);
+  const busyOpsRef = useRef({ writing: false, importing: false, opening: false });
+  const targetRef = useRef<Target | null>(target);
+  targetRef.current = target;
+  projectRef.current = project;
+  externalPendingRef.current = externalPending;
+  busyOpsRef.current = { writing, importing, opening };
 
   const lastTurn = project?.turns.at(-1);
   const busy = lastTurn?.status === "running";
+  const externalDiff = useMemo(
+    () => externalPending
+      ? diffExternalPending(projectVersionMeta(project), externalPending.pending, externalPending.base)
+      : null,
+    [project, externalPending],
+  );
   const current = project?.revisions.find((entry) => entry.id === project.current);
   const nextRedo = project?.revisions.find((entry) => entry.id === redo.at(-1) && entry.parent === project.current);
   const version = target?.kind === "version" ? project?.revisions.find((entry) => entry.id === target.id)
@@ -76,8 +108,27 @@ function App() {
     } : null);
   }
 
+  function cancelActiveFallback() {
+    fallbackAbortRef.current?.abort();
+    fallbackAbortRef.current = null;
+    fallbackGateRef.current = invalidateRequests(fallbackGateRef.current);
+  }
+
+  function cancelActiveRefresh() {
+    refreshAbortRef.current?.abort();
+    refreshAbortRef.current = null;
+    refreshGateRef.current = invalidateRequests(refreshGateRef.current);
+    cancelActiveFallback();
+  }
+
   function enter(next: Project) {
     showScanIssues(next);
+    cancelActiveRefresh();
+    ownWriteRef.current = createOwnWriteState();
+    refreshPreserveRef.current = null;
+    externalSeqRef.current += 1;
+    projectRef.current = next;
+    setExternalPending(null);
     setProject(next);
     setDraft(window.sessionStorage.getItem(`cutline-draft-${next.id}`) ?? "");
     setRedo([]);
@@ -131,47 +182,101 @@ function App() {
   }, []);
 
   useEffect(() => {
+    let active = true;
     void (async () => {
       try {
         const [status, list] = await Promise.all([
           request<Health>("/api/status"),
           request<Entry[]>("/api/projects"),
         ]);
+        if (!active) return;
         setHealth(status);
         const requested = new URLSearchParams(window.location.search).get("project");
         const entry = list.find((item) => item.id === requested) ?? list[0];
         const next = entry
           ? await request<Project>(projectPath(entry.id))
           : await request<Project>("/api/projects", {});
+        if (!active) return;
         setEntries(list.length ? list : [projectEntry(next)]);
         enter(next);
       } catch (reason) {
-        setError(message(reason));
+        if (active) setError(message(reason));
       } finally {
-        setOpening(false);
+        if (active) setOpening(false);
       }
     })();
+    return () => { active = false; };
   }, []);
 
+  useEffect(() => () => {
+    refreshAbortRef.current?.abort();
+    fallbackAbortRef.current?.abort();
+    projectLoadAbortRef.current?.abort();
+    refreshGateRef.current = invalidateRequests(refreshGateRef.current);
+    fallbackGateRef.current = invalidateRequests(fallbackGateRef.current);
+    projectLoadGateRef.current = invalidateRequests(projectLoadGateRef.current);
+  }, []);
+
+  function reconcileExternalPending(next: Project) {
+    cancelActiveFallback();
+    const nextMeta = projectVersionMeta(next);
+    setExternalPending((pending) => pending && nextMeta
+      && diffExternalPending(nextMeta, pending.pending, pending.base).changed
+      ? pending : null);
+  }
+
+  function handleIncomingProject(incoming: Project) {
+    const current = projectRef.current;
+    if (!current || current.id !== incoming.id) return;
+    if (!isFreshProjectSnapshot(
+      projectVersionMeta(current), projectVersionMeta(incoming),
+      externalPendingRef.current?.pending,
+    )) return;
+    const result = classifyIncomingProject(ownWriteRef.current, current, incoming);
+    ownWriteRef.current = result.state;
+    if (result.kind === "own" && result.apply) {
+      projectRef.current = incoming;
+      setProject(incoming);
+      // Keep only a pending external change that is genuinely still unseen;
+      // own revisions must never be presented as external rollbacks/removals.
+      reconcileExternalPending(incoming);
+      return;
+    }
+    if (result.kind === "external") {
+      externalSeqRef.current += 1;
+      const currentMeta = projectVersionMeta(current);
+      const incomingMeta = projectVersionMeta(incoming);
+      setExternalPending(currentMeta && incomingMeta
+        ? { base: currentMeta, pending: incomingMeta } : null);
+      return;
+    }
+    // "none" snapshots (duplicates/old fallback polls) never clear a pending
+    // external banner; only an explicit successful refresh may clear it.
+  }
+
   useEffect(() => {
-    if (!id || !busy) return;
+    if (!id) return;
     const path = projectPath(id);
     let closed = false;
     let fallbackTimer: number | undefined;
     const source = new EventSource(`${path}/events?delta=true`);
     source.addEventListener("turn", event => {
       if (closed) return;
-      const turn = JSON.parse(event.data) as Turn;
-      setProject(previous => {
-        if (previous?.id !== id || previous.turns.at(-1)?.id !== turn.id) return previous;
-        return { ...previous, turns: [...previous.turns.slice(0, -1), turn] };
-      });
+      try {
+        const turn = JSON.parse(event.data) as Turn;
+        setProject(previous => {
+          if (previous?.id !== id || previous.turns.at(-1)?.id !== turn.id) return previous;
+          return { ...previous, turns: [...previous.turns.slice(0, -1), turn] };
+        });
+      } catch {
+        // Ignore malformed turn frames.
+      }
     });
     source.onmessage = (event) => {
       if (closed) return;
       try {
         const next = JSON.parse(event.data) as Project;
-        setProject((previous) => previous?.id === id ? next : previous);
+        handleIncomingProject(next);
       } catch {
         // Ignore malformed SSE frames.
       }
@@ -180,12 +285,40 @@ function App() {
       if (closed || fallbackTimer !== undefined) return;
       fallbackTimer = window.setTimeout(async () => {
         fallbackTimer = undefined;
-        if (closed) return;
+        const current = projectRef.current;
+        if (closed || !current || current.id !== id
+          || refreshGateRef.current.active || projectLoadGateRef.current.active
+          || busyOpsRef.current.writing || busyOpsRef.current.importing || busyOpsRef.current.opening) return;
+        const currentMeta = projectVersionMeta(current);
+        if (!currentMeta) return;
+        const startedSignature = projectVersionSignature(currentMeta);
+        const startedExternalSeq = externalSeqRef.current;
+        const started = beginRequest(fallbackGateRef.current, id, "sse_fallback");
+        fallbackGateRef.current = started.gate;
+        if (started.supersededToken !== null) fallbackAbortRef.current?.abort();
+        const controller = new AbortController();
+        fallbackAbortRef.current = controller;
+        const token = started.token;
         try {
-          const next = await request<Project>(path);
-          if (!closed && source.readyState !== EventSource.OPEN) setProject((previous) => previous?.id === id ? next : previous);
+          const next = await requestJson<Project>(path, undefined, controller.signal);
+          if (closed) return;
+          const live = projectRef.current;
+          if (!live || live.id !== id) return;
+          const liveMeta = projectVersionMeta(live);
+          if (!canApplyFallbackResponse(
+            fallbackGateRef.current, token, id, live.id,
+            startedSignature, projectVersionSignature(liveMeta),
+            startedExternalSeq, externalSeqRef.current, controller.signal.aborted,
+          )) return;
+          if (!isFreshProjectSnapshot(
+            liveMeta, projectVersionMeta(next), externalPendingRef.current?.pending,
+          )) return;
+          handleIncomingProject(next);
         } catch {
           // EventSource reconnects automatically.
+        } finally {
+          if (fallbackAbortRef.current === controller) fallbackAbortRef.current = null;
+          fallbackGateRef.current = finishRequest(fallbackGateRef.current, token);
         }
       }, 600);
     };
@@ -193,14 +326,30 @@ function App() {
       closed = true;
       source.close();
       if (fallbackTimer !== undefined) window.clearTimeout(fallbackTimer);
+      fallbackAbortRef.current?.abort();
+      fallbackAbortRef.current = null;
+      fallbackGateRef.current = invalidateRequests(fallbackGateRef.current);
     };
-  }, [id, busy]);
+  }, [id]);
+
+  function rememberOwnTurn(next: Project, kind: string, expectedParent: string | null) {
+    const last = next.turns?.at(-1);
+    if (!last) return;
+    const current = projectRef.current;
+    if (current?.turns?.some((turn) => turn.id === last.id) || !!ownWriteRef.current.turns[last.id]) return;
+    if (last.status !== "running") return;
+    ownWriteRef.current = registerOwnTurn(ownWriteRef.current, last.id, kind, expectedParent);
+  }
 
   useEffect(() => {
     if (!project) return;
     const old = previous.current;
     previous.current = { project: project.id, current: project.current, count: project.revisions.length };
+    const preserve = refreshPreserveRef.current;
+    refreshPreserveRef.current = null;
+    const keepTarget = shouldKeepTargetOnRefresh(preserve, projectVersionMeta(project), target?.id ?? null);
     if (old?.project !== project.id || old.current === project.current) return;
+    if (keepTarget) return;
     setMix(null);
     if (old.count < project.revisions.length) setRedo([]);
     setTarget(null);
@@ -212,11 +361,11 @@ function App() {
     setSelection(null);
     if (current && current.turn_id === lastTurn?.id) {
       setCue({ id: current.id, frame: beforeChange(current), play: false });
-      if (desktop || previewOpen) setPreviewTab("monitor");
+      if ((desktop || previewOpen) && previewTab !== "review") setPreviewTab("monitor");
     } else {
       setCue(null);
     }
-  }, [id, project?.current]);
+  }, [project]);
 
   useEffect(() => {
     const latest = project?.covers.at(-1);
@@ -229,22 +378,37 @@ function App() {
     if (opening || writing || importing) return;
     if (!desktop || window.innerWidth < 1220) setSidebarChoice(null);
     if (next && next === project?.id) return;
+    cancelActiveRefresh();
+    const targetKey = next ?? "__new_project__";
+    const started = beginRequest(projectLoadGateRef.current, targetKey, "open_project");
+    projectLoadGateRef.current = started.gate;
+    if (started.supersededToken !== null) projectLoadAbortRef.current?.abort();
+    const controller = new AbortController();
+    projectLoadAbortRef.current = controller;
+    const token = started.token;
     setOpening(true);
     setError("");
     try {
       const loaded = next
-        ? await request<Project>(projectPath(next))
-        : await request<Project>("/api/projects", {});
+        ? await request<Project>(projectPath(next), undefined, controller.signal)
+        : await request<Project>("/api/projects", {}, controller.signal);
+      if (!isActiveRequest(projectLoadGateRef.current, token, targetKey, controller.signal.aborted)) return;
       if (!next) setEntries((list) => [projectEntry(loaded), ...list]);
       enter(loaded);
     } catch (reason) {
+      if (!isActiveRequest(projectLoadGateRef.current, token, targetKey, controller.signal.aborted)) return;
       setError(message(reason));
     } finally {
-      setOpening(false);
+      const stillActive = isActiveRequest(projectLoadGateRef.current, token, targetKey, controller.signal.aborted);
+      if (projectLoadAbortRef.current === controller) projectLoadAbortRef.current = null;
+      projectLoadGateRef.current = finishRequest(projectLoadGateRef.current, token);
+      if (stillActive) setOpening(false);
     }
   }
 
   function handleWorkspaceUpdated({ project: next, summary }: WorkspaceSyncResponse) {
+    if (projectRef.current && projectRef.current.id !== next.id) return;
+    projectRef.current = next;
     setProject(next);
     setSyncNotice(summary);
     if (!summary || (project?.assets.length && !summary.added_videos)) return;
@@ -261,13 +425,15 @@ function App() {
 
   async function syncBoundWorkspace() {
     if (!project?.workspace_dir || opening || writing || importing || busy) return;
+    const projectId = project.id;
     setImporting(true);
     setError("");
     try {
-      const res = await request<WorkspaceSyncResponse>(`${projectPath(project.id)}/workspace`, { action: "sync" });
+      const res = await request<WorkspaceSyncResponse>(`${projectPath(projectId)}/workspace`, { action: "sync" });
+      if (projectRef.current?.id !== projectId) return;
       handleWorkspaceUpdated(res);
     } catch (reason) {
-      setError(message(reason));
+      if (projectRef.current?.id === projectId) setError(message(reason));
     } finally {
       setImporting(false);
     }
@@ -275,6 +441,7 @@ function App() {
 
   async function importFiles(files: FileList | File[]) {
     if (!project || opening || writing || importing || busy || !files.length) return;
+    const projectId = project.id;
     setImporting(true);
     setError("");
     const errors: string[] = [];
@@ -282,12 +449,15 @@ function App() {
     let imported: LibraryTab | undefined;
     try {
       for (const file of Array.from(files)) {
+        if (projectRef.current?.id !== projectId) break;
         const form = new FormData();
         form.append("file", file);
         try {
           const type = /\.(mp3|wav|ogg|flac|aac|m4a)$/i.test(file.name) ? "sounds"
             : /\.(png|jpe?g)$/i.test(file.name) ? "artwork" : "assets";
-          const next = await request<Project>(`${projectPath(project.id)}/${type}`, form);
+          const next = await request<Project>(`${projectPath(projectId)}/${type}`, form);
+          if (projectRef.current?.id !== projectId) break;
+          projectRef.current = next;
           setProject(next);
           if (type === "assets") {
             const asset = next.assets.at(-1);
@@ -305,6 +475,7 @@ function App() {
           errors.push(`${file.name}: ${message(reason)}`);
         }
       }
+      if (projectRef.current?.id !== projectId) return;
       if (imported && imported !== "video") openLibrary(imported);
       else if (first) {
         setLibrary("video");
@@ -349,14 +520,21 @@ function App() {
 
   const update: UpdateProject = async (path, data, signal) => {
     if (!project || busy || disabled) return null;
+    cancelActiveFallback();
+    const projectId = project.id;
+    const expectedParent = project.current ?? null;
     setWriting(true);
     setError("");
     try {
-      const next = await request<Project>(`${projectPath(project.id)}/${path}`, data, signal);
+      const next = await request<Project>(`${projectPath(projectId)}/${path}`, data, signal);
+      if (projectRef.current?.id !== projectId) return null;
+      rememberOwnTurn(next, "manual_edit", expectedParent);
+      projectRef.current = next;
       setProject(next);
+      reconcileExternalPending(next);
       return next;
     } catch (reason) {
-      if (!signal?.aborted) setError(message(reason));
+      if (!signal?.aborted && projectRef.current?.id === projectId) setError(message(reason));
       return null;
     } finally {
       setWriting(false);
@@ -379,20 +557,27 @@ function App() {
       setPanel("settings");
       return;
     }
+    cancelActiveFallback();
+    const projectId = project.id;
+    const expectedParent = project.current ?? null;
     setWriting(true);
     setError("");
     try {
-      const next = await request<Project>(`${projectPath(project.id)}/turns`, {
+      const next = await request<Project>(`${projectPath(projectId)}/turns`, {
         text: user, selection, cover: previewTab === "assets" && library === "cover" ? design : undefined,
         mix_draft: previewTab === "assets" && library === "audio" && current && mix &&
           JSON.stringify(mix) !== JSON.stringify(current.mix) ? { revision_id: current.id, mix } : undefined,
       });
+      if (projectRef.current?.id !== projectId) return;
+      rememberOwnTurn(next, "chat", expectedParent);
+      projectRef.current = next;
       setProject(next);
+      reconcileExternalPending(next);
       showScanIssues(next);
       setDraft("");
       setSelection(null);
     } catch (reason) {
-      setError(message(reason));
+      if (projectRef.current?.id === projectId) setError(message(reason));
     } finally {
       setWriting(false);
     }
@@ -400,11 +585,12 @@ function App() {
 
   async function stop() {
     if (!project || !lastTurn || !busy || writing) return;
+    const projectId = project.id;
     setWriting(true);
     try {
-      await request(`${projectPath(project.id)}/turns/${lastTurn.id}/stop`, {});
+      await request(`${projectPath(projectId)}/turns/${lastTurn.id}/stop`, {});
     } catch (reason) {
-      setError(message(reason));
+      if (projectRef.current?.id === projectId) setError(message(reason));
     } finally {
       setWriting(false);
     }
@@ -412,19 +598,127 @@ function App() {
 
   async function activate(revision: string | null, action: "undo" | "redo" | "switch" = "switch") {
     if (!project || busy || writing || importing || opening) return;
+    cancelActiveFallback();
+    const projectId = project.id;
+    const expectedParent = project.current ?? null;
+    const registered = registerOwnProjection(ownWriteRef.current, "activate", expectedParent, revision);
+    ownWriteRef.current = registered.state;
     setWriting(true);
     setError("");
     try {
-      const next = await request<Project>(`${projectPath(project.id)}/current`, {
+      const next = await requestJson<Project>(projectCurrentPath(projectId), {
         expected_revision: project.current, revision,
       });
+      if (projectRef.current?.id !== projectId) return;
+      ownWriteRef.current = pruneOwnWriteState(
+        clearOwnProjection(ownWriteRef.current, registered.token), next);
       setTarget(null);
       setCue(null);
+      setExternalPending(null);
       if (action === "undo" && current) setRedo([...redo, current.id]);
       else setRedo(action === "redo" ? redo.slice(0, -1) : []);
+      projectRef.current = next;
       setProject(next);
     } catch (reason) {
-      setError(message(reason));
+      if (projectRef.current?.id === projectId) setError(apiFailureFrom(reason).message);
+    } finally {
+      ownWriteRef.current = clearOwnProjection(ownWriteRef.current, registered.token);
+      setWriting(false);
+    }
+  }
+
+  async function refreshProjectFromServer(preferredRevisionId?: string): Promise<boolean> {
+    const activeProject = projectRef.current;
+    if (!project || !activeProject || activeProject.id !== project.id || opening
+      || projectLoadGateRef.current.active) return false;
+    cancelActiveFallback();
+    const projectId = project.id;
+    const expectedParent = project.current ?? null;
+    const startedSignature = projectVersionSignature(projectVersionMeta(project));
+    const startedExternalSeq = externalSeqRef.current;
+    const started = beginRequest(refreshGateRef.current, projectId, "refresh_project");
+    refreshGateRef.current = started.gate;
+    if (started.supersededToken !== null) refreshAbortRef.current?.abort();
+    const controller = new AbortController();
+    refreshAbortRef.current = controller;
+    const token = started.token;
+    const registered = preferredRevisionId
+      ? registerOwnProjection(ownWriteRef.current, "refresh", expectedParent, preferredRevisionId)
+      : null;
+    if (registered) ownWriteRef.current = registered.state;
+    setError("");
+    try {
+      const next = await requestJson<Project>(projectPath(projectId), undefined, controller.signal);
+      const currentProject = projectRef.current;
+      const currentSignature = projectVersionSignature(projectVersionMeta(currentProject));
+      if (!canApplyRefreshResponse(
+        refreshGateRef.current, token, projectId, currentProject?.id ?? null,
+        startedSignature, currentSignature, controller.signal.aborted,
+      )) {
+        return false;
+      }
+      const nextMeta = projectVersionMeta(next);
+      const preferredExists = !!preferredRevisionId
+        && next.revisions.some((revision) => revision.id === preferredRevisionId);
+      const keepId = preferredExists ? preferredRevisionId : (targetRef.current?.id ?? null);
+      refreshPreserveRef.current = nextMeta && keepId ? makeRefreshPreserve(nextMeta, keepId) : null;
+      if (preferredExists) {
+        setTarget({ kind: "version", id: preferredRevisionId! });
+        setSelection(null);
+        setCue(null);
+      }
+      ownWriteRef.current = pruneOwnWriteState(ownWriteRef.current, next);
+      projectRef.current = next;
+      setProject(next);
+      setExternalPending((pending) => {
+        if (startedExternalSeq === externalSeqRef.current) return null;
+        if (!pending) return null;
+        const nextMeta = projectVersionMeta(next);
+        return nextMeta && diffExternalPending(nextMeta, pending.pending, pending.base).changed ? pending : null;
+      });
+      return true;
+    } catch (reason) {
+      if (canApplyRefreshResponse(
+        refreshGateRef.current, token, projectId, projectRef.current?.id ?? null,
+        startedSignature, projectVersionSignature(projectVersionMeta(projectRef.current)), controller.signal.aborted,
+      )) {
+        setError(apiFailureFrom(reason).message);
+      }
+      return false;
+    } finally {
+      if (registered) ownWriteRef.current = clearOwnProjection(ownWriteRef.current, registered.token);
+      if (refreshAbortRef.current === controller) refreshAbortRef.current = null;
+      refreshGateRef.current = finishRequest(refreshGateRef.current, token);
+    }
+  }
+
+  async function saveCaptionEdit(revisionId: string, captions: Caption[]): Promise<CaptionSaveResult> {
+    if (!project || busy || writing || importing || opening) {
+      return {
+        ok: false,
+        failure: { code: "conflict", message: "当前正在处理其他操作，请稍后再试", retryable: true },
+      };
+    }
+    cancelActiveFallback();
+    const projectId = project.id;
+    setWriting(true);
+    setError("");
+    try {
+      const next = await requestJson<Project>(projectEditsPath(projectId), {
+        expected_revision: revisionId,
+        action: "captions",
+        captions,
+      });
+      if (projectRef.current?.id !== projectId) {
+        return { ok: false, failure: { code: "stale_project", message: "项目已切换，字幕结果已丢弃", retryable: false } };
+      }
+      rememberOwnTurn(next, "caption", revisionId);
+      projectRef.current = next;
+      setProject(next);
+      reconcileExternalPending(next);
+      return { ok: true, project: next };
+    } catch (reason) {
+      return { ok: false, failure: apiFailureFrom(reason) };
     } finally {
       setWriting(false);
     }
@@ -472,6 +766,15 @@ function App() {
   }, []);
 
   const issues = syncNotice?.skipped_errors ?? [];
+  const externalBanner = externalPending && externalDiff?.changed && <div className="banner external-banner" role="status">
+    <div>
+      <strong>检测到外部更新</strong>
+      <p>{externalChangeNotice(externalDiff)}</p>
+    </div>
+    <button type="button" className="plain" disabled={opening || writing || importing}
+      onClick={() => void refreshProjectFromServer()}>刷新项目</button>
+    <IconButton icon="close" label="忽略外部更新提示" onClick={() => setExternalPending(null)} />
+  </div>;
   const scanResult = syncNotice && <div className={`banner scan-result${issues.length ? " has-issues" : ""}`} role="status">
     <div>
       <span>{syncNotice.added_videos + syncNotice.added_sounds + syncNotice.added_images > 0
@@ -539,6 +842,7 @@ function App() {
           <IconButton label="切换预览侧栏" icon="panel" size={21} shortcut="Ctrl Shift B" aria-pressed={previewOpen}
             disabled={!project} onClick={togglePreview} />
         </header>
+        {(desktop || !previewOpen) && externalBanner}
         {(desktop || !previewOpen) && scanResult}
         {error && !previewOpen && <div className="banner error" role="alert">
           <span>{error}</span>
@@ -613,8 +917,18 @@ function App() {
           selection={selection} disabled={disabled || busy} onEdit={(action, range) => void edit(action, range)}
           onManualEdit={manualEdit}
           onTarget={openTarget} onSelect={setSelection} onImport={chooseFiles} onCompose={focusComposer}
-          onActivate={(id) => void activate(id)} />
+          onActivate={(id) => void activate(id)}
+          onUndo={() => { if (current) void activate(current.parent, "undo"); }}
+          onSaveCaption={saveCaptionEdit}
+          onProjectRefresh={refreshProjectFromServer}
+          externalNotice={externalPending && externalDiff?.changed ? externalChangeNotice(externalDiff) : null}
+          onRefreshExternal={() => void refreshProjectFromServer()} />
         <ResizeHandle side="dock" />
+        {!desktop && externalPending && externalDiff?.changed && <div className="preview-notice" role="status">
+          <span>{externalChangeNotice(externalDiff)}</span>
+          <button type="button" className="plain" disabled={opening || writing || importing}
+            onClick={() => void refreshProjectFromServer()}>刷新项目</button>
+        </div>}
         {!desktop && syncNotice && !error && !manualRun && <div className="preview-notice scan-popup">{scanResult}</div>}
         {(manualRun || error || manualFailure) && <div className="preview-notice" role="status">
           {manualRun ? <><span className="status-dot working" />正在生成试看…
@@ -627,7 +941,11 @@ function App() {
         </div>}
       </>}
       {panel && project && health && <WorkspaceDialog panel={panel} project={project} health={health} onHealth={setHealth}
-        onRename={setProject}
+        onRename={(next) => {
+          if (projectRef.current?.id !== next.id) return;
+          projectRef.current = next;
+          setProject(next);
+        }}
         onWorkspaceUpdated={handleWorkspaceUpdated}
         onClose={() => setPanel(null)} />}
       {dragging && <div className="upload-overlay"><Icon name="upload" size={24} /><span>松开以导入素材</span></div>}

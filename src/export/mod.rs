@@ -13,6 +13,8 @@ pub mod delivery;
 
 pub mod package;
 
+pub mod bundle;
+
 pub use snapshot::{
     DEFAULT_START_TIME_TICKS, EXPORT_SNAPSHOT_SCHEMA_VERSION, ExportSnapshot, SnapshotCaption,
     SnapshotClip, SnapshotCue, SnapshotDeliveryStatus, SnapshotMaterial, SnapshotMaterialAudio,
@@ -23,4 +25,16 @@ pub use snapshot::{
     build_export_snapshot_for_revision, build_export_snapshot_for_revision_at,
     build_export_snapshot_for_revision_with_options, build_export_snapshot_with_options,
     collect_material_paths, collect_missing_materials,
+};
+
+pub use bundle::{
+    DELIVERY_COMPATIBILITY_DETAIL_JSON, DELIVERY_COMPATIBILITY_DETAIL_TEXT,
+    DELIVERY_RELINK_REPORT_JSON, DELIVERY_RELINK_REPORT_TEXT, DELIVERY_VERSION_INFO_RELATIVE_PATH,
+    DeliveryDtdStatus, DeliveryMarkerCompatibility, DeliveryObjectCompatibility,
+    DeliveryPackageCompatibilityDetail, DeliveryPackageReferenceReport, DeliveryPackageVersionInfo,
+    DeliveryRelinkError, DeliveryRelinkReport, DeliveryXmlReferenceCheck,
+    DeliveryXmlReferenceStatus, DeliveryXmlReferenceSummary, FcpxmlMediaRef,
+    FixedDeliveryPackageOptions, FixedDeliveryPackageResult, extract_fcpxml_media_refs,
+    publish_fixed_delivery_package, relink_delivery_package_fcpxml,
+    validate_delivery_package_references,
 };

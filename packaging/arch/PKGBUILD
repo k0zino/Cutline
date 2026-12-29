@@ -1,0 +1,74 @@
+# Maintainer: Cutline
+pkgname=cutline
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="AI-native non-destructive multi-track video editing harness"
+arch=('x86_64' 'aarch64')
+url="https://github.com/k0zino/Cutline"
+license=('MIT')
+depends=(
+  'ffmpeg'
+  'glibc'
+  'gcc-libs'
+  'gtk3'
+  'webkit2gtk-4.1'
+  'libsoup3'
+  'glib2'
+  'gdk-pixbuf2'
+  'cairo'
+  'dbus'
+)
+makedepends=(
+  'rust'
+  'nodejs'
+  'npm'
+  'pkgconf'
+)
+optdepends=(
+  'noto-fonts-cjk: 中文字幕与封面字体'
+  'whisper-cpp: 本地离线语音转写后端'
+  'python-faster-whisper: 本地离线语音转写后端（Python）'
+)
+# ring 的 C 目标文件在 GCC LTO 下会与 rustc 链接步骤不兼容，关闭 makepkg 的全局 LTO
+options=('!lto')
+source=("$pkgname-$pkgver.tar.gz")
+sha256sums=('bb39ffd6528ec707174aa7c978851ea5320ecf377ec9ef61c4c54f05ac917be5')
+
+build() {
+  cd "$pkgname-$pkgver"
+
+  export npm_config_cache="$srcdir/npm-cache"
+  export RUSTFLAGS="${RUSTFLAGS:-} --remap-path-prefix=$srcdir=/build"
+  npm --prefix web ci --no-audit --no-fund
+  npm --prefix web run build
+
+  cargo build --release --locked --bin cutline
+  cargo build --release --locked --manifest-path src-tauri/Cargo.toml
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+
+  install -Dm755 target/release/cutline "$pkgdir/usr/bin/cutline"
+  install -Dm755 src-tauri/target/release/cutline-desktop "$pkgdir/usr/bin/cutline-desktop"
+
+  install -d "$pkgdir/usr/share/applications"
+  sed -e 's|@EXEC@|cutline-desktop|' \
+      -e 's|^Icon=.*|Icon=cutline|' \
+      desktop/linux/local.cutline.Cutline.desktop \
+    > "$pkgdir/usr/share/applications/cutline.desktop"
+  chmod 644 "$pkgdir/usr/share/applications/cutline.desktop"
+
+  install -Dm644 desktop/linux/Cutline.svg \
+    "$pkgdir/usr/share/icons/hicolor/scalable/apps/cutline.svg"
+  install -Dm644 src-tauri/icons/32x32.png \
+    "$pkgdir/usr/share/icons/hicolor/32x32/apps/cutline.png"
+  install -Dm644 src-tauri/icons/128x128.png \
+    "$pkgdir/usr/share/icons/hicolor/128x128/apps/cutline.png"
+  install -Dm644 src-tauri/icons/128x128@2x.png \
+    "$pkgdir/usr/share/icons/hicolor/256x256/apps/cutline.png"
+  install -Dm644 src-tauri/icons/icon.png \
+    "$pkgdir/usr/share/icons/hicolor/512x512/apps/cutline.png"
+
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

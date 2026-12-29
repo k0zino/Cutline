@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState, type ReactNode } from "react";
 import * as Menu from "@radix-ui/react-dropdown-menu";
 import * as Tabs from "@radix-ui/react-tabs";
-import { assetPath, comparisonFrame, fetchPreviewStatus, moviePath, posterPath, stamp, type Asset, type Design, type EditAction, type LibraryTab, type Mix, type Project, type Rate, type Revision, type Selection, type UpdateProject } from "./api";
+import { assetPath, comparisonFrame, fetchPreviewStatus, moviePath, posterPath, stamp, type Asset, type Caption, type CaptionSaveResult, type Design, type EditAction, type LibraryTab, type Mix, type Project, type Rate, type Revision, type Selection, type UpdateProject } from "./api";
 import { CoverActions, CoverEditor } from "./CoverEditor";
 import { SoundLibrary } from "./SoundLibrary";
 import { TranscriptPanel } from "./TranscriptPanel";
@@ -9,10 +9,12 @@ import { Icon, IconButton } from "./Icon";
 import { Timeline, previewKey } from "./Timeline";
 import { createPreviewStore, describePreviewEntry, previewMediaPath, previewPollInterval, previewReducer, type PreviewUiState } from "./previewState";
 import { summarizeRevisionChanges } from "./revisionSummary";
+import { ReviewPanel } from "./ReviewPanel";
+import { captionDraftsStorageKey, parseCaptionDrafts, serializeCaptionDrafts, type CaptionDraft } from "./reviewState";
 
 export type Target = { kind: "version" | "asset"; id: string };
 export type Cue = { id: string; frame: number; play: boolean };
-export type PreviewTab = "monitor" | "transcript" | "assets" | "versions";
+export type PreviewTab = "monitor" | "transcript" | "assets" | "versions" | "review";
 
 interface RevisionPreview {
   view: PreviewUiState;
@@ -52,6 +54,11 @@ interface Props {
   onCompose: () => void;
   onImport: () => void;
   onActivate: (id: string) => void;
+  onUndo: () => void;
+  onSaveCaption: (revisionId: string, captions: Caption[]) => Promise<CaptionSaveResult>;
+  onProjectRefresh: (preferredRevisionId?: string) => Promise<boolean>;
+  externalNotice?: string | null;
+  onRefreshExternal?: () => void;
   tab: PreviewTab;
   onTab: (next: PreviewTab | null) => void;
 }
@@ -62,6 +69,36 @@ export function Preview(props: Props) {
   const [previewStore, dispatchPreview] = useReducer(previewReducer, undefined, createPreviewStore);
   const requestSeq = useRef(0);
   const [previewReload, setPreviewReload] = useState(0);
+  const [captionDrafts, setCaptionDrafts] = useState<Record<string, CaptionDraft>>(() => {
+    try {
+      return parseCaptionDrafts(window.localStorage.getItem(captionDraftsStorageKey(project.id)), project.id);
+    } catch {
+      return {};
+    }
+  });
+  const setCaptionDraft = useCallback((key: string, draft: CaptionDraft | null) => {
+    setCaptionDrafts((current) => {
+      if (draft === null) {
+        if (!(key in current)) return current;
+        const next = { ...current };
+        delete next[key];
+        return next;
+      }
+      return { ...current, [key]: draft };
+    });
+  }, []);
+  useEffect(() => {
+    try {
+      const storageKey = captionDraftsStorageKey(project.id);
+      if (Object.keys(captionDrafts).length) {
+        window.localStorage.setItem(storageKey, serializeCaptionDrafts(captionDrafts));
+      } else {
+        window.localStorage.removeItem(storageKey);
+      }
+    } catch {
+      // Storage may be unavailable; the in-memory session draft still works.
+    }
+  }, [project.id, captionDrafts]);
   const revisionKey = version?.id ?? null;
   const media = version ?? source;
   const studio = { ...library, project, disabled, playheads: props.playheads };
@@ -126,6 +163,7 @@ export function Preview(props: Props) {
           <Tabs.Trigger value="transcript"><Icon name="transcript" />台词</Tabs.Trigger>
           <Tabs.Trigger value="assets"><Icon name="media" />素材</Tabs.Trigger>
           <Tabs.Trigger value="versions"><Icon name="versions" />版本</Tabs.Trigger>
+          <Tabs.Trigger value="review"><Icon name="search" />审片</Tabs.Trigger>
         </Tabs.List>
         <div className="dock-actions">
           {tab === "assets" && library.tab === "cover" ? <CoverActions {...studio} /> : actions}
@@ -206,6 +244,15 @@ export function Preview(props: Props) {
             <Icon name="right" size={16} />
           </button>;
         })}
+      </Tabs.Content>
+      <Tabs.Content className="dock-body review-dock" value="review">
+        <ReviewPanel project={project} version={version} disabled={disabled}
+          previewUi={revisionPreview?.view} previewLoading={activePreview?.loading ?? false}
+          onReloadPreview={reloadRevisionPreview}
+          captionDrafts={captionDrafts} onCaptionDraft={setCaptionDraft}
+          onTarget={props.onTarget} onActivate={props.onActivate} onUndo={props.onUndo}
+          onSaveCaption={props.onSaveCaption} onProjectRefresh={props.onProjectRefresh}
+          externalNotice={props.externalNotice} onRefreshExternal={props.onRefreshExternal} />
       </Tabs.Content>
     </Tabs.Root>
   </aside>;

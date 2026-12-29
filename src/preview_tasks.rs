@@ -1,13 +1,18 @@
 //! Version-bound preview tasks and separate commit/preview timing (T08-B).
 //!
-//! This module is transport- and Pi-independent. It does not invoke FFmpeg or
-//! any renderer: callers submit work for a specific revision and either install
-//! a staged preview result through `complete` or record a structured failure.
-//! The default synchronous `agent::render` path is intentionally unchanged.
+//! This module is transport- and Pi-independent. The coordinator itself does
+//! not invoke FFmpeg or any renderer: callers submit work for a specific
+//! revision and either install a staged preview result through `complete` or
+//! record a structured failure. The [`worker`] submodule connects the
+//! coordinator to the real `render::stage` generator and manages preview
+//! ownership/recovery; the default synchronous `agent::render` path is
+//! intentionally unchanged.
+
+pub mod worker;
 
 use std::{
     any::Any,
-    fs, io,
+    fs, io, io::Write as _,
     path::{Path, PathBuf},
     pin::Pin,
     sync::Arc,
@@ -20,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use crate::{
-    project::{PreviewError, PreviewStatus, Project, Revision},
+    project::{PreviewError, PreviewState, PreviewStatus, Project, Revision},
     store::Workspace,
 };
 
@@ -108,11 +113,42 @@ pub enum PreviewTaskOutcome {
     Stale,
 }
 
+/// Attribution and cleanup summary for one revision's preview swap recovery.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PreviewReconcileReport {
+    pub restored_backup: bool,
+    pub restored_legacy_backup: bool,
+    pub discarded_uncommitted_preview: bool,
+    pub removed_committed_backup: bool,
+    pub removed_committed_legacy_backup: bool,
+    pub removed_malformed_backups: usize,
+    pub removed_markers: usize,
+    pub removed_stale_installs: usize,
+    pub removed_stale_temp_files: usize,
+}
+
+/// Persisted metadata for an in-progress atomic preview directory swap.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PreviewSwapMarker {
+    revision_id: Uuid,
+    task_id: Uuid,
+    generation: u64,
+    destination_existed: bool,
+}
+
 /// Coordinates persisted preview tasks against a `Workspace`.
 ///
 /// All state changes are serialized through `Workspace::update` and persisted
 /// with `project.json`. Late results for a replaced task generation or another
 /// revision are rejected without touching files, `current`, or other versions.
+///
+/// This low-level type does not acquire a revision generation lease itself.
+/// Production generation/retry/recovery callers (B03/C05) must enter through
+/// `preview_tasks::worker`/`PreviewWorker`; direct `start`/`complete`/`run_task`
+/// use remains a low-level test and explicit-recovery primitive, and its live
+/// active tasks are not distinguishable from crashed ones by worker recovery.
 pub struct PreviewTaskCoordinator {
     workspace: Arc<Workspace>,
     clock: Arc<dyn TaskClock>,
@@ -189,7 +225,7 @@ impl PreviewTaskCoordinator {
                 let failed = match project.preview_tasks.get(&revision_id) {
                     Some(task) => match task.state {
                         PreviewTaskState::Failed => true,
-                        PreviewTaskState::Playable => !preview_path.is_file(),
+                        PreviewTaskState::Playable => !is_regular_file(&preview_path),
                         PreviewTaskState::Pending | PreviewTaskState::Generating => false,
                     },
                     None => project
@@ -245,6 +281,10 @@ impl PreviewTaskCoordinator {
         handle: PreviewTaskHandle,
         staged: tempfile::TempDir,
     ) -> anyhow::Result<PreviewTaskOutcome> {
+        // Serialize preview directory replacement with recovery/other complete
+        // operations on this workspace; no project state lock is held while
+        // preparing the staged tree.
+        let _swap_guard = self.workspace.preview_lock.lock().await;
         let current = self.task(handle.revision_id).await;
         match current {
             None => return Ok(PreviewTaskOutcome::Stale),
@@ -254,6 +294,13 @@ impl PreviewTaskCoordinator {
             }
             Some(task) if task.state == PreviewTaskState::Generating => {}
             Some(_) => return Ok(PreviewTaskOutcome::Stale),
+        }
+
+        // Reconcile any interrupted prior swap before starting this install.
+        if let Err(error) = reconcile_preview_storage_locked(&self.workspace, handle.revision_id).await {
+            let preview_error = PreviewError::new("preview_install_failed", format!("{error:#}"));
+            let now = self.clock.now_ms();
+            return self.completion_failure(handle, preview_error, error, now).await;
         }
 
         let staged_movie = staged.path().join("preview.mp4");
@@ -270,7 +317,7 @@ impl PreviewTaskCoordinator {
 
         let destination = self.workspace.revision_dir(handle.revision_id);
         let PreparedPreview { dir: prepared_dir, destination_existed } =
-            match prepare_preview_dir(staged.path(), &destination) {
+            match prepare_preview_dir(staged.path(), &destination, handle.revision_id) {
                 Ok(prepared) => prepared,
                 Err(error) => {
                     let preview_error =
@@ -281,9 +328,20 @@ impl PreviewTaskCoordinator {
                         .await;
                 }
             };
+        let backup_path = preview_backup_path(&self.workspace, handle.revision_id);
+        let marker_path = preview_swap_marker_path(&self.workspace, handle.revision_id);
+        let marker = PreviewSwapMarker {
+            revision_id: handle.revision_id,
+            task_id: handle.task_id,
+            generation: handle.generation,
+            destination_existed,
+        };
+        if let Err(error) = write_swap_marker(&self.workspace, &marker) {
+            let preview_error = PreviewError::new("preview_install_failed", format!("{error:#}"));
+            let now = self.clock.now_ms();
+            return self.completion_failure(handle, preview_error, error, now).await;
+        }
         let now = self.clock.now_ms();
-        let mut installed = false;
-        let mut backup: Option<PathBuf> = None;
         let result = self
             .workspace
             .update(|project| {
@@ -306,24 +364,20 @@ impl PreviewTaskCoordinator {
                     now.saturating_sub(started)
                 };
                 anyhow::ensure!(
-                    destination.exists() == destination_existed,
+                    (destination_existed && is_real_directory(&destination))
+                        || (!destination_existed && !path_entry_exists(&destination)),
                     "预览目录在安装期间发生变化"
                 );
+                anyhow::ensure!(!path_entry_exists(&backup_path), "预览备份路径已存在");
                 if destination_existed {
-                    let backup_path = destination
-                        .parent()
-                        .context("预览目录缺少父目录")?
-                        .join(format!(".preview-backup-{}", Uuid::new_v4()));
                     fs::rename(&destination, &backup_path).context("无法备份旧预览目录")?;
                     if let Err(error) = fs::rename(prepared_dir.path(), &destination) {
                         let _ = fs::rename(&backup_path, &destination);
                         return Err(error).context("无法安装新预览目录");
                     }
-                    backup = Some(backup_path);
                 } else {
                     fs::rename(prepared_dir.path(), &destination).context("无法安装预览目录")?;
                 }
-                installed = true;
                 if let Some(task) = project.preview_tasks.get_mut(&handle.revision_id) {
                     task.state = PreviewTaskState::Playable;
                     task.finished_at_ms = Some(now);
@@ -339,23 +393,25 @@ impl PreviewTaskCoordinator {
         match result {
             Ok(PreviewTaskOutcome::Applied) => {
                 let _ = prepared_dir.keep();
-                if let Some(backup) = backup {
-                    let _ = fs::remove_dir_all(backup);
-                }
+                // Backup first, then marker; a crash between leaves the marker
+                // for committed-state cleanup on the next reconciliation.
+                let _ = remove_path(&backup_path);
+                let _ = remove_path(&marker_path);
                 Ok(PreviewTaskOutcome::Applied)
             }
-            Ok(PreviewTaskOutcome::Stale) => Ok(PreviewTaskOutcome::Stale),
+            Ok(PreviewTaskOutcome::Stale) => {
+                if let Err(error) =
+                    reconcile_preview_storage_locked(&self.workspace, handle.revision_id).await
+                {
+                    eprintln!("Cutline: 清理过期预览安装失败: {error:#}");
+                }
+                Ok(PreviewTaskOutcome::Stale)
+            }
             Err(error) => {
-                if installed {
-                    let _ = fs::remove_dir_all(&destination);
-                    if let Some(backup) = backup {
-                        if let Err(restore) = fs::rename(&backup, &destination) {
-                            eprintln!(
-                                "Cutline: 无法恢复旧预览目录 {}: {restore}",
-                                destination.display()
-                            );
-                        }
-                    }
+                if let Err(rollback_error) =
+                    reconcile_preview_storage_locked(&self.workspace, handle.revision_id).await
+                {
+                    eprintln!("Cutline: 无法回滚预览安装: {rollback_error:#}");
                 }
                 let preview_error =
                     PreviewError::new("preview_install_failed", format!("{error:#}"));
@@ -515,6 +571,388 @@ fn panic_error(payload: Box<dyn Any + Send>) -> PreviewError {
     )
 }
 
+/// Path of the revision-attributed backup directory used during a swap.
+fn preview_backup_path(workspace: &Workspace, revision_id: Uuid) -> PathBuf {
+    workspace
+        .dir
+        .join("revisions")
+        .join(format!(".preview-backup-{revision_id}"))
+}
+
+/// Path of the revision-attributed swap marker JSON.
+fn preview_swap_marker_path(workspace: &Workspace, revision_id: Uuid) -> PathBuf {
+    workspace
+        .dir
+        .join("revisions")
+        .join(format!(".preview-swap-{revision_id}.json"))
+}
+
+fn path_entry_exists(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok()
+}
+
+fn is_real_directory(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_dir())
+}
+
+pub(crate) fn is_regular_file(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_ok_and(|metadata| metadata.file_type().is_file())
+}
+
+fn read_swap_marker(path: &Path, revision_id: Uuid) -> (Option<PreviewSwapMarker>, bool) {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return (None, false),
+        Err(_) => return (None, true),
+    };
+    if !metadata.file_type().is_file() {
+        return (None, true);
+    }
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(_) => return (None, true),
+    };
+    let marker = serde_json::from_slice::<PreviewSwapMarker>(&bytes)
+        .ok()
+        .filter(|marker| marker.revision_id == revision_id);
+    (marker, true)
+}
+
+/// Whether this revision has any swap recovery artifacts that need
+/// reconciliation (backup, marker, or revision-prefixed staging leftovers).
+pub(crate) fn preview_swap_artifacts_exist(
+    workspace: &Workspace,
+    revision_id: Uuid,
+    known_revision_ids: &[Uuid],
+) -> bool {
+    let parent = workspace.dir.join("revisions");
+    if path_entry_exists(&preview_backup_path(workspace, revision_id))
+        || path_entry_exists(&preview_swap_marker_path(workspace, revision_id))
+    {
+        return true;
+    }
+    let prefixes = [
+        format!(".preview-install-{revision_id}-"),
+        format!(".preview-marker-{revision_id}-"),
+    ];
+    let target_backup_name = format!(".preview-backup-{revision_id}");
+    let single_revision_target = known_revision_ids.len() == 1;
+    fs::read_dir(&parent).is_ok_and(|entries| {
+        entries.flatten().any(|entry| {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if prefixes.iter().any(|prefix| name.starts_with(prefix)) {
+                return true;
+            }
+            // Another revision's attributed backup is not this revision's
+            // residue. Only an unambiguous single-revision legacy candidate
+            // (real non-symlink directory) needs this revision's reconcile.
+            if !single_revision_target || !name.starts_with(".preview-backup-") {
+                return false;
+            }
+            if name == target_backup_name {
+                return false;
+            }
+            let rest = &name[".preview-backup-".len()..];
+            if rest
+                .parse::<Uuid>()
+                .ok()
+                .is_some_and(|id| known_revision_ids.contains(&id))
+            {
+                return false;
+            }
+            is_real_directory(&entry.path())
+        })
+    })
+}
+
+fn write_swap_marker(
+    workspace: &Workspace,
+    marker: &PreviewSwapMarker,
+) -> anyhow::Result<()> {
+    let parent = workspace.dir.join("revisions");
+    fs::create_dir_all(&parent)?;
+    let path = preview_swap_marker_path(workspace, marker.revision_id);
+    let mut temporary = tempfile::Builder::new()
+        .prefix(&format!(".preview-marker-{}-", marker.revision_id))
+        .tempfile_in(&parent)?;
+    serde_json::to_writer(temporary.as_file_mut(), marker)?;
+    temporary.as_file_mut().flush()?;
+    temporary.as_file().sync_all()?;
+    temporary.persist(&path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+fn list_revision_entries(parent: &Path) -> anyhow::Result<Vec<(PathBuf, String)>> {
+    let entries = match fs::read_dir(parent) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error.into()),
+    };
+    let mut out = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        out.push((
+            entry.path(),
+            entry.file_name().to_string_lossy().into_owned(),
+        ));
+    }
+    Ok(out)
+}
+
+fn remove_path(path: &Path) -> anyhow::Result<()> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error.into()),
+    };
+    if metadata.file_type().is_dir() {
+        fs::remove_dir_all(path)?;
+    } else {
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
+fn remove_matching_entries(parent: &Path, prefix: &str) -> anyhow::Result<usize> {
+    let mut removed = 0;
+    for (path, name) in list_revision_entries(parent)? {
+        if name.starts_with(prefix) {
+            remove_path(&path)?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReconcileMode {
+    /// Raw Pending/Generating or legacy project with no record: uncommitted
+    /// replacement crash, restore the old backup and discard uncommitted installs.
+    Uncommitted,
+    /// Raw Playable/Saved: keep the destination (or its absence) untouched and
+    /// only clean attributable leftovers (preserves preview_missing).
+    Cleanup,
+    /// Raw Failed: an explicit recovery may coexist with an uncommitted swap
+    /// marker/backup; preserve/restore old playable bytes but never mark Playable.
+    FailedPreserve,
+}
+
+/// Reconcile preview swap artifacts for a committed revision under the
+/// workspace preview lock.
+///
+/// Raw persisted `Pending`/`Generating` (or a legacy project with no explicit
+/// preview record) is an uncommitted swap and may restore an old backup. Raw
+/// `Playable`/`Saved` keeps the destination (or its absence) untouched and only
+/// cleans attributable leftovers, so a committed preview whose file disappeared
+/// stays `preview_missing` and is regenerated as a new generation. Raw `Failed`
+/// can legally coexist with an uncommitted swap backup after an explicit
+/// `PreviewTaskCoordinator::fail`: attributable old playable bytes are restored
+/// (or preserved untouched if unattributed/ambiguous) while the task state
+/// remains Failed and never becomes playable.
+///
+/// Revision-attributed backups are always safe to inspect; legacy unattributed
+/// real-directory `.preview-backup-*` candidates are adopted only when the
+/// project has a single revision and either (a) the revision is the sole active
+/// task (uncommitted rollback, even if the destination exists), (b) the
+/// committed record is cleaned up (Playable/Saved), or (c) a Failed record has
+/// no destination or a valid marker indicating an uncommitted replacement; and
+/// exactly one candidate exists.
+pub async fn reconcile_preview_storage(
+    workspace: &Workspace,
+    revision_id: Uuid,
+) -> anyhow::Result<PreviewReconcileReport> {
+    workspace.snapshot().await.revision(revision_id)?;
+    let _guard = workspace.preview_lock.lock().await;
+    reconcile_preview_storage_locked(workspace, revision_id).await
+}
+
+async fn reconcile_preview_storage_locked(
+    workspace: &Workspace,
+    revision_id: Uuid,
+) -> anyhow::Result<PreviewReconcileReport> {
+    let snapshot = workspace.snapshot().await;
+    snapshot.revision(revision_id)?;
+    let raw_preview_state = snapshot
+        .preview_record(revision_id)
+        .map(|status| status.state);
+    // Distinguish an uncommitted replacement crash from a committed preview
+    // whose media subsequently disappeared. Derived `preview_status` reports
+    // `preview_missing` for the latter, so it must not be used to classify the
+    // original state.
+    let mode = match raw_preview_state {
+        None | Some(PreviewState::Pending) | Some(PreviewState::Generating) => {
+            ReconcileMode::Uncommitted
+        }
+        Some(PreviewState::Failed) => ReconcileMode::FailedPreserve,
+        Some(PreviewState::Playable) | Some(PreviewState::Saved) => ReconcileMode::Cleanup,
+    };
+    let known_revision_ids: Vec<Uuid> = snapshot.revisions.iter().map(|rev| rev.id).collect();
+    let active: Vec<&PreviewTask> = snapshot
+        .preview_tasks
+        .values()
+        .filter(|task| task.state.is_active())
+        .collect();
+    // Legacy unattributed backups are only adopted when the project has a
+    // single revision and the target is the sole active task (or for
+    // committed cleanup); otherwise attribution would be ambiguous.
+    let sole_active_task_is_target = known_revision_ids.len() == 1
+        && active.len() == 1
+        && active[0].revision_id == revision_id;
+    reconcile_swap_files(
+        workspace,
+        revision_id,
+        mode,
+        &known_revision_ids,
+        sole_active_task_is_target,
+    )
+}
+
+fn reconcile_swap_files(
+    workspace: &Workspace,
+    revision_id: Uuid,
+    mode: ReconcileMode,
+    known_revision_ids: &[Uuid],
+    sole_active_task_is_target: bool,
+) -> anyhow::Result<PreviewReconcileReport> {
+    let parent = workspace.dir.join("revisions");
+    fs::create_dir_all(&parent)?;
+    let destination = workspace.revision_dir(revision_id);
+    let backup = preview_backup_path(workspace, revision_id);
+    let marker_path = preview_swap_marker_path(workspace, revision_id);
+    let (marker, marker_entry_exists) = read_swap_marker(&marker_path, revision_id);
+    let destination_entry_exists = path_entry_exists(&destination);
+    let target_backup_entry_exists = path_entry_exists(&backup);
+    let target_backup_is_real_dir = is_real_directory(&backup);
+    let target_backup_malformed = target_backup_entry_exists && !target_backup_is_real_dir;
+    let single_revision_target = known_revision_ids.len() == 1;
+    let target_backup_name = format!(".preview-backup-{revision_id}");
+    let entries = list_revision_entries(&parent)?;
+    // Only real, non-symlink directories count as legacy backup candidates;
+    // malformed legacy entries are foreign/ambiguous and are never touched.
+    let legacy_backups: Vec<PathBuf> = entries
+        .iter()
+        .filter_map(|(path, name)| {
+            let rest = name.strip_prefix(".preview-backup-")?;
+            if name == &target_backup_name {
+                return None;
+            }
+            if rest
+                .parse::<Uuid>()
+                .ok()
+                .is_some_and(|id| known_revision_ids.contains(&id))
+            {
+                return None;
+            }
+            is_real_directory(path).then(|| path.clone())
+        })
+        .collect();
+    let install_prefix = format!(".preview-install-{revision_id}-");
+    let marker_temp_prefix = format!(".preview-marker-{revision_id}-");
+    let mut report = PreviewReconcileReport::default();
+
+    if mode == ReconcileMode::Cleanup {
+        if target_backup_entry_exists {
+            remove_path(&backup)?;
+            report.removed_committed_backup = true;
+        }
+        if single_revision_target && legacy_backups.len() == 1 {
+            remove_path(&legacy_backups[0])?;
+            report.removed_committed_legacy_backup = true;
+        }
+        if marker_entry_exists {
+            remove_path(&marker_path)?;
+            report.removed_markers += 1;
+        }
+        report.removed_stale_installs += remove_matching_entries(&parent, &install_prefix)?;
+        report.removed_stale_temp_files += remove_matching_entries(&parent, &marker_temp_prefix)?;
+        return Ok(report);
+    }
+
+    if mode == ReconcileMode::FailedPreserve {
+        let marker_destination_existed = marker
+            .as_ref()
+            .is_some_and(|marker| marker.destination_existed);
+        if target_backup_malformed {
+            remove_path(&backup)?;
+            report.removed_malformed_backups += 1;
+        }
+        let legacy_candidate = single_revision_target && legacy_backups.len() == 1;
+        let restore_candidate = if target_backup_is_real_dir {
+            Some((backup.clone(), false))
+        } else if legacy_candidate {
+            Some((legacy_backups[0].clone(), true))
+        } else {
+            None
+        };
+        if let Some((backup_path, legacy)) = restore_candidate {
+            // An attributable target backup always belongs to this revision;
+            // restore it over the destination (window 2) or create it there
+            // (window 1) so old playable bytes are not lost. Unattributed
+            // single-revision legacy backups are only restored when the
+            // destination is missing or a valid marker proves it was moved.
+            let should_restore = !legacy || !destination_entry_exists || marker_destination_existed;
+            if should_restore {
+                if destination_entry_exists {
+                    remove_path(&destination)?;
+                    report.discarded_uncommitted_preview = true;
+                }
+                fs::rename(&backup_path, &destination)
+                    .context("无法恢复失败任务的旧预览备份")?;
+                report.restored_backup = true;
+                report.restored_legacy_backup = legacy;
+            }
+        } else if marker.as_ref().is_some_and(|marker| !marker.destination_existed)
+            && destination_entry_exists
+        {
+            remove_path(&destination)?;
+            report.discarded_uncommitted_preview = true;
+        }
+        if marker_entry_exists {
+            remove_path(&marker_path)?;
+            report.removed_markers += 1;
+        }
+        report.removed_stale_installs += remove_matching_entries(&parent, &install_prefix)?;
+        report.removed_stale_temp_files += remove_matching_entries(&parent, &marker_temp_prefix)?;
+        return Ok(report);
+    }
+
+    let chosen_backup = if target_backup_is_real_dir {
+        Some((backup.clone(), false))
+    } else if sole_active_task_is_target && legacy_backups.len() == 1 {
+        Some((legacy_backups[0].clone(), true))
+    } else {
+        None
+    };
+    if target_backup_malformed {
+        // The target-specific backup path is reserved for this revision; a
+        // file or symlink there is malformed residue. Removing the entry via
+        // remove_path never follows a symlink and never deletes foreign bytes.
+        remove_path(&backup)?;
+        report.removed_malformed_backups += 1;
+    }
+    if let Some((backup_path, legacy)) = chosen_backup {
+        if destination_entry_exists {
+            remove_path(&destination)?;
+            report.discarded_uncommitted_preview = true;
+        }
+        fs::rename(&backup_path, &destination).context("无法恢复旧预览备份")?;
+        report.restored_backup = true;
+        report.restored_legacy_backup = legacy;
+    } else if marker.as_ref().is_some_and(|marker| !marker.destination_existed)
+        && destination_entry_exists
+    {
+        remove_path(&destination)?;
+        report.discarded_uncommitted_preview = true;
+    }
+    if marker_entry_exists {
+        remove_path(&marker_path)?;
+        report.removed_markers += 1;
+    }
+    report.removed_stale_installs += remove_matching_entries(&parent, &install_prefix)?;
+    report.removed_stale_temp_files += remove_matching_entries(&parent, &marker_temp_prefix)?;
+    Ok(report)
+}
+
 struct PreparedPreview {
     dir: tempfile::TempDir,
     destination_existed: bool,
@@ -522,15 +960,21 @@ struct PreparedPreview {
 
 /// Build a complete replacement directory beside the revision directory while
 /// holding no project state lock. The final state update swaps it into place.
-fn prepare_preview_dir(staged: &Path, destination: &Path) -> anyhow::Result<PreparedPreview> {
+fn prepare_preview_dir(
+    staged: &Path,
+    destination: &Path,
+    revision_id: Uuid,
+) -> anyhow::Result<PreparedPreview> {
     let parent = destination.parent().context("预览目录缺少父目录")?;
     fs::create_dir_all(parent).context("无法创建版本目录")?;
-    let destination_existed = destination.exists();
-    if destination_existed {
-        anyhow::ensure!(destination.is_dir(), "预览安装目标不是目录");
-    }
+    let destination_existed = match fs::symlink_metadata(destination) {
+        Ok(metadata) if metadata.file_type().is_dir() => true,
+        Ok(_) => anyhow::bail!("预览安装目标不是真实目录"),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error.into()),
+    };
     let dir = tempfile::Builder::new()
-        .prefix(".preview-install-")
+        .prefix(&format!(".preview-install-{revision_id}-"))
         .tempdir_in(parent)?;
     if destination_existed {
         copy_tree(destination, dir.path())?;
@@ -541,7 +985,7 @@ fn prepare_preview_dir(staged: &Path, destination: &Path) -> anyhow::Result<Prep
             continue;
         }
         let target = dir.path().join(entry.file_name());
-        if target.exists() {
+        if path_entry_exists(&target) {
             let metadata = fs::symlink_metadata(&target)?;
             anyhow::ensure!(
                 metadata.file_type().is_file(),

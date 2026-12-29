@@ -1,0 +1,20 @@
+{
+  "name": "cutline",
+  "displayName": "Cutline",
+  "version": "0.1.0",
+  "description": "Local Cutline video editing MCP server with an agent playbook skill for multi-track projects",
+  "author": {
+    "name": "Cutline"
+  },
+  "license": "MIT",
+  "keywords": [
+    "video",
+    "editing",
+    "cutline",
+    "mcp",
+    "fcpxml",
+    "srt"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json"
+}

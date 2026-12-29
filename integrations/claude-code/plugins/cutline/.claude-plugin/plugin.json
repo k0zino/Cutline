@@ -1,0 +1,34 @@
+{
+  "name": "cutline",
+  "displayName": "Cutline",
+  "version": "0.1.0",
+  "description": "Local Cutline video editing MCP server and playbook skill",
+  "author": {
+    "name": "Cutline"
+  },
+  "license": "MIT",
+  "keywords": [
+    "video",
+    "editing",
+    "cutline",
+    "mcp",
+    "fcpxml",
+    "srt"
+  ],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "userConfig": {
+    "cutline_bin": {
+      "type": "file",
+      "title": "Cutline executable",
+      "description": "Optional absolute path to the cutline binary; omit to use PATH",
+      "required": false
+    },
+    "cutline_data": {
+      "type": "directory",
+      "title": "Cutline data directory",
+      "description": "Optional shared Cutline data directory; omit for the default per-user data directory",
+      "required": false
+    }
+  }
+}

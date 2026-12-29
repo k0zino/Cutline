@@ -3,6 +3,7 @@
 @import "./conversation.css";
 @import "./preview.css";
 @import "./studio.css";
+@import "./review.css";
 
 @font-face {
   font-family: Inter;

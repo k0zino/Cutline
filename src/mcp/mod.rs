@@ -7,9 +7,13 @@
 //! exporters (`export_timeline`) without Pi session tokens, an HTTP server, or
 //! `CUTLINE_URL`/`CUTLINE_INTERNAL_TOKEN`/`CUTLINE_PROJECT_ID`.
 //!
-//! Write/media tools (import, transcribe, apply_edit, preview, cover/audio)
-//! are intentionally not registered yet; see the task handoff for remaining
-//! T07/T08/T29/media dependencies.
+//! Media/edit workflow is exposed only through the restricted action-based
+//! `project_task` tool (open/import/view_frames/transcribe/apply_edit/preview/
+//! export plus job_status/job_cancel), never as arbitrary shell/read/write
+//! tools. Ordinary `apply_edit` goes through the B01 single-commit
+//! application transaction (explicit fixed parent, request_id ledger replay
+//! and top-level commit credential) and binds preview generation to the
+//! committed revision UUID through the B02 worker entry points.
 //!
 //! Protocol notes for reviewers:
 //! - Objects without an `id` are notifications and never produce responses

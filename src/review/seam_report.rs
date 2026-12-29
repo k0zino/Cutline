@@ -1,8 +1,9 @@
 //! T14-A：纯函数、显式输入的接缝风险报告。
 //!
-//! 只做结构化报告：不读取 `Project`/`Store`/文件，不调用 FFmpeg 或外部音频工具，
-//! 不修改输入，不执行 T14-B 的安全重试、剪前剪后试听、局部恢复、匿名投票或 API/Pi
-//! 接入。所有时间线/源区间均为左闭右开整数帧；音频窗口为毫秒。
+//! 本模块只做结构化报告：不读取 `Project`/`Store`/文件，不调用 FFmpeg 或外部音频工具，
+//! 不修改输入。所有时间线/源区间均为左闭右开整数帧；音频窗口为毫秒。
+//! C05 的版本记录桥接、剪前剪后试听、安全修正试验与 HTTP 入口在 `review::mod`
+//! 与 `review::audition` 中实现；匿名投票统计仍不在本轮范围。
 //!
 //! 关键契约：
 //! - `audio: None`、空音频分析或缺少所需分析时，必须报告缺失项并把该接缝视为
@@ -217,6 +218,7 @@ pub enum SeamKind {
     RemoveWords,
     RestorePause,
     Manual,
+    PauseTrim,
 }
 
 impl SeamKind {
@@ -225,6 +227,7 @@ impl SeamKind {
             Self::RemoveWords => "remove_words",
             Self::RestorePause => "restore_pause",
             Self::Manual => "manual",
+            Self::PauseTrim => "pause_trim",
         }
     }
 }
@@ -1107,6 +1110,20 @@ impl SeamReviewReport {
         let mut seams: Vec<&SeamRisk> = self.seams.iter().collect();
         sort_seams_for_top(&mut seams);
         seams.into_iter().take(limit).collect()
+    }
+
+    /// Stable full seam ordering shared with `top_risks`:
+    /// risk level (high > medium > unknown > low > none), score descending,
+    /// timeline frame ascending, then seam id lexicographically.
+    pub fn ordered_seams(&self) -> Vec<&SeamRisk> {
+        let mut seams: Vec<&SeamRisk> = self.seams.iter().collect();
+        sort_seams_for_top(&mut seams);
+        seams
+    }
+
+    /// Look up one seam in a built report without recomputing risk.
+    pub fn seam_by_id(&self, seam_id: &str) -> Option<&SeamRisk> {
+        self.seams.iter().find(|seam| seam.seam_id == seam_id)
     }
 
     /// Compact report for text-only clients: confirmation state, missing inputs,
@@ -2461,7 +2478,7 @@ fn evaluate_seam(
     }
     let mut adjacent_flush = false;
     if let (Some(l), Some(r)) = (left, right) {
-        if !(seam.kind == SeamKind::RemoveWords && same_clip) {
+        if !(matches!(seam.kind, SeamKind::RemoveWords | SeamKind::PauseTrim) && same_clip) {
             let flush = l.timeline_range.end_frame == seam.timeline_frame
                 && r.timeline_range.start_frame == seam.timeline_frame
                 && l.timeline_range.end_frame == r.timeline_range.start_frame;
@@ -2573,7 +2590,7 @@ fn evaluate_seam(
             format!("left_source={ls} right_source={rs}"),
             "恢复接缝跨越不同来源片段，无法从单一原始素材恢复停顿",
         );
-    } else if seam.kind == SeamKind::RemoveWords
+    } else if matches!(seam.kind, SeamKind::RemoveWords | SeamKind::PauseTrim)
         && let (Some(ls), Some(rs)) = (&left_source, &right_source)
         && ls != rs
     {
@@ -2585,7 +2602,9 @@ fn evaluate_seam(
         );
     }
     if let (Some(clip), Some(frame)) = (left, seam.left_source_frame) {
-        if seam.kind == SeamKind::RestorePause || (seam.kind == SeamKind::RemoveWords && !same_clip) {
+        if seam.kind == SeamKind::RestorePause
+            || (matches!(seam.kind, SeamKind::RemoveWords | SeamKind::PauseTrim) && !same_clip)
+        {
             if clip.source_range.end_frame != frame {
                 factors.add(
                     RiskFactorCode::SourceBoundaryMismatch,
@@ -2600,7 +2619,9 @@ fn evaluate_seam(
         }
     }
     if let (Some(clip), Some(frame)) = (right, seam.right_source_frame) {
-        if seam.kind == SeamKind::RestorePause || (seam.kind == SeamKind::RemoveWords && !same_clip) {
+        if seam.kind == SeamKind::RestorePause
+            || (matches!(seam.kind, SeamKind::RemoveWords | SeamKind::PauseTrim) && !same_clip)
+        {
             if clip.source_range.start_frame != frame {
                 factors.add(
                     RiskFactorCode::SourceBoundaryMismatch,
@@ -2626,7 +2647,9 @@ fn evaluate_seam(
     let restored_explicit_empty =
         seam.restored_source_range.is_some_and(|range| range.end_frame <= range.start_frame);
     let effective_range = match seam.kind {
-        SeamKind::RemoveWords => removed_range.or(restored_range).or(gap_from_frames),
+        SeamKind::RemoveWords | SeamKind::PauseTrim => {
+            removed_range.or(restored_range).or(gap_from_frames)
+        }
         SeamKind::RestorePause => {
             if restored_explicit_empty {
                 // Explicit empty restored range is an error-like risk, never a
@@ -2643,7 +2666,7 @@ fn evaluate_seam(
     let mut source_margin_after = None;
 
     match seam.kind {
-        SeamKind::RemoveWords => {
+        SeamKind::RemoveWords | SeamKind::PauseTrim => {
             if let Some(range) = effective_range {
                 let containing = [left, right]
                     .into_iter()
@@ -3719,7 +3742,7 @@ fn evaluate_seam(
     let mut protection_mapping_complete = true;
     let point_interval = seam_point_interval(seam.timeline_frame);
     match seam.kind {
-        SeamKind::RemoveWords => {
+        SeamKind::RemoveWords | SeamKind::PauseTrim => {
             if let Some(range) = effective_range {
                 let containing = [left, right]
                     .into_iter()

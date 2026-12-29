@@ -46,3 +46,11 @@ description: High-craft multi-track video editing workflows and `cutline` CLI re
   cutline export srt subtitles.srt
   cutline export fcpxml timeline.fcpxml
   ```
+
+## 4. Speech Index, Semantic Cut, Pause Restore & Review (Same Service as MCP)
+1. Transcribe the source (`transcribe_audio`), create a fixed initial version with `apply_edit`, then build an index via `apply_edit(speech={action:"speech_index_build", input:{expected_revision:"v1"}})`.
+2. Read short clip/sentence/word/join IDs with `inspect_project(speech={action:"speech_index", input:{index_snapshot:"idx-..."}})`. Compact output lists `words wN:text` and `join=... breath=...`.
+3. Delete/restore by word/join reference only: `apply_edit` with `schema:"cutline.speech.v1"`, `project_id`, fixed `expected_revision`, `index_snapshot`, stable `request_id`, `edits` (`remove_words`, `restore_pause: one_breath`, `cover_speech`). Do not hand-calculate frames or mix manual fields; same `request_id` and content replays the original commit.
+4. Natural pauses: `apply_edit(speech={action:"speech_analyze", ...})` (defaults to local audio evidence windows and conservative speaker baseline), then `apply_pause_candidate` with the returned `candidate_id`.
+5. Review/audition are read-only: `inspect_project(speech={action:"speech_review", input:{version:"vN"}})` and `speech_audition` with `seam_id`. Speech responses are text/JSON only and never include absolute workspace paths or tokens.
+6. Internal bridge auth is workspace-session scoped: missing/forged tokens are 403, and the session token is 403 after a turn stops or when no Pi turn is active. Because the token is stable for one Workspace session (not per-turn), a later active Pi turn in the same session can authorize the same token again; treat it as a workspace-session capability, not a permanent one-shot turn credential.

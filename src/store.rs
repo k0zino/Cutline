@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
+    future::Future,
     io::Write,
     path::{Path, PathBuf},
     sync::Arc,
@@ -13,8 +14,19 @@ use tokio::sync::{Mutex, OwnedMutexGuard, watch};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::project::{
-    Asset, PreviewError, PreviewState, PreviewStatus, Project, Revision, Status, ToolStep, Turn, TurnUsage,
+tokio::task_local! {
+    /// Pointer identity of the Workspace whose held turn writer may be reused
+    /// by the T07 commit transaction in this task. Installed only through
+    /// [`scope_with_turn_writer`] with a live [`TurnWriterGuard`].
+    static HELD_TURN_WRITER: usize;
+}
+
+use crate::{
+    application::speech::protection,
+    project::{
+        Asset, PreviewError, PreviewState, PreviewStatus, Project, Revision, Status, ToolStep, Turn,
+        TurnUsage,
+    },
 };
 
 #[derive(Serialize)]
@@ -176,6 +188,36 @@ struct State {
     cancel: Option<CancellationToken>,
 }
 
+/// Proof token for a workspace writer held for the whole lifetime of one Pi
+/// turn. The guard is not reentrant and cannot be cloned; dropping it releases
+/// the writer only after every task-local reuse scope and turn reference ends.
+pub(crate) struct TurnWriterGuard {
+    _guard: OwnedMutexGuard<()>,
+    workspace_id: usize,
+}
+
+/// Run `future` with permission to reuse the live writer held by `guard` in
+/// [`crate::session::commit_revision`]. The task-local value carries the exact
+/// Workspace pointer identity; a task, another Workspace, or a task without a
+/// live `TurnWriterGuard` reference still takes the normal writer lock and
+/// observes `WriterBusy`.
+pub(crate) async fn scope_with_turn_writer<F>(
+    guard: &TurnWriterGuard,
+    future: F,
+) -> F::Output
+where
+    F: Future,
+{
+    HELD_TURN_WRITER.scope(guard.workspace_id, future).await
+}
+
+/// True only inside [`scope_with_turn_writer`] for this exact Workspace.
+pub(crate) fn workspace_writer_reused(workspace: &Workspace) -> bool {
+    HELD_TURN_WRITER
+        .try_with(|workspace_id| *workspace_id == workspace as *const Workspace as usize)
+        .unwrap_or(false)
+}
+
 pub struct Workspace {
     pub dir: PathBuf,
     pub preview_lock: Mutex<()>,
@@ -230,6 +272,16 @@ impl Workspace {
 
     pub fn acquire(&self) -> anyhow::Result<OwnedMutexGuard<()>> {
         self.writer.clone().try_lock_owned().context("当前项目正在处理素材或执行剪辑")
+    }
+
+    /// Acquire the unique workspace writer for an active embedded Pi turn and
+    /// keep it held until the returned proof token is dropped. This is the only
+    /// way to obtain a writer that T07 may reuse via [`scope_with_turn_writer`].
+    pub(crate) fn acquire_turn_writer(&self) -> anyhow::Result<TurnWriterGuard> {
+        Ok(TurnWriterGuard {
+            _guard: self.acquire()?,
+            workspace_id: self as *const Self as usize,
+        })
     }
 
     /// Select small pieces of state without cloning every revision and reply.
@@ -439,15 +491,29 @@ impl Workspace {
     pub async fn save_revision_only(&self, revision: Revision) -> anyhow::Result<()> {
         let revision_id = revision.id;
         let started = Instant::now();
-        self.update(|project| {
+        let mut protection_rollback = None;
+        let result = self.update(|project| {
             anyhow::ensure!(project.current == revision.parent, "版本已变化");
             project.validate_new_revision(&revision)?;
+            let prepared = protection::prepare_child_sync(&self.dir, project, &revision)
+                .map_err(|error| anyhow::anyhow!("保护区域校验失败：{error}"))?;
+            if let Some(prepared) = prepared.as_ref() {
+                let rollback = protection::commit_prepared_sync(&self.dir, prepared)
+                    .map_err(|error| anyhow::anyhow!("保护记录写入失败：{error}"))?;
+                protection_rollback = Some(rollback);
+            }
             project.turn_mut(revision.turn_id)?.revision = Some(revision.id);
             project.current = Some(revision_id);
             project.revisions.push(revision);
             project.previews.insert(revision_id, PreviewStatus::saved());
             Ok(())
-        }).await?;
+        }).await;
+        if let Err(error) = result {
+            if let Some(rollback) = protection_rollback.as_ref() {
+                let _ = protection::rollback_prepared_sync(&self.dir, rollback);
+            }
+            return Err(error);
+        }
         let elapsed_ms = elapsed_ms(started);
         if let Err(error) = self.update(|project| project.set_commit_elapsed_ms(revision_id, elapsed_ms)).await {
             eprintln!("Cutline: 未能记录版本提交耗时: {error:#}");
@@ -460,10 +526,18 @@ impl Workspace {
         let destination = self.revision_dir(revision.id);
         let revision_id = revision.id;
         let mut installed = false;
+        let mut protection_rollback = None;
         let started = Instant::now();
         let result = self.update(|project| {
             anyhow::ensure!(project.current == revision.parent, "版本已变化");
             project.validate_new_revision(&revision)?;
+            let prepared = protection::prepare_child_sync(&self.dir, project, &revision)
+                .map_err(|error| anyhow::anyhow!("保护区域校验失败：{error}"))?;
+            if let Some(prepared) = prepared.as_ref() {
+                let rollback = protection::commit_prepared_sync(&self.dir, prepared)
+                    .map_err(|error| anyhow::anyhow!("保护记录写入失败：{error}"))?;
+                protection_rollback = Some(rollback);
+            }
             project.turn_mut(revision.turn_id)?.revision = Some(revision_id);
             fs::rename(staged.path(), &destination).context("无法保存剪辑文件")?;
             installed = true;
@@ -476,10 +550,18 @@ impl Workspace {
                 let _ = fs::remove_dir_all(&destination);
             }
         });
+        if let Err(error) = result {
+            if let Some(rollback) = protection_rollback.as_ref() {
+                let _ = protection::rollback_prepared_sync(&self.dir, rollback);
+            }
+            if installed {
+                let _ = fs::remove_dir_all(&destination);
+            }
+            return Err(error);
+        }
         if installed {
             let _ = staged.keep();
         }
-        result?;
         let elapsed_ms = elapsed_ms(started);
         if let Err(error) = self.update(|project| project.set_commit_elapsed_ms(revision_id, elapsed_ms)).await {
             eprintln!("Cutline: 未能记录版本提交耗时: {error:#}");
@@ -499,4 +581,36 @@ fn persist(dir: &Path, project: &Project) -> anyhow::Result<()> {
     file.as_file().sync_all()?;
     file.persist(dir.join("project.json"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod turn_writer_reuse_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn scoped_turn_writer_reuse_is_exact_workspace_and_scope_only() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(&temp.path().join("data")).expect("store");
+        let first = store.create("first".into()).await.expect("first");
+        let second = store.create("second".into()).await.expect("second");
+        let ws1 = store.get(first.id).await.expect("ws1");
+        let ws2 = store.get(second.id).await.expect("ws2");
+
+        let guard = ws1.acquire_turn_writer().expect("hold turn writer");
+        assert!(!workspace_writer_reused(&ws1), "outside scope no reuse");
+        assert!(ws1.acquire().is_err(), "held writer blocks other tasks");
+        scope_with_turn_writer(&guard, async {
+            assert!(workspace_writer_reused(&ws1));
+            assert!(!workspace_writer_reused(&ws2), "pointer identity prevents other workspace reuse");
+            assert!(ws1.acquire().is_err(), "reuse scope never releases the unique guard");
+            assert!(ws2.acquire().is_ok(), "other workspace still acquires normally");
+            let ws1_for_task = ws1.clone();
+            let spawned = tokio::spawn(async move { workspace_writer_reused(&ws1_for_task) }).await.expect("spawn");
+            assert!(!spawned, "task-local scope does not leak into unrelated spawned tasks");
+        })
+        .await;
+        assert!(!workspace_writer_reused(&ws1));
+        drop(guard);
+        assert!(ws1.acquire().is_ok(), "drop releases the turn writer");
+    }
 }

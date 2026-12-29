@@ -1,0 +1,492 @@
+{
+  "schema_version": 1,
+  "scope": "Cutline 0.2 Alpha 提案",
+  "baseline_head": "58c3086",
+  "baseline_includes_uncommitted_files": true,
+  "description": "静态分派清单，依赖表示报告验收通过，状态由协调人另记。目录结尾 / 表示该目录下必要文件。",
+  "tasks": [
+    {
+      "id": "A01",
+      "title": "把重复剪辑固定成可重放的失败用例",
+      "role": "Rust 集成测试，独立于 B01 和 B03",
+      "depends_on": [],
+      "write_scope": [
+        "tests/mcp_edit_retry.rs"
+      ],
+      "evidence": "docs/evidence/alpha/A01.md",
+      "card": "docs/alpha/cards/A01.md",
+      "dispatch": "在 Cutline 的完整工作区中执行 docs/alpha/cards/A01.md，只接 A01。先读 docs/alpha/README.md 的协作约定、对应契约与验收场景，核对基线、前置证据及已有改动。本卡无前置卡。在卡片范围内动手，先固定判断再改动。实际执行验证，记录反例和未测项。只写自己的报告 docs/evidence/alpha/A01.md，不替别人改进度，不提交、不发布。"
+    },
+    {
+      "id": "A02",
+      "title": "确认导入、导出和长任务的副作用边界",
+      "role": "独立协议复核与文件保护测试",
+      "depends_on": [],
+      "write_scope": [
+        "tests/mcp_media_boundaries.rs",
+        "tests/mcp_job_lifecycle.rs"
+      ],
+      "evidence": "docs/evidence/alpha/A02.md",
+      "card": "docs/alpha/cards/A02.md",
+      "dispatch": "在 Cutline 的完整工作区中执行 docs/alpha/cards/A02.md，只接 A02。先读 docs/alpha/README.md 的协作约定、对应契约与验收场景，核对基线、前置证据及已有改动。本卡无前置卡。在卡片范围内动手，先固定判断再改动。实际执行验证，记录反例和未测项。只写自己的报告 docs/evidence/alpha/A02.md，不替别人改进度，不提交、不发布。"
+    },
+    {
+      "id": "A03",
+      "title": "恢复 Linux 长路径回归，校准 CI 媒体依赖",
+      "role": "跨平台测试与 CI",
+      "depends_on": [],
+      "write_scope": [
+        "tests/delivery_reconnect.rs",
+        ".github/workflows/ci.yml"
+      ],
+      "evidence": "docs/evidence/alpha/A03.md",
+      "card": "docs/alpha/cards/A03.md",
+      "dispatch": "在 Cutline 的完整工作区中执行 docs/alpha/cards/A03.md，只接 A03。先读 docs/alpha/README.md 的协作约定、对应契约与验收场景，核对基线、前置证据及已有改动。本卡无前置卡。在卡片范围内动手，先固定判断再改动。实际执行验证，记录反例和未测项。只写自己的报告 docs/evidence/alpha/A03.md，不替别人改进度，不提交、不发布。"
+    },
+    {
+      "id": "A04",
+      "title": "复核工作区租约偶发失败",
+      "role": "Rust 进程通信与并发",
+      "depends_on": [],
+      "write_scope": [
+        "tests/session_lease.rs",
+        "src/session/lease.rs"
+      ],
+      "evidence": "docs/evidence/alpha/A04.md",
+      "card": "docs/alpha/cards/A04.md",
+      "dispatch": "在 Cutline 的完整工作区中执行 docs/alpha/cards/A04.md，只接 A04。先读 docs/alpha/README.md 的协作约定、对应契约与验收场景，核对基线、前置证据及已有改动。本卡无前置卡。在卡片范围内动手，先固定判断再改动。实际执行验证，记录反例和未测项。只写自己的报告 docs/evidence/alpha/A04.md，不替别人改进度，不提交、不发布。"
+    },
+    {
+      "id": "A05",
+      "title": "准备 75 秒交接工程并做首次 FCP 实测",
+      "role": "媒体交接验证，Mac 优先",
+      "depends_on": [],
+      "write_scope": [],
+      "evidence": "docs/evidence/alpha/A05.md",
+      "card": "docs/alpha/cards/A05.md",
+      "dispatch": "在 Cutline 的完整工作区中执行 docs/alpha/cards/A05.md，只接 A05。先读 docs/alpha/README.md 的协作约定、对应契约与验收场景，核对基线、前置证据及已有改动。本卡无前置卡。仅验证与收证，不改产品、测试和验收基准。实际执行验证，记录反例和未测项。只写自己的报告 docs/evidence/alpha/A05.md，不替别人改进度，不提交、不发布。"
+    },
+    {
+      "id": "A06",
+      "title": "准备中文口播、盲听和性能测量材料",
+      "role": "中文剪辑评测与素材管理",
+      "depends_on": [],
+      "write_scope": [],
+      "evidence": "docs/evidence/alpha/A06.md",
+      "card": "docs/alpha/cards/A06.md",
+      "dispatch": "在 Cutline 的完整工作区中执行 docs/alpha/cards/A06.md，只接 A06。先读 docs/alpha/README.md 的协作约定、对应契约与验收场景，核对基线、前置证据及已有改动。本卡无前置卡。仅验证与收证，不改产品、测试和验收基准。实际执行验证，记录反例和未测项。只写自己的报告 docs/evidence/alpha/A06.md，不替别人改进度，不提交、不发布。"
+    },
+    {
+      "id": "B01",
+      "title": "把普通剪辑接入一次性版本提交",
+      "role": "Rust 应用层与事务，由未参与实现的人复核",
+      "depends_on": [
+        "A01"
+      ],
+      "write_scope": [
+        "src/application/mod.rs",
+        "src/application/edit.rs",
+        "src/agent.rs",
+        "src/session/mod.rs",
+        "tests/edit_application.rs"
+      ],
+      "evidence": "docs/evidence/alpha/B01.md",
+      "card": "docs/alpha/cards/B01.md",
+      "dispatch": "在 Cutline 的完整工作区中执行 docs/alpha/cards/B01.md，只接 B01。先读 docs/alpha/README.md 的协作约定、对应契约与验收场景，核对基线、前置证据及已有改动。依赖 A01 未通过时只列阻塞和可独立的准备工作。在卡片范围内动手，先固定判断再改动。实际执行验证，记录反例和未测项。只写自己的报告 docs/evidence/alpha/B01.md，不替别人改进度，不提交、不发布。"
+    },
+    {
+      "id": "B02",
+      "title": "为已保存的版本生成可恢复预览",
+      "role": "Rust 渲染与故障恢复",
+      "depends_on": [
+        "A01"
+      ],
+      "write_scope": [
+        "src/preview_tasks.rs",
+        "src/preview_tasks/worker.rs",
+        "tests/preview_worker.rs"
+      ],
+      "evidence": "docs/evidence/alpha/B02.md",
+      "card": "docs/alpha/cards/B02.md",
+      "dispatch": "在 Cutline 的完整工作区中执行 docs/alpha/cards/B02.md，只接 B02。先读 docs/alpha/README.md 的协作约定、对应契约与验收场景，核对基线、前置证据及已有改动。依赖 A01 未通过时只列阻塞和可独立的准备工作。在卡片范围内动手，先固定判断再改动。实际执行验证，记录反例和未测项。只写自己的报告 docs/evidence/alpha/B02.md，不替别人改进度，不提交、不发布。"
+    },
+    {
+      "id": "B03",
+      "title": "切换 MCP 普通剪辑入口并关闭重复剪辑缺口",
+      "role": "Rust MCP 接入",
+      "depends_on": [
+        "A01",
+        "B01",
+        "B02"
+      ],
+      "write_scope": [
+        "src/mcp/tools.rs",
+        "src/mcp/server.rs",
+        "src/mcp/mod.rs",
+        "src/cli.rs",
+        "tests/mcp_stdio.rs",
+        "tests/mcp_edit_retry.rs",
+        "tests/mcp_edit_contract.rs"
+      ],
+      "evidence": "docs/evidence/alpha/B03.md",
+      "card": "docs/alpha/cards/B03.md",
+      "dispatch": "在 Cutline 的完整工作区中执行 docs/alpha/cards/B03.md，只接 B03。先读 docs/alpha/README.md 的协作约定、对应契约与验收场景，核对基线、前置证据及已有改动。依赖 A01、B01、B02 未通过时只列阻塞和可独立的准备工作。在卡片范围内动手，先固定判断再改动。实际执行验证，记录反例和未测项。只写自己的报告 docs/evidence/alpha/B03.md，不替别人改进度，不提交、不发布。"
+    },
+    {
+      "id": "B04",
+      "title": "保护原片并保证工作区内导出可重试",
+      "role": "Rust 媒体文件与交付",
+      "depends_on": [
+        "A02",
+        "B03"
+      ],
+      "write_scope": [
+        "src/mcp/tools.rs",
+        "src/mcp/tools/paths.rs",
+        "tests/mcp_media_boundaries.rs",
+        "tests/mcp_export_safety.rs"
+      ],
+      "evidence": "docs/evidence/alpha/B04.md",
+      "card": "docs/alpha/cards/B04.md",
+      "dispatch": "在 Cutline 的完整工作区中执行 docs/alpha/cards/B04.md，只接 B04。先读 docs/alpha/README.md 的协作约定、对应契约与验收场景，核对基线、前置证据及已有改动。依赖 A02、B03 未通过时只列阻塞和可独立的准备工作。在卡片范围内动手，先固定判断再改动。实际执行验证，记录反例和未测项。只写自己的报告 docs/evidence/alpha/B04.md，不替别人改进度，不提交、不发布。"
+    },
+    {
+      "id": "B05",
+      "title": "使取消、断线和实际落盘结果保持一致",
+      "role": "Rust 异步任务与进程控制",
+      "depends_on": [
+        "B04",
+        "C01"
+      ],
+      "write_scope": [
+        "src/mcp/jobs.rs",
+        "src/mcp/server.rs",
+        "src/mcp/tools.rs",
+        "src/process.rs",
+        "tests/mcp_job_lifecycle.rs"
+      ],
+      "evidence": "docs/evidence/alpha/B05.md",
+      "card": "docs/alpha/cards/B05.md",
+      "dispatch": "在 Cutline 的完整工作区中执行 docs/alpha/cards/B05.md，只接 B05。先读 docs/alpha/README.md 的协作约定、对应契约与验收场景，核对基线、前置证据及已有改动。依赖 B04、C01 未通过时只列阻塞和可独立的准备工作。在卡片范围内动手，先固定判断再改动。实际执行验证，记录反例和未测项。只写自己的报告 docs/evidence/alpha/B05.md，不替别人改进度，不提交、不发布。"
+    },
+    {
+      "id": "B06",
+      "title": "把宿主指南切换到安全重试协议",
+      "role": "宿主文档与包装一致性",
+      "depends_on": [
+        "B03"
+      ],
+      "write_scope": [
+        "integrations/",
+        "README.md",
+        "tests/host_integrations.rs"
+      ],
+      "evidence": "docs/evidence/alpha/B06.md",
+      "card": "docs/alpha/cards/B06.md",
+      "dispatch": "在 Cutline 的完整工作区中执行 docs/alpha/cards/B06.md，只接 B06。先读 docs/alpha/README.md 的协作约定、对应契约与验收场景，核对基线、前置证据及已有改动。依赖 B03 未通过时只列阻塞和可独立的准备工作。在卡片范围内动手，先固定判断再改动。实际执行验证，记录反例和未测项。只写自己的报告 docs/evidence/alpha/B06.md，不替别人改进度，不提交、不发布。"
+    },
+    {
+      "id": "C01",
+      "title": "校验转写缓存并建立纯本地测试入口",
+      "role": "Rust 语音转写与缓存",
+      "depends_on": [
+        "A02"
+      ],
+      "write_scope": [
+        "src/transcribe.rs",
+        "src/transcribe/cache.rs",
+        "tests/transcribe_cache.rs"
+      ],
+      "evidence": "docs/evidence/alpha/C01.md",
+      "card": "docs/alpha/cards/C01.md",
+      "dispatch": "在 Cutline 的完整工作区中执行 docs/alpha/cards/C01.md，只接 C01。先读 docs/alpha/README.md 的协作约定、对应契约与验收场景，核对基线、前置证据及已有改动。依赖 A02 未通过时只列阻塞和可独立的准备工作。在卡片范围内动手，先固定判断再改动。实际执行验证，记录反例和未测项。只写自己的报告 docs/evidence/alpha/C01.md，不替别人改进度，不提交、不发布。"
+    },
+    {
+      "id": "G1",
+      "title": "独立验收第一次可安全重试的 MCP 剪辑",
+      "role": "未参与 B 组实现的复核人",
+      "depends_on": [
+        "A03",
+        "A04",
+        "B05",
+        "B06"
+      ],
+      "write_scope": [],
+      "evidence": "docs/evidence/alpha/G1.md",
+      "card": "docs/alpha/cards/G1.md",
+      "dispatch": "在 Cutline 的完整工作区中执行 docs/alpha/cards/G1.md，只接 G1。先读 docs/alpha/README.md 的协作约定、对应契约与验收场景，核对基线、前置证据及已有改动。依赖 A03、A04、B05、B06 未通过时只列阻塞和可独立的准备工作。仅验证与收证，不改产品、测试和验收基准。实际执行验证，记录反例和未测项。只写自己的报告 docs/evidence/alpha/G1.md，不替别人改进度，不提交、不发布。"
+    },
+    {
+      "id": "B07",
+      "title": "让桌面服务持有唯一 Store 并提供本机请求入口",
+      "role": "进程架构与服务端",
+      "depends_on": [
+        "G1"
+      ],
+      "write_scope": [
+        "src/lib.rs",
+        "src/application/locate.rs",
+        "src/session/transport.rs",
+        "src/session/transport/owner.rs",
+        "tests/store_owner.rs"
+      ],
+      "evidence": "docs/evidence/alpha/B07.md",
+      "card": "docs/alpha/cards/B07.md",
+      "dispatch": "在 Cutline 的完整工作区中执行 docs/alpha/cards/B07.md，只接 B07。先读 docs/alpha/README.md 的协作约定、对应契约与验收场景，核对基线、前置证据及已有改动。依赖 G1 未通过时只列阻塞和可独立的准备工作。在卡片范围内动手，先固定判断再改动。实际执行验证，记录反例和未测项。只写自己的报告 docs/evidence/alpha/B07.md，不替别人改进度，不提交、不发布。"
+    },
+    {
+      "id": "B08",
+      "title": "让桌面、MCP 与 CLI 交替操作同一项目",
+      "role": "Rust 客户端与路由",
+      "depends_on": [
+        "B07"
+      ],
+      "write_scope": [
+        "src/mcp/tools.rs",
+        "src/mcp/server.rs",
+        "src/application/locate.rs",
+        "src/session/transport/owner.rs",
+        "src/cli.rs",
+        "src/lib.rs",
+        "tests/cross_entry_edit.rs"
+      ],
+      "evidence": "docs/evidence/alpha/B08.md",
+      "card": "docs/alpha/cards/B08.md",
+      "dispatch": "在 Cutline 的完整工作区中执行 docs/alpha/cards/B08.md，只接 B08。先读 docs/alpha/README.md 的协作约定、对应契约与验收场景，核对基线、前置证据及已有改动。依赖 B07 未通过时只列阻塞和可独立的准备工作。在卡片范围内动手，先固定判断再改动。实际执行验证，记录反例和未测项。只写自己的报告 docs/evidence/alpha/B08.md，不替别人改进度，不提交、不发布。"
+    },
+    {
+      "id": "C02",
+      "title": "从真实转写构建可校验的口播索引",
+      "role": "Rust 时间线与语音索引",
+      "depends_on": [
+        "C01"
+      ],
+      "write_scope": [
+        "src/application/speech.rs",
+        "src/application/speech/index.rs",
+        "tests/speech_index_build.rs"
+      ],
+      "evidence": "docs/evidence/alpha/C02.md",
+      "card": "docs/alpha/cards/C02.md",
+      "dispatch": "在 Cutline 的完整工作区中执行 docs/alpha/cards/C02.md，只接 C02。先读 docs/alpha/README.md 的协作约定、对应契约与验收场景，核对基线、前置证据及已有改动。依赖 C01 未通过时只列阻塞和可独立的准备工作。在卡片范围内动手，先固定判断再改动。实际执行验证，记录反例和未测项。只写自己的报告 docs/evidence/alpha/C02.md，不替别人改进度，不提交、不发布。"
+    },
+    {
+      "id": "C03",
+      "title": "让保护区和人工改字跨入口生效",
+      "role": "Rust 项目模型与兼容性",
+      "depends_on": [
+        "C02",
+        "G1"
+      ],
+      "write_scope": [
+        "src/project.rs",
+        "src/store.rs",
+        "src/session/mod.rs",
+        "src/application/edit.rs",
+        "src/application/speech.rs",
+        "src/application/speech/protection.rs",
+        "src/api.rs",
+        "tests/project_protection.rs"
+      ],
+      "evidence": "docs/evidence/alpha/C03.md",
+      "card": "docs/alpha/cards/C03.md",
+      "dispatch": "在 Cutline 的完整工作区中执行 docs/alpha/cards/C03.md，只接 C03。先读 docs/alpha/README.md 的协作约定、对应契约与验收场景，核对基线、前置证据及已有改动。依赖 C02、G1 未通过时只列阻塞和可独立的准备工作。在卡片范围内动手，先固定判断再改动。实际执行验证，记录反例和未测项。只写自己的报告 docs/evidence/alpha/C03.md，不替别人改进度，不提交、不发布。"
+    },
+    {
+      "id": "C04",
+      "title": "让自然模式实际剪出可局部恢复的版本",
+      "role": "中文语义剪辑与音频边界",
+      "depends_on": [
+        "C03"
+      ],
+      "write_scope": [
+        "src/application/speech.rs",
+        "src/application/speech/natural.rs",
+        "src/audio/windows.rs",
+        "src/speech/candidates.rs",
+        "src/speech/rhythm.rs",
+        "tests/speech_natural_execute.rs"
+      ],
+      "evidence": "docs/evidence/alpha/C04.md",
+      "card": "docs/alpha/cards/C04.md",
+      "dispatch": "在 Cutline 的完整工作区中执行 docs/alpha/cards/C04.md，只接 C04。先读 docs/alpha/README.md 的协作约定、对应契约与验收场景，核对基线、前置证据及已有改动。依赖 C03 未通过时只列阻塞和可独立的准备工作。在卡片范围内动手，先固定判断再改动。实际执行验证，记录反例和未测项。只写自己的报告 docs/evidence/alpha/C04.md，不替别人改进度，不提交、不发布。"
+    },
+    {
+      "id": "C05",
+      "title": "生成剪前剪后试听，提供风险报告与本机接口",
+      "role": "Rust 音频审片与 HTTP",
+      "depends_on": [
+        "C04",
+        "B02"
+      ],
+      "write_scope": [
+        "src/review/mod.rs",
+        "src/review/audition.rs",
+        "src/review/seam_report.rs",
+        "src/api.rs",
+        "tests/seam_audition.rs",
+        "tests/review_api.rs"
+      ],
+      "evidence": "docs/evidence/alpha/C05.md",
+      "card": "docs/alpha/cards/C05.md",
+      "dispatch": "在 Cutline 的完整工作区中执行 docs/alpha/cards/C05.md，只接 C05。先读 docs/alpha/README.md 的协作约定、对应契约与验收场景，核对基线、前置证据及已有改动。依赖 C04、B02 未通过时只列阻塞和可独立的准备工作。在卡片范围内动手，先固定判断再改动。实际执行验证，记录反例和未测项。只写自己的报告 docs/evidence/alpha/C05.md，不替别人改进度，不提交、不发布。"
+    },
+    {
+      "id": "C06",
+      "title": "通过 MCP 完成按词剪辑、恢复和审片",
+      "role": "MCP 口播接入",
+      "depends_on": [
+        "B08",
+        "C05"
+      ],
+      "write_scope": [
+        "src/mcp/tools.rs",
+        "src/mcp/server.rs",
+        "src/mcp/tools/speech.rs",
+        "src/session/transport/owner.rs",
+        "integrations/",
+        "tests/mcp_speech_flow.rs",
+        "tests/host_integrations.rs"
+      ],
+      "evidence": "docs/evidence/alpha/C06.md",
+      "card": "docs/alpha/cards/C06.md",
+      "dispatch": "在 Cutline 的完整工作区中执行 docs/alpha/cards/C06.md，只接 C06。先读 docs/alpha/README.md 的协作约定、对应契约与验收场景，核对基线、前置证据及已有改动。依赖 B08、C05 未通过时只列阻塞和可独立的准备工作。在卡片范围内动手，先固定判断再改动。实际执行验证，记录反例和未测项。只写自己的报告 docs/evidence/alpha/C06.md，不替别人改进度，不提交、不发布。"
+    },
+    {
+      "id": "C07",
+      "title": "在桌面端完成接缝试听、锁定和撤销",
+      "role": "React 交互与真实浏览器验收",
+      "depends_on": [
+        "C05"
+      ],
+      "write_scope": [
+        "web/src/",
+        "web/tests/"
+      ],
+      "evidence": "docs/evidence/alpha/C07.md",
+      "card": "docs/alpha/cards/C07.md",
+      "dispatch": "在 Cutline 的完整工作区中执行 docs/alpha/cards/C07.md，只接 C07。先读 docs/alpha/README.md 的协作约定、对应契约与验收场景，核对基线、前置证据及已有改动。依赖 C05 未通过时只列阻塞和可独立的准备工作。在卡片范围内动手，先固定判断再改动。实际执行验证，记录反例和未测项。只写自己的报告 docs/evidence/alpha/C07.md，不替别人改进度，不提交、不发布。"
+    },
+    {
+      "id": "C08",
+      "title": "内置 Pi 复用相同口播服务",
+      "role": "Pi 工具与会话",
+      "depends_on": [
+        "C06"
+      ],
+      "write_scope": [
+        "src/agent.rs",
+        "src/pi.rs",
+        "src/api.rs",
+        "extensions/",
+        "tests/pi_speech.rs",
+        "scripts/verify_pi.py"
+      ],
+      "evidence": "docs/evidence/alpha/C08.md",
+      "card": "docs/alpha/cards/C08.md",
+      "dispatch": "在 Cutline 的完整工作区中执行 docs/alpha/cards/C08.md，只接 C08。先读 docs/alpha/README.md 的协作约定、对应契约与验收场景，核对基线、前置证据及已有改动。依赖 C06 未通过时只列阻塞和可独立的准备工作。在卡片范围内动手，先固定判断再改动。实际执行验证，记录反例和未测项。只写自己的报告 docs/evidence/alpha/C08.md，不替别人改进度，不提交、不发布。"
+    },
+    {
+      "id": "D01",
+      "title": "把固定版本打包成可核对的 FCPXML 和 SRT",
+      "role": "Rust 导出与媒体重连",
+      "depends_on": [
+        "A05",
+        "G1"
+      ],
+      "write_scope": [
+        "src/export/",
+        "src/render.rs",
+        "tests/fcpxml_delivery.rs"
+      ],
+      "evidence": "docs/evidence/alpha/D01.md",
+      "card": "docs/alpha/cards/D01.md",
+      "dispatch": "在 Cutline 的完整工作区中执行 docs/alpha/cards/D01.md，只接 D01。先读 docs/alpha/README.md 的协作约定、对应契约与验收场景，核对基线、前置证据及已有改动。依赖 A05、G1 未通过时只列阻塞和可独立的准备工作。在卡片范围内动手，先固定判断再改动。实际执行验证，记录反例和未测项。只写自己的报告 docs/evidence/alpha/D01.md，不替别人改进度，不提交、不发布。"
+    },
+    {
+      "id": "D02",
+      "title": "由宿主交付同一版本的工程包",
+      "role": "MCP 交付、宿主指南",
+      "depends_on": [
+        "C06",
+        "D01"
+      ],
+      "write_scope": [
+        "src/mcp/tools.rs",
+        "src/mcp/server.rs",
+        "src/session/transport/owner.rs",
+        "integrations/",
+        "README.md",
+        "tests/mcp_delivery.rs",
+        "tests/host_integrations.rs"
+      ],
+      "evidence": "docs/evidence/alpha/D02.md",
+      "card": "docs/alpha/cards/D02.md",
+      "dispatch": "在 Cutline 的完整工作区中执行 docs/alpha/cards/D02.md，只接 D02。先读 docs/alpha/README.md 的协作约定、对应契约与验收场景，核对基线、前置证据及已有改动。依赖 C06、D01 未通过时只列阻塞和可独立的准备工作。在卡片范围内动手，先固定判断再改动。实际执行验证，记录反例和未测项。只写自己的报告 docs/evidence/alpha/D02.md，不替别人改进度，不提交、不发布。"
+    },
+    {
+      "id": "G2",
+      "title": "冻结可演示构建并做独立综合验收",
+      "role": "独立集成验收，不能由主要实现人自签",
+      "depends_on": [
+        "C07",
+        "C08",
+        "D02"
+      ],
+      "write_scope": [],
+      "evidence": "docs/evidence/alpha/G2.md",
+      "card": "docs/alpha/cards/G2.md",
+      "dispatch": "在 Cutline 的完整工作区中执行 docs/alpha/cards/G2.md，只接 G2。先读 docs/alpha/README.md 的协作约定、对应契约与验收场景，核对基线、前置证据及已有改动。依赖 C07、C08、D02 未通过时只列阻塞和可独立的准备工作。仅验证与收证，不改产品、测试和验收基准。实际执行验证，记录反例和未测项。只写自己的报告 docs/evidence/alpha/G2.md，不替别人改进度，不提交、不发布。"
+    },
+    {
+      "id": "D03",
+      "title": "真实 Codex 完成十分钟中文初剪",
+      "role": "已授权真实客户端和素材的操作人",
+      "depends_on": [
+        "G2",
+        "A06"
+      ],
+      "write_scope": [],
+      "evidence": "docs/evidence/alpha/D03.md",
+      "card": "docs/alpha/cards/D03.md",
+      "dispatch": "在 Cutline 的完整工作区中执行 docs/alpha/cards/D03.md，只接 D03。先读 docs/alpha/README.md 的协作约定、对应契约与验收场景，核对基线、前置证据及已有改动。依赖 G2、A06 未通过时只列阻塞和可独立的准备工作。仅验证与收证，不改产品、测试和验收基准。实际执行验证，记录反例和未测项。只写自己的报告 docs/evidence/alpha/D03.md，不替别人改进度，不提交、不发布。"
+    },
+    {
+      "id": "D04",
+      "title": "Final Cut Pro 中独立续剪并保存重开",
+      "role": "Mac 与 Final Cut Pro 实机验证人",
+      "depends_on": [
+        "D03"
+      ],
+      "write_scope": [],
+      "evidence": "docs/evidence/alpha/D04.md",
+      "card": "docs/alpha/cards/D04.md",
+      "dispatch": "在 Cutline 的完整工作区中执行 docs/alpha/cards/D04.md，只接 D04。先读 docs/alpha/README.md 的协作约定、对应契约与验收场景，核对基线、前置证据及已有改动。依赖 D03 未通过时只列阻塞和可独立的准备工作。仅验证与收证，不改产品、测试和验收基准。实际执行验证，记录反例和未测项。只写自己的报告 docs/evidence/alpha/D04.md，不替别人改进度，不提交、不发布。"
+    },
+    {
+      "id": "D05",
+      "title": "用 Claude Code 双向续剪并验证桌面接手",
+      "role": "有两种真实客户端的验收人",
+      "depends_on": [
+        "D03"
+      ],
+      "write_scope": [],
+      "evidence": "docs/evidence/alpha/D05.md",
+      "card": "docs/alpha/cards/D05.md",
+      "dispatch": "在 Cutline 的完整工作区中执行 docs/alpha/cards/D05.md，只接 D05。先读 docs/alpha/README.md 的协作约定、对应契约与验收场景，核对基线、前置证据及已有改动。依赖 D03 未通过时只列阻塞和可独立的准备工作。仅验证与收证，不改产品、测试和验收基准。实际执行验证，记录反例和未测项。只写自己的报告 docs/evidence/alpha/D05.md，不替别人改进度，不提交、不发布。"
+    },
+    {
+      "id": "G3",
+      "title": "做出限定范围的 Alpha 试用决定",
+      "role": "协调人和独立质量负责人",
+      "depends_on": [
+        "D04",
+        "D05"
+      ],
+      "write_scope": [],
+      "evidence": "docs/evidence/alpha/G3.md",
+      "card": "docs/alpha/cards/G3.md",
+      "dispatch": "在 Cutline 的完整工作区中执行 docs/alpha/cards/G3.md，只接 G3。先读 docs/alpha/README.md 的协作约定、对应契约与验收场景，核对基线、前置证据及已有改动。依赖 D04、D05 未通过时只列阻塞和可独立的准备工作。仅验证与收证，不改产品、测试和验收基准。实际执行验证，记录反例和未测项。只写自己的报告 docs/evidence/alpha/G3.md，不替别人改进度，不提交、不发布。"
+    }
+  ]
+}

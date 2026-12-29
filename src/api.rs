@@ -1,9 +1,14 @@
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex as StdMutex, OnceLock, Weak},
+    time::Duration,
+};
 
 use axum::{
     Json, Router,
     body::{Body, Bytes},
-    extract::{DefaultBodyLimit, Multipart, Path, Query, Request, State},
+    extract::{DefaultBodyLimit, Multipart, Path, Query, RawQuery, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
     middleware::{self, Next},
     response::{Html, IntoResponse, Response},
@@ -12,7 +17,10 @@ use axum::{
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::{io::AsyncWriteExt, sync::RwLock};
+use tokio::{
+    io::AsyncWriteExt,
+    sync::{RwLock, watch},
+};
 use tokio_util::{io::ReaderStream, sync::CancellationToken};
 use tower::ServiceExt;
 use tower_http::services::ServeFile;
@@ -25,6 +33,11 @@ use crate::{
         SpeechRevisionRecord, SpeechSubmitOutcome, load_revision_speech_records,
         parse_speech_index_registration_body, parse_speech_request_body, register_speech_index,
         submit_speech_edit_value,
+        protection::{
+            self, ProtectionError, ProtectionErrorCode, ProtectionLockOutcome,
+            ProtectionLockRequest, ProtectionRepairOutcome, ProtectionUnlockOutcome,
+            parse_protection_lock_request_bytes,
+        },
     },
     audio::{self, Mix, catalog},
     cover::{self, Design, Generation},
@@ -35,6 +48,13 @@ use crate::{
         PreviewState, PreviewStatus, Project, Selection, Transition, Turn,
     },
     render,
+    review::{
+        self, ReviewError, ReviewErrorCode, RevisionSeamReview, SafeCorrectionTrialOutcome,
+        SafeCorrectionTrialRequest, SeamAuditionOutcome, SeamAuditionSideLabel,
+    },
+    session::transport::owner::{
+        OwnerError, WorkspaceLeaseGuard, release_fallback_workspace_owners, workspace_owners_for_api,
+    },
     store::{ProjectEntry, Store, Workspace},
     subtitles,
     transcribe,
@@ -43,12 +63,104 @@ use crate::{
 
 const MAX_UPLOAD: usize = 2 * 1024 * 1024 * 1024;
 
+/// One turn owns this proof token for its whole lifetime. The unique
+/// workspace writer guard never leaves the turn; T07 receives only a
+/// task-local reuse scope that references this live token.
+struct TurnWriterHolding {
+    turn_id: Uuid,
+    /// Always Some while a strong holding exists; taken/dropped in Drop BEFORE
+    /// notifying waiters so a woken `/turns` never retries against our own
+    /// still-live guard.
+    guard: Option<crate::store::TurnWriterGuard>,
+    /// Per-turn release signal. `true` means this holding's guard has already
+    /// been dropped; other turns/projects have independent channels.
+    release: watch::Sender<bool>,
+}
+
+impl TurnWriterHolding {
+    fn guard(&self) -> &crate::store::TurnWriterGuard {
+        self.guard.as_ref().expect("turn writer guard is present while holding lives")
+    }
+}
+
+impl Drop for TurnWriterHolding {
+    fn drop(&mut self) {
+        drop(self.guard.take());
+        self.release.send_replace(true);
+        let mut writers = turn_writers()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        writers.remove(&self.turn_id);
+    }
+}
+
+/// Live turn writer holdings keyed by turn id (weak refs). The spawned turn
+/// task owns the strong Arc until terminal cleanup; an in-flight internal tool
+/// task may clone the Arc so the writer stays held until that call returns.
+/// Stale entries are removed when the last holding Arc drops.
+static TURN_WRITERS: OnceLock<StdMutex<HashMap<Uuid, Weak<TurnWriterHolding>>>> = OnceLock::new();
+
+fn turn_writers() -> &'static StdMutex<HashMap<Uuid, Weak<TurnWriterHolding>>> {
+    TURN_WRITERS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn install_turn_writer(turn_id: Uuid, guard: crate::store::TurnWriterGuard) -> TurnWriterCleanup {
+    let holding = Arc::new(TurnWriterHolding {
+        turn_id,
+        guard: Some(guard),
+        release: watch::channel(false).0,
+    });
+    let mut writers = turn_writers()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    writers.insert(turn_id, Arc::downgrade(&holding));
+    TurnWriterCleanup { _holding: holding }
+}
+
+fn turn_writer_holding(turn_id: Uuid) -> Option<Arc<TurnWriterHolding>> {
+    let writers = turn_writers()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    writers.get(&turn_id).and_then(Weak::upgrade)
+}
+
+struct TurnWriterCleanup {
+    _holding: Arc<TurnWriterHolding>,
+}
+
+/// Wait (bounded, event-driven) for one specific terminal turn's own writer
+/// holding to drop. Never waits for other projects/turns or non-turn writers.
+async fn wait_for_own_turn_writer_release(holding: Arc<TurnWriterHolding>) {
+    let mut release = holding.release.subscribe();
+    drop(holding);
+    let _ = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if *release.borrow() {
+                break;
+            }
+            if release.changed().await.is_err() {
+                break;
+            }
+        }
+    })
+    .await;
+}
 pub struct App {
     pub store: Store,
     pub engines: Engines,
     pub health: EngineStatus,
     pub provider: RwLock<Provider>,
     pub pi: Option<Arc<PiRuntime>>,
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        // Direct in-process App/router test harnesses resolve the shared
+        // workspace lease registry lazily without an OwnerServer; release any
+        // fallback leases when the App/store is dropped. Live services use the
+        // OwnerServer-owned map released during service shutdown instead.
+        release_fallback_workspace_owners(self.store.data_dir());
+    }
 }
 
 fn versioned_index_html() -> &'static str {
@@ -126,6 +238,10 @@ pub fn routes(app: Arc<App>, port: u16) -> Router {
             "/api/projects/{id}/speech/revisions/{version}/records",
             get(speech_revision_records),
         )
+        .route("/api/projects/{id}/protections", get(protection_get))
+        .route("/api/projects/{id}/protections/locks", post(protection_lock))
+        .route("/api/projects/{id}/protections/unlocks", post(protection_unlock))
+        .route("/api/projects/{id}/protections/repair", post(protection_repair))
         .route("/api/projects/{id}/turns/{turn}/stop", post(stop))
         .route("/api/projects/{id}/current", post(activate))
         .route("/api/projects/{id}/versions/{version}/preview", get(version_preview))
@@ -134,24 +250,78 @@ pub fn routes(app: Arc<App>, port: u16) -> Router {
         .route("/api/projects/{id}/versions/{version}/srt", get(srt))
         .route("/api/projects/{id}/versions/{version}/credits", get(credits))
         .route("/api/projects/{id}/versions/{version}/audition", post(audition))
+        .route("/api/projects/{id}/versions/{version}/preview/retry", post(review_preview_retry))
+        .route("/api/projects/{id}/review/revisions/{version}/preview/retry", post(review_preview_retry))
+        .route("/api/projects/{id}/review/revisions/{version}/seams", get(review_seams))
+        .route(
+            "/api/projects/{id}/review/revisions/{version}/seams/{seam_id}",
+            get(review_seam),
+        )
+        .route(
+            "/api/projects/{id}/review/revisions/{version}/seams/{seam_id}/audition",
+            get(review_seam_audition).post(review_seam_audition),
+        )
+        .route(
+            "/api/projects/{id}/review/revisions/{version}/seams/{seam_id}/audition/{side}",
+            get(review_seam_audition_audio),
+        )
+        .route(
+            "/api/projects/{id}/review/revisions/{version}/seams/query",
+            post(review_seams_query),
+        )
+        .route(
+            "/api/projects/{id}/review/revisions/{version}/seams/{seam_id}/trial",
+            post(review_seam_trial),
+        )
         .route("/api/projects/{id}/versions/{version}/poster", get(version_poster))
         .layer(middleware::from_fn_with_state(port, local_request))
         .with_state(app)
 }
 
+fn is_review_api_path(path: &str) -> bool {
+    path.contains("/review/") || path.ends_with("/preview/retry")
+}
+
+fn local_forbidden(path: &str) -> Response {
+    if is_review_api_path(path) {
+        let error = ReviewError::canonical(
+            ReviewErrorCode::InvalidRequest,
+            "$",
+            json!({"reason": "local_endpoint_unauthorized", "retryable": false}),
+        );
+        let status = StatusCode::FORBIDDEN;
+        return (
+            status,
+            Json(json!({
+                "ok": false,
+                "error": {
+                    "code": "endpoint_unauthorized",
+                    "path": error.path,
+                    "message": "仅允许本机同源请求",
+                    "context": error.context,
+                    "retryable": false,
+                }
+            })),
+        )
+            .into_response();
+    }
+    StatusCode::FORBIDDEN.into_response()
+}
+
 async fn local_request(State(port): State<u16>, request: Request, next: Next) -> Response {
+    let path_for_auth = request.uri().path().to_owned();
     let host = request.headers().get(header::HOST).and_then(|host| host.to_str().ok());
     let local = format!("127.0.0.1:{port}");
     let localhost = format!("localhost:{port}");
     let Some(host) = host.filter(|host| *host == local || *host == localhost) else {
-        return StatusCode::FORBIDDEN.into_response();
+        return local_forbidden(&path_for_auth);
     };
     if request.method() != Method::GET && request.method() != Method::HEAD {
         let same_origin = request.headers().get(header::ORIGIN).is_none_or(|origin| {
             origin.as_bytes() == format!("http://{host}").as_bytes()
         });
         if !same_origin || request.headers().get("x-cutline-client").is_none_or(|value| value != "local") {
-            return StatusCode::FORBIDDEN.into_response();
+            return local_forbidden(&path_for_auth);
         }
     }
     let path = request.uri().path().to_owned();
@@ -327,28 +497,259 @@ struct CreateProject {
     workspace_dir: Option<String>,
 }
 
+fn workspace_lease_api_error(error: OwnerError) -> ApiError {
+    match error {
+        OwnerError::WorkspaceBusy { .. } => ApiError::with_code(
+            StatusCode::CONFLICT,
+            "workspace_busy",
+            "工作区已被另一个 Cutline 所有者占用",
+        ),
+        OwnerError::WorkspaceStale { .. } => ApiError::with_code(
+            StatusCode::CONFLICT,
+            "workspace_stale",
+            "工作区路径已被替换或旧租约已失效",
+        ),
+        OwnerError::WorkspaceLease { .. } => ApiError::with_code(
+            StatusCode::CONFLICT,
+            "workspace_lease_error",
+            "无法取得工作区独占租约",
+        ),
+        other => ApiError::conflict(format!("{}: {}", other.code(), other)),
+    }
+}
+
+fn workspace_marker_api_error(error: String) -> ApiError {
+    eprintln!("Cutline: 工作区同步完成标记异常：{error}");
+    ApiError::with_code(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "workspace_marker_error",
+        format!("工作区同步完成标记异常：{error}"),
+    )
+}
+
+fn workspace_probe_api_error(error: crate::application::ApplicationError) -> ApiError {
+    match error.code {
+        "workspace_busy" => ApiError::with_code(
+            StatusCode::CONFLICT,
+            "workspace_busy",
+            "工作区已被另一个 Cutline 所有者占用",
+        ),
+        "workspace_stale" => ApiError::with_code(
+            StatusCode::CONFLICT,
+            "workspace_stale",
+            "工作区路径已被替换或旧租约已失效",
+        ),
+        "workspace_lease_error" => ApiError::with_code(
+            StatusCode::CONFLICT,
+            "workspace_lease_error",
+            "无法取得工作区独占租约",
+        ),
+        _ => ApiError::conflict(error.message),
+    }
+}
+
 async fn create(State(app): State<Arc<App>>, Json(body): Json<CreateProject>) -> ApiResult<(StatusCode, Json<Project>)> {
     let checked_name = Name { name: body.name }.checked()?.to_owned();
-    if let Some(raw_ws) = body.workspace_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        let expanded = workspace_sync::expand_user_path(raw_ws);
-        let valid = workspace_sync::validate_workspace_dir(&expanded, app.store.data_dir()).map_err(ApiError::bad)?;
-        if let Some(existing) = app.store.find_by_workspace_dir(&valid).await {
-            let _guard = existing.acquire().map_err(ApiError::conflict)?;
-            workspace_sync::sync_workspace_locked(&app.engines, &existing, app.store.data_dir(), None)
-                .await
-                .map_err(ApiError::bad)?;
-            return Ok((StatusCode::OK, Json(existing.snapshot().await)));
-        }
-        let created = app.store.create(checked_name).await.map_err(ApiError::internal)?;
-        let ws = workspace(&app, created.id).await?;
-        let _guard = ws.acquire().map_err(ApiError::conflict)?;
-        workspace_sync::sync_workspace_locked(&app.engines, &ws, app.store.data_dir(), Some(valid))
-            .await
-            .map_err(ApiError::bad)?;
-        return Ok((StatusCode::CREATED, Json(ws.snapshot().await)));
+    if let Some(raw_ws) = body
+        .workspace_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+    {
+        let owners = workspace_owners_for_api(app.store.data_dir());
+        let permit = owners.transaction_permit();
+        return match tokio::spawn(async move {
+            let _permit = permit;
+            create_with_workspace(app, checked_name, raw_ws).await
+        })
+        .await
+        {
+            Ok(result) => result,
+            Err(error) => Err(ApiError::internal(error)),
+        };
+    }
+    let owners = workspace_owners_for_api(app.store.data_dir());
+    if owners.shutdown_handle().is_cancelled() {
+        return Err(ApiError::unavailable("Cutline 服务正在关闭"));
     }
     let project = app.store.create(checked_name).await.map_err(ApiError::internal)?;
     Ok((StatusCode::CREATED, Json(project)))
+}
+
+async fn create_with_workspace(
+    app: Arc<App>,
+    checked_name: String,
+    raw_ws: String,
+) -> ApiResult<(StatusCode, Json<Project>)> {
+    let expanded = workspace_sync::expand_user_path(&raw_ws);
+    let owners = workspace_owners_for_api(app.store.data_dir());
+    let valid = match workspace_sync::validate_workspace_dir(&expanded, app.store.data_dir()) {
+        Ok(valid) => valid,
+        Err(error) => {
+            owners.remove_if_stale(&expanded);
+            return Err(ApiError::bad(error));
+        }
+    };
+    // Serialize create/bind/sync transactions for this canonical workspace so
+    // concurrent POST /api/projects requests reuse one bound project.
+    let _operation_lock = owners.lock_workspace_operation(&valid).await;
+    if owners.shutdown_handle().is_cancelled() {
+        return Err(ApiError::unavailable("Cutline 服务正在关闭"));
+    }
+    let (newly_acquired, token) = owners
+        .acquire_if_absent_pinned(&valid)
+        .map_err(workspace_lease_api_error)?;
+    let mut lease_guard = WorkspaceLeaseGuard::new(owners.clone(), token);
+    if let Some(existing) = app.store.find_by_workspace_dir(&valid).await {
+        let before_snapshot = existing.snapshot().await;
+        let rollback = crate::application::locate::WorkspaceRollback::capture(&before_snapshot);
+        match existing.acquire() {
+            Ok(guard) => {
+                lease_guard.attach_writer_guard(guard);
+                lease_guard.attach_cleanup(existing.clone(), rollback);
+            }
+            Err(error) => {
+                if newly_acquired {
+                    if let Err(commit_error) = lease_guard.commit() {
+                        lease_guard.release_failed();
+                        return Err(workspace_lease_api_error(commit_error));
+                    }
+                } else {
+                    lease_guard.release_failed();
+                }
+                return Err(ApiError::conflict(error.to_string()));
+            }
+        }
+        let shutdown = owners.shutdown_handle();
+        let sync_result = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => {
+                lease_guard.rollback_and_release().await;
+                return Err(ApiError::unavailable("Cutline 服务正在关闭"));
+            }
+            result = workspace_sync::sync_workspace_locked(
+                &app.engines,
+                &existing,
+                app.store.data_dir(),
+                None,
+            ) => result,
+        };
+        match sync_result
+        {
+            Ok(_) => {
+                if let Err(marker_error) =
+                    crate::application::locate::mark_workspace_sync_committed(&existing)
+                {
+                    lease_guard.rollback_and_release().await;
+                    return Err(workspace_marker_api_error(marker_error));
+                }
+                match lease_guard.commit() {
+                    Ok(()) => return Ok((StatusCode::OK, Json(existing.snapshot().await))),
+                    Err(commit_error) => {
+                        lease_guard.rollback_and_release().await;
+                        return Err(workspace_lease_api_error(commit_error));
+                    }
+                }
+            }
+            Err(error) => {
+                let _ = lease_guard.restore_cleanup().await;
+                match lease_guard.commit() {
+                    Ok(()) => return Err(ApiError::bad(error)),
+                    Err(commit_error) => {
+                        lease_guard.release_failed();
+                        return Err(workspace_lease_api_error(commit_error));
+                    }
+                }
+            }
+        }
+    }
+    if !newly_acquired
+        && let Err(error) = lease_guard.promote_to_ref()
+    {
+        lease_guard.release_failed();
+        return Err(workspace_lease_api_error(error));
+    }
+    if owners.shutdown_handle().is_cancelled() {
+        lease_guard.release_failed();
+        return Err(ApiError::unavailable("Cutline 服务正在关闭"));
+    }
+    let created = app.store.create(checked_name).await.map_err(|error| {
+        lease_guard.release_failed();
+        ApiError::internal(error)
+    })?;
+    let ws = match workspace(&app, created.id).await {
+        Ok(ws) => ws,
+        Err(error) => {
+            lease_guard.release_failed();
+            return Err(error);
+        }
+    };
+    let before_snapshot = ws.snapshot().await;
+    let rollback = crate::application::locate::WorkspaceRollback::capture(&before_snapshot);
+    match ws.acquire() {
+        Ok(guard) => {
+            lease_guard.attach_writer_guard(guard);
+            lease_guard.replace_cleanup(ws.clone(), rollback);
+        }
+        Err(error) => {
+            lease_guard.release_failed();
+            return Err(ApiError::conflict(error.to_string()));
+        }
+    }
+    let shutdown = owners.shutdown_handle();
+    let sync_result = tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => {
+            lease_guard.rollback_and_release().await;
+            return Err(ApiError::unavailable("Cutline 服务正在关闭"));
+        }
+        result = workspace_sync::sync_workspace_locked(
+            &app.engines,
+            &ws,
+            app.store.data_dir(),
+            Some(valid.clone()),
+        ) => result,
+    };
+    match sync_result
+    {
+        Ok(_) => {
+            if let Err(marker_error) =
+                crate::application::locate::mark_workspace_sync_committed(&ws)
+            {
+                lease_guard.rollback_and_release().await;
+                return Err(workspace_marker_api_error(marker_error));
+            }
+            match lease_guard.commit() {
+                Ok(()) => Ok((StatusCode::CREATED, Json(ws.snapshot().await))),
+                Err(commit_error) => {
+                    lease_guard.rollback_and_release().await;
+                    Err(workspace_lease_api_error(commit_error))
+                }
+            }
+        }
+        Err(error) => {
+            let currently_bound = ws
+                .read(|project| project.workspace_dir.as_deref() == Some(valid.as_path()))
+                .await;
+            if !currently_bound {
+                lease_guard.release_failed();
+                return Err(ApiError::bad(error));
+            }
+            let restored = lease_guard.restore_cleanup().await;
+            if restored {
+                lease_guard.release_failed();
+                return Err(ApiError::bad(error));
+            }
+            match lease_guard.commit() {
+                Ok(()) => Err(ApiError::bad(error)),
+                Err(commit_error) => {
+                    lease_guard.release_failed();
+                    Err(workspace_lease_api_error(commit_error))
+                }
+            }
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -402,8 +803,30 @@ async fn manage_workspace(
     Path(id): Path<Uuid>,
     Json(action): Json<WorkspaceAction>,
 ) -> ApiResult<Json<WorkspaceResponse>> {
+    let owners = workspace_owners_for_api(app.store.data_dir());
+    let permit = owners.transaction_permit();
+    match tokio::spawn(async move {
+        let _permit = permit;
+        manage_workspace_inner(app, id, action).await
+    })
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => Err(ApiError::internal(error)),
+    }
+}
+
+async fn manage_workspace_inner(
+    app: Arc<App>,
+    id: Uuid,
+    action: WorkspaceAction,
+) -> ApiResult<Json<WorkspaceResponse>> {
     let ws = workspace(&app, id).await?;
-    let _write = ws.acquire().map_err(ApiError::conflict)?;
+    let owners = workspace_owners_for_api(app.store.data_dir());
+    if owners.shutdown_handle().is_cancelled() {
+        return Err(ApiError::unavailable("Cutline 服务正在关闭"));
+    }
+    let mut write_guard = Some(ws.acquire().map_err(ApiError::conflict)?);
     match action {
         WorkspaceAction::Bind { path } => {
             let trimmed = path.trim();
@@ -411,37 +834,221 @@ async fn manage_workspace(
                 return Err(ApiError::bad("请选择或输入工作区目录路径"));
             }
             let expanded = workspace_sync::expand_user_path(trimmed);
-            let summary = workspace_sync::sync_workspace_locked(
-                &app.engines,
-                &ws,
-                app.store.data_dir(),
-                Some(expanded),
-            )
-            .await
-            .map_err(ApiError::bad)?;
-            Ok(Json(WorkspaceResponse {
-                project: ws.snapshot().await,
-                summary: Some(summary),
-            }))
+            let valid = match workspace_sync::validate_workspace_dir(&expanded, app.store.data_dir()) {
+                Ok(valid) => valid,
+                Err(error) => {
+                    owners.remove_if_stale(&expanded);
+                    return Err(ApiError::bad(error));
+                }
+            };
+            let _operation_lock = owners.lock_workspace_operation(&valid).await;
+            if owners.shutdown_handle().is_cancelled() {
+                return Err(ApiError::unavailable("Cutline 服务正在关闭"));
+            }
+            let before_snapshot = ws.snapshot().await;
+            let old_workspace = before_snapshot.workspace_dir.clone();
+            let rollback = crate::application::locate::WorkspaceRollback::capture(&before_snapshot);
+            let same = old_workspace
+                .as_deref()
+                .is_some_and(|old| old == valid.as_path());
+            let token = if same {
+                owners
+                    .acquire_if_absent_pinned(&valid)
+                    .map_err(workspace_lease_api_error)?
+                    .1
+            } else {
+                owners
+                    .retain_pinned(&valid)
+                    .map_err(workspace_lease_api_error)?
+            };
+            let mut lease_guard = WorkspaceLeaseGuard::new(owners.clone(), token);
+            if let Some(guard) = write_guard.take() {
+                lease_guard.attach_writer_guard(guard);
+            }
+            lease_guard.attach_cleanup(ws.clone(), rollback);
+            let shutdown = owners.shutdown_handle();
+            let sync_result = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => {
+                    lease_guard.rollback_and_release().await;
+                    return Err(ApiError::unavailable("Cutline 服务正在关闭"));
+                }
+                result = workspace_sync::sync_workspace_locked(
+                    &app.engines,
+                    &ws,
+                    app.store.data_dir(),
+                    Some(valid.clone()),
+                ) => result,
+            };
+            match sync_result {
+                Ok(summary) => {
+                    if let Err(marker_error) =
+                        crate::application::locate::mark_workspace_sync_committed(&ws)
+                    {
+                        lease_guard.rollback_and_release().await;
+                        return Err(workspace_marker_api_error(marker_error));
+                    }
+                    match lease_guard.commit() {
+                        Ok(()) => {
+                            if !same
+                                && let Some(old) = old_workspace
+                                && old != valid
+                            {
+                                owners.release(&old);
+                            }
+                            Ok(Json(WorkspaceResponse {
+                                project: ws.snapshot().await,
+                                summary: Some(summary),
+                            }))
+                        }
+                        Err(commit_error) => {
+                            lease_guard.rollback_and_release().await;
+                            Err(workspace_lease_api_error(commit_error))
+                        }
+                    }
+                }
+                Err(error) => {
+                    let currently_bound = ws
+                        .read(|project| project.workspace_dir.as_deref() == Some(valid.as_path()))
+                        .await;
+                    if same {
+                        let _ = lease_guard.restore_cleanup().await;
+                        match lease_guard.commit() {
+                            Ok(()) => return Err(ApiError::bad(error)),
+                            Err(commit_error) => {
+                                lease_guard.release_failed();
+                                return Err(workspace_lease_api_error(commit_error));
+                            }
+                        }
+                    }
+                    if currently_bound {
+                        let restored = lease_guard.restore_cleanup().await;
+                        if restored {
+                            lease_guard.release_failed();
+                            return Err(ApiError::bad(error));
+                        }
+                        match lease_guard.commit() {
+                            Ok(()) => {
+                                if let Some(old) = old_workspace
+                                    && old != valid
+                                {
+                                    owners.release(&old);
+                                }
+                                return Err(ApiError::bad(error));
+                            }
+                            Err(commit_error) => {
+                                lease_guard.release_failed();
+                                return Err(workspace_lease_api_error(commit_error));
+                            }
+                        }
+                    }
+                    lease_guard.release_failed();
+                    Err(ApiError::bad(error))
+                }
+            }
         }
         WorkspaceAction::Sync => {
-            let summary = workspace_sync::sync_workspace_locked(
-                &app.engines,
-                &ws,
-                app.store.data_dir(),
-                None,
-            )
-            .await
-            .map_err(ApiError::bad)?;
-            Ok(Json(WorkspaceResponse {
-                project: ws.snapshot().await,
-                summary: Some(summary),
-            }))
+            let current = ws.read(|project| project.workspace_dir.clone()).await;
+            let mut _operation_lock = None;
+            let mut sync_guard: Option<(bool, WorkspaceLeaseGuard)> = None;
+            if let Some(current_path) = &current {
+                if let Err(error) =
+                    workspace_sync::validate_workspace_dir(current_path, app.store.data_dir())
+                {
+                    owners.remove_if_stale(current_path);
+                    return Err(ApiError::bad(error));
+                }
+                _operation_lock = Some(owners.lock_workspace_operation(current_path).await);
+                if owners.shutdown_handle().is_cancelled() {
+                    return Err(ApiError::unavailable("Cutline 服务正在关闭"));
+                }
+                let (newly, token) = owners
+                    .acquire_if_absent_pinned(current_path)
+                    .map_err(workspace_lease_api_error)?;
+                let before_snapshot = ws.snapshot().await;
+                let rollback = crate::application::locate::WorkspaceRollback::capture(&before_snapshot);
+                let mut lease_guard = WorkspaceLeaseGuard::new(owners.clone(), token);
+                if let Some(guard) = write_guard.take() {
+                    lease_guard.attach_writer_guard(guard);
+                }
+                lease_guard.attach_cleanup(ws.clone(), rollback);
+                sync_guard = Some((newly, lease_guard));
+            }
+            let shutdown = owners.shutdown_handle();
+            let sync_result = tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => {
+                    if let Some((_, lease_guard)) = &mut sync_guard {
+                        lease_guard.rollback_and_release().await;
+                    }
+                    return Err(ApiError::unavailable("Cutline 服务正在关闭"));
+                }
+                result = workspace_sync::sync_workspace_locked(
+                    &app.engines,
+                    &ws,
+                    app.store.data_dir(),
+                    None,
+                ) => result,
+            };
+            match sync_result {
+                Ok(summary) => {
+                    if let Some((_, lease_guard)) = &mut sync_guard {
+                        if current.is_some()
+                            && let Err(marker_error) =
+                                crate::application::locate::mark_workspace_sync_committed(&ws)
+                        {
+                            lease_guard.rollback_and_release().await;
+                            return Err(workspace_marker_api_error(marker_error));
+                        }
+                        if let Err(commit_error) = lease_guard.commit() {
+                            lease_guard.rollback_and_release().await;
+                            return Err(workspace_lease_api_error(commit_error));
+                        }
+                    }
+                    Ok(Json(WorkspaceResponse {
+                        project: ws.snapshot().await,
+                        summary: Some(summary),
+                    }))
+                }
+                Err(error) => {
+                    if let Some((newly_acquired, lease_guard)) = &mut sync_guard {
+                        if *newly_acquired {
+                            let _ = lease_guard.restore_cleanup().await;
+                            if let Err(commit_error) = lease_guard.commit() {
+                                lease_guard.release_failed();
+                                return Err(workspace_lease_api_error(commit_error));
+                            }
+                        } else {
+                            lease_guard.release_failed();
+                        }
+                    }
+                    Err(ApiError::bad(error))
+                }
+            }
         }
         WorkspaceAction::Clear => {
+            let old_workspace = ws.read(|project| project.workspace_dir.clone()).await;
+            let _operation_lock = if let Some(old) = &old_workspace {
+                Some(owners.lock_workspace_operation(old).await)
+            } else {
+                None
+            };
+            if owners.shutdown_handle().is_cancelled() {
+                return Err(ApiError::unavailable("Cutline 服务正在关闭"));
+            }
+            if let Some(old) = &old_workspace
+                && !owners.is_held(old)
+            {
+                crate::application::locate::ensure_workspace_available(&old)
+                    .map_err(workspace_probe_api_error)?;
+            }
             let project = workspace_sync::clear_workspace_locked(&ws)
                 .await
                 .map_err(ApiError::internal)?;
+            crate::application::locate::clear_workspace_sync_committed(&ws);
+            if let Some(old) = old_workspace {
+                owners.release(&old);
+            }
             Ok(Json(WorkspaceResponse { project, summary: None }))
         }
     }
@@ -535,11 +1142,31 @@ async fn internal_tool(
         return Err(ApiError::new(StatusCode::FORBIDDEN, "内部工具令牌无效或当前没有运行中的对话"));
     };
     let provider = app.provider.read().await.clone();
-    let outcome = tokio::select! {
-        biased;
-        _ = cancel.cancelled() => Err(anyhow::anyhow!("操作已中止")),
-        result = agent::use_tool(&body.tool, body.arguments, &provider, &app.engines, &workspace, turn_id) => result,
+    let requires_commit = agent::tool_requires_commit(&body.tool, &body.arguments);
+    // Keep an Arc clone of the active turn's writer proof alive for the whole
+    // internal tool call. The guard is never removed or reacquired; T07 only
+    // reuses it inside a task-local scope matching this exact Workspace.
+    let holding = turn_writer_holding(turn_id);
+    let future = agent::use_pi_tool(
+        &body.tool,
+        body.arguments,
+        &provider,
+        &app.engines,
+        &workspace,
+        turn_id,
+        cancel.clone(),
+    );
+    let outcome = if requires_commit {
+        match holding.as_ref() {
+            Some(holding) => {
+                crate::store::scope_with_turn_writer(holding.guard(), future).await
+            }
+            None => future.await,
+        }
+    } else {
+        future.await
     };
+    drop(holding);
     match outcome {
         Ok(outcome) => {
             let (summary, content) = outcome.into_pi();
@@ -549,10 +1176,26 @@ async fn internal_tool(
                 "content": content,
             })))
         }
-        Err(error) => Ok(Json(json!({
-            "ok": false,
-            "error": error.to_string(),
-        }))),
+        Err(error) => {
+            if let Some(failure) = error.downcast_ref::<agent::ToolFailure>() {
+                let mut payload = json!({
+                    "ok": false,
+                    "error": failure.message,
+                    "code": failure.code,
+                    "retryable": failure.retryable,
+                    "details": failure.details,
+                });
+                if let Some(commit) = &failure.commit {
+                    payload["commit"] = commit.clone();
+                }
+                Ok(Json(payload))
+            } else {
+                Ok(Json(json!({
+                    "ok": false,
+                    "error": error.to_string(),
+                })))
+            }
+        }
     }
 }
 
@@ -725,7 +1368,39 @@ struct Prompt {
 
 async fn prompt(State(app): State<Arc<App>>, Path(id): Path<Uuid>, Json(body): Json<Prompt>) -> ApiResult<(StatusCode, Json<Project>)> {
     let workspace = workspace(&app, id).await?;
-    let write = workspace.acquire().map_err(ApiError::conflict)?;
+    let write = match workspace.acquire_turn_writer() {
+        Ok(guard) => guard,
+        Err(_) => {
+            let snapshot = workspace.snapshot().await;
+            let terminal_turn_id = snapshot
+                .turns
+                .last()
+                .filter(|turn| turn.status != project::Status::Running)
+                .map(|turn| turn.id);
+            let own_holding = terminal_turn_id.and_then(turn_writer_holding);
+            if let Some(holding) = own_holding {
+                // Only the previous terminal turn's own writer slot is waited
+                // on (event-driven, bounded). Running turns (e.g. slow preview),
+                // other projects' turns, and non-turn writers (upload/manual
+                // edit) return 409 immediately.
+                wait_for_own_turn_writer_release(holding).await;
+                workspace
+                    .acquire_turn_writer()
+                    .map_err(ApiError::conflict)?
+            } else if terminal_turn_id.is_some() {
+                // Close the cleanup-vs-lookup race: the previous terminal
+                // turn may have dropped its guard and weak slot between our
+                // first acquire failure and the snapshot/lookup. One immediate
+                // retry succeeds if it freed; a non-turn writer still fails
+                // fast with 409 and is never waited on.
+                workspace
+                    .acquire_turn_writer()
+                    .map_err(ApiError::conflict)?
+            } else {
+                return Err(ApiError::conflict("当前项目正在处理素材或执行剪辑"));
+            }
+        }
+    };
     let text = body.text.trim();
     if text.is_empty() || text.chars().count() > 4000 {
         return Err(ApiError::bad("请输入 1–4000 字的剪辑要求"));
@@ -767,16 +1442,27 @@ async fn prompt(State(app): State<Arc<App>>, Path(id): Path<Uuid>, Json(body): J
     turn.cover = body.cover;
     turn.mix_draft = body.mix_draft;
     let cancel = CancellationToken::new();
+    if workspace
+        .snapshot()
+        .await
+        .turns
+        .last()
+        .is_some_and(|turn| turn.status == project::Status::Running)
+    {
+        return Err(ApiError::conflict("当前项目正在处理素材或执行剪辑"));
+    }
     let project = workspace.begin(turn.clone(), cancel.clone()).await.map_err(ApiError::internal)?;
     if let Some(pi) = app.pi.clone() {
+        let cleanup = install_turn_writer(turn.id, write);
         tokio::spawn(async move {
-            let _write = write;
+            let _cleanup = cleanup;
             pi.run_turn_managed(workspace, turn, cancel).await;
         });
     } else {
         let provider = app.provider.read().await.clone();
+        let cleanup = install_turn_writer(turn.id, write);
         tokio::spawn(async move {
-            let _write = write;
+            let _cleanup = cleanup;
             let task = agent::run_turn(&provider, &app.engines, &workspace, &turn);
             agent::run(&workspace, turn.id, cancel, task).await;
         });
@@ -834,7 +1520,7 @@ enum Action {
 
 async fn edit(State(app): State<Arc<App>>, Path(id): Path<Uuid>, Json(body): Json<ManualEdit>) -> ApiResult<(StatusCode, Json<Project>)> {
     let workspace = workspace(&app, id).await?;
-    let write = workspace.acquire().map_err(ApiError::conflict)?;
+    let write = workspace.acquire_turn_writer().map_err(ApiError::conflict)?;
     let needs_filmcraft = std::env::var("CUTLINE_ENGINE").ok().as_deref() == Some("filmcraft")
         && !matches!(body.action, Action::Mix);
     if (needs_filmcraft && !app.health.filmcraft) || !app.health.ffmpeg || !app.health.ffprobe {
@@ -968,10 +1654,14 @@ async fn edit(State(app): State<Arc<App>>, Path(id): Path<Uuid>, Json(body): Jso
         captions: edit_captions,
         caption_ops,
     }).map_err(ApiError::bad)?;
+    if let Err(error) = protection::validate_planned_child(&workspace, &project, &revision) {
+        return Err(ApiError::conflict(format!("保护区域拒绝：{error}")));
+    }
     let cancel = CancellationToken::new();
     let started = workspace.begin(turn.clone(), cancel.clone()).await.map_err(ApiError::internal)?;
+    let cleanup = install_turn_writer(turn.id, write);
     tokio::spawn(async move {
-        let _write = write;
+        let _cleanup = cleanup;
         let task = agent::render(&app.engines, &workspace, &project, revision);
         agent::run(&workspace, turn.id, cancel, task).await;
     });
@@ -1054,6 +1744,131 @@ async fn speech_revision_records(
     Ok(Json(record))
 }
 
+struct ProtectionApiError {
+    status: StatusCode,
+    error: Value,
+}
+
+impl ProtectionApiError {
+    fn from_error(error: ProtectionError, workspace: &Workspace) -> Self {
+        let status = match error.code {
+            ProtectionErrorCode::InvalidRequest => StatusCode::BAD_REQUEST,
+            ProtectionErrorCode::RevisionNotFound => StatusCode::NOT_FOUND,
+            ProtectionErrorCode::ProjectMismatch
+            | ProtectionErrorCode::StaleRevision
+            | ProtectionErrorCode::RequestConflict
+            | ProtectionErrorCode::LockedRegion
+            | ProtectionErrorCode::AlreadyLocked
+            | ProtectionErrorCode::NotLocked
+            | ProtectionErrorCode::CorruptProtection
+            | ProtectionErrorCode::ProtectionInconsistent
+            | ProtectionErrorCode::StoreLocked
+            | ProtectionErrorCode::UnrepairableProtection => StatusCode::CONFLICT,
+            ProtectionErrorCode::Storage => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        let mut value = serde_json::to_value(&error).unwrap_or_else(|_| {
+            json!({
+                "code": error.code.as_str(),
+                "path": error.path,
+                "message": error.message,
+                "context": error.context,
+                "retryable": error.retryable,
+            })
+        });
+        sanitize_workspace_paths(&mut value, &workspace.dir);
+        Self { status, error: value }
+    }
+
+    fn plain(status: StatusCode, code: &str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            error: json!({
+                "code": code,
+                "path": "$.project_id",
+                "message": message.into(),
+                "context": {"reason": code, "retryable": false},
+                "retryable": false,
+            }),
+        }
+    }
+}
+
+impl IntoResponse for ProtectionApiError {
+    fn into_response(self) -> Response {
+        #[derive(Serialize)]
+        struct Envelope<'a> {
+            ok: bool,
+            error: &'a Value,
+        }
+        (self.status, Json(Envelope { ok: false, error: &self.error })).into_response()
+    }
+}
+
+async fn protection_workspace(app: &App, id: Uuid) -> Result<Arc<Workspace>, ProtectionApiError> {
+    workspace(app, id).await.map_err(|ApiError { status, message, .. }| {
+        let code = if status == StatusCode::NOT_FOUND {
+            "project_not_found"
+        } else {
+            "storage"
+        };
+        ProtectionApiError::plain(status, code, message)
+    })
+}
+
+async fn protection_get(
+    State(app): State<Arc<App>>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Value>, ProtectionApiError> {
+    let workspace = protection_workspace(&app, id).await?;
+    let file = protection::load_protection_file(&workspace)
+        .map_err(|error| ProtectionApiError::from_error(error, &workspace))?;
+    Ok(Json(json!({
+        "project_id": id,
+        "protection": file,
+    })))
+}
+
+async fn protection_lock(
+    State(app): State<Arc<App>>,
+    Path(id): Path<Uuid>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<ProtectionLockOutcome>), ProtectionApiError> {
+    let workspace = protection_workspace(&app, id).await?;
+    let request: ProtectionLockRequest = parse_protection_lock_request_bytes(&body)
+        .map_err(|error| ProtectionApiError::from_error(error, &workspace))?;
+    let outcome = protection::lock_protection(&workspace, request)
+        .await
+        .map_err(|error| ProtectionApiError::from_error(error, &workspace))?;
+    let status = if outcome.replayed { StatusCode::OK } else { StatusCode::CREATED };
+    Ok((status, Json(outcome)))
+}
+
+async fn protection_unlock(
+    State(app): State<Arc<App>>,
+    Path(id): Path<Uuid>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<ProtectionUnlockOutcome>), ProtectionApiError> {
+    let workspace = protection_workspace(&app, id).await?;
+    let request: ProtectionLockRequest = parse_protection_lock_request_bytes(&body)
+        .map_err(|error| ProtectionApiError::from_error(error, &workspace))?;
+    let outcome = protection::unlock_protection(&workspace, request)
+        .await
+        .map_err(|error| ProtectionApiError::from_error(error, &workspace))?;
+    let status = if outcome.replayed { StatusCode::OK } else { StatusCode::CREATED };
+    Ok((status, Json(outcome)))
+}
+
+async fn protection_repair(
+    State(app): State<Arc<App>>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<ProtectionRepairOutcome>, ProtectionApiError> {
+    let workspace = protection_workspace(&app, id).await?;
+    let outcome = protection::repair_protection(&workspace)
+        .await
+        .map_err(|error| ProtectionApiError::from_error(error, &workspace))?;
+    Ok(Json(outcome))
+}
+
 async fn stop(State(app): State<Arc<App>>, Path((id, turn)): Path<(Uuid, Uuid)>) -> ApiResult<StatusCode> {
     if workspace(&app, id).await?.cancel(turn).await {
         Ok(StatusCode::ACCEPTED)
@@ -1078,6 +1893,11 @@ async fn activate(State(app): State<Arc<App>>, Path(id): Path<Uuid>, Json(body):
     }
     if let Some(revision) = body.revision {
         project.revision(revision).map_err(ApiError::bad)?;
+    }
+    if let Err(error) = protection::validate_protection_consistency(&workspace, &project) {
+        return Err(ApiError::conflict(format!(
+            "保护记录不一致，请先修复后切换版本：{error}"
+        )));
     }
     let project = workspace.update(|project| {
         project.current = body.revision;
@@ -1285,6 +2105,476 @@ async fn version_poster(
     serve_file(path, request).await
 }
 
+
+// ---------------------------------------------------------------------------
+// C05 review HTTP API (risk report, seam audition, trial, preview retry)
+// ---------------------------------------------------------------------------
+
+struct ReviewApiError {
+    status: StatusCode,
+    error: Value,
+}
+
+impl ReviewApiError {
+    fn from_review(error: ReviewError, workspace: Option<&Workspace>) -> Self {
+        let status = review_error_status(error.code);
+        let mut value = serde_json::to_value(&error).unwrap_or_else(|_| {
+            json!({
+                "code": error.code.as_str(),
+                "path": error.path,
+                "message": error.message,
+                "context": error.context,
+                "retryable": error.retryable,
+            })
+        });
+        if let Some(workspace) = workspace {
+            sanitize_review_value(
+                &mut value,
+                workspace.dir.to_string_lossy().as_ref(),
+                workspace.session_token(),
+            );
+        }
+        Self { status, error: value }
+    }
+}
+
+impl IntoResponse for ReviewApiError {
+    fn into_response(self) -> Response {
+        #[derive(Serialize)]
+        struct Envelope<'a> {
+            ok: bool,
+            error: &'a Value,
+        }
+        (
+            self.status,
+            Json(Envelope {
+                ok: false,
+                error: &self.error,
+            }),
+        )
+            .into_response()
+    }
+}
+
+fn review_error_status(code: ReviewErrorCode) -> StatusCode {
+    match code {
+        ReviewErrorCode::InvalidRequest
+        | ReviewErrorCode::ProjectMismatch
+        | ReviewErrorCode::TrialNotHighRisk
+        | ReviewErrorCode::TrialScopeRejected
+        | ReviewErrorCode::TrialNoMargin
+        | ReviewErrorCode::TrialNotRestorable => StatusCode::BAD_REQUEST,
+        ReviewErrorCode::ProjectNotFound
+        | ReviewErrorCode::RevisionNotFound
+        | ReviewErrorCode::SeamNotFound
+        | ReviewErrorCode::ParentRevisionMissing => StatusCode::NOT_FOUND,
+        ReviewErrorCode::Conflict
+        | ReviewErrorCode::RequestConflict
+        | ReviewErrorCode::StaleRevision
+        | ReviewErrorCode::ParentConflict
+        | ReviewErrorCode::LockedRegion
+        | ReviewErrorCode::CorruptProtection
+        | ReviewErrorCode::TrialBudgetExhausted => StatusCode::CONFLICT,
+        ReviewErrorCode::NoAudio | ReviewErrorCode::MediaMissing => {
+            StatusCode::UNPROCESSABLE_ENTITY
+        }
+        ReviewErrorCode::PreviewFailed => StatusCode::SERVICE_UNAVAILABLE,
+        ReviewErrorCode::CorruptRecord | ReviewErrorCode::Storage => {
+            StatusCode::INTERNAL_SERVER_ERROR
+        }
+    }
+}
+
+fn sanitize_review_value(value: &mut Value, workspace_path: &str, token: &str) {
+    match value {
+        Value::String(text) => {
+            if !workspace_path.is_empty() && text.contains(workspace_path) {
+                *text = text.replace(workspace_path, "$WORKSPACE");
+            }
+            if !token.is_empty() && text.contains(token) {
+                *text = text.replace(token, "[redacted]");
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                sanitize_review_value(item, workspace_path, token);
+            }
+        }
+        Value::Object(map) => {
+            for item in map.values_mut() {
+                sanitize_review_value(item, workspace_path, token);
+            }
+        }
+        _ => {}
+    }
+}
+
+async fn review_workspace(app: &App, id: Uuid) -> Result<Arc<Workspace>, ReviewError> {
+    app.store.get(id).await.ok_or_else(|| {
+        ReviewError::canonical(
+            ReviewErrorCode::ProjectNotFound,
+            "$.project_id",
+            json!({"reason": "project_not_found", "retryable": false}),
+        )
+    })
+}
+
+fn review_query_params(raw: Option<&str>) -> Result<std::collections::BTreeMap<String, String>, ReviewError> {
+    let mut params = std::collections::BTreeMap::new();
+    let Some(raw) = raw else {
+        return Ok(params);
+    };
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
+        if key.is_empty()
+            || key.chars().any(|ch| !ch.is_ascii_alphanumeric() && ch != '_')
+            || value.chars().any(|ch| !ch.is_ascii_digit())
+        {
+            return Err(ReviewError::canonical(
+                ReviewErrorCode::InvalidRequest,
+                "$.query",
+                json!({"reason": "invalid_query_parameter", "retryable": false}),
+            ));
+        }
+        if params.insert(key.to_owned(), value.to_owned()).is_some() {
+            return Err(ReviewError::canonical(
+                ReviewErrorCode::InvalidRequest,
+                "$.query",
+                json!({"reason": "duplicate_query_parameter", "key": key, "retryable": false}),
+            ));
+        }
+    }
+    Ok(params)
+}
+
+fn query_usize(
+    params: &std::collections::BTreeMap<String, String>,
+    key: &str,
+    default: Option<usize>,
+) -> Result<Option<usize>, ReviewError> {
+    match params.get(key) {
+        None => Ok(default),
+        Some(value) => value.parse::<usize>().map(Some).map_err(|_| {
+            ReviewError::canonical(
+                ReviewErrorCode::InvalidRequest,
+                format!("$.{key}"),
+                json!({"reason": "invalid_query_parameter", "key": key, "retryable": false}),
+            )
+        }),
+    }
+}
+
+fn reject_unknown_query_keys(
+    params: &std::collections::BTreeMap<String, String>,
+    allowed: &[&str],
+) -> Result<(), ReviewError> {
+    for key in params.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(ReviewError::canonical(
+                ReviewErrorCode::InvalidRequest,
+                "$.query",
+                json!({"reason": "unknown_query_parameter", "key": key, "retryable": false}),
+            ));
+        }
+    }
+    Ok(())
+}
+
+async fn review_seams(
+    State(app): State<Arc<App>>,
+    Path((id, version)): Path<(Uuid, String)>,
+    RawQuery(raw): RawQuery,
+) -> Result<Json<RevisionSeamReview>, ReviewApiError> {
+    let workspace = review_workspace(&app, id)
+        .await
+        .map_err(|error| ReviewApiError::from_review(error, None))?;
+    let project = workspace.snapshot().await;
+    let revision_id = review::resolve_fixed_revision(&project, &version)
+        .map_err(|error| ReviewApiError::from_review(error, Some(&workspace)))?;
+    let params = review_query_params(raw.as_deref())
+        .map_err(|error| ReviewApiError::from_review(error, Some(&workspace)))?;
+    reject_unknown_query_keys(&params, &["limit", "offset"])
+        .map_err(|error| ReviewApiError::from_review(error, Some(&workspace)))?;
+    let limit = query_usize(&params, "limit", Some(review::REVIEW_PAGE_DEFAULT_LIMIT))
+        .map_err(|error| ReviewApiError::from_review(error, Some(&workspace)))?
+        .unwrap_or(review::REVIEW_PAGE_DEFAULT_LIMIT);
+    let offset = query_usize(&params, "offset", Some(0))
+        .map_err(|error| ReviewApiError::from_review(error, Some(&workspace)))?
+        .unwrap_or(0);
+    let options = review::SeamReviewOptions::default();
+    let data = review::build_revision_seam_data(&workspace, &project, revision_id, &options)
+        .map_err(|error| ReviewApiError::from_review(error, Some(&workspace)))?;
+    let view = review::review_document(&data, &options, offset, limit)
+        .map_err(|error| ReviewApiError::from_review(error, Some(&workspace)))?;
+    Ok(Json(view))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReviewSeamsQueryRequest {
+    #[serde(default)]
+    limit: Option<usize>,
+    #[serde(default)]
+    offset: Option<usize>,
+    #[serde(default)]
+    prior_review: Option<review::SeamPriorReviewInput>,
+    #[serde(default)]
+    prior_review_fingerprint: Option<String>,
+    #[serde(default)]
+    audio: Option<review::SeamAudioInput>,
+    #[serde(default)]
+    generated_for: Option<String>,
+}
+
+async fn review_seams_query(
+    State(app): State<Arc<App>>,
+    Path((id, version)): Path<(Uuid, String)>,
+    body: Bytes,
+) -> Result<Json<RevisionSeamReview>, ReviewApiError> {
+    let workspace = review_workspace(&app, id)
+        .await
+        .map_err(|error| ReviewApiError::from_review(error, None))?;
+    let project = workspace.snapshot().await;
+    let revision_id = review::resolve_fixed_revision(&project, &version)
+        .map_err(|error| ReviewApiError::from_review(error, Some(&workspace)))?;
+    let parsed: ReviewSeamsQueryRequest = serde_json::from_slice(&body).map_err(|_| {
+        ReviewApiError::from_review(
+            ReviewError::canonical(
+                ReviewErrorCode::InvalidRequest,
+                "$",
+                json!({"reason": "invalid_json", "retryable": false}),
+            ),
+            Some(&workspace),
+        )
+    })?;
+    let limit = parsed.limit.unwrap_or(review::REVIEW_PAGE_DEFAULT_LIMIT);
+    let offset = parsed.offset.unwrap_or(0);
+    let options = review::SeamReviewOptions {
+        audio: parsed.audio,
+        prior_review: parsed.prior_review,
+        prior_review_fingerprint: parsed.prior_review_fingerprint,
+        generated_for: parsed.generated_for,
+    };
+    let data = review::build_revision_seam_data(&workspace, &project, revision_id, &options)
+        .map_err(|error| ReviewApiError::from_review(error, Some(&workspace)))?;
+    let view = review::review_document(&data, &options, offset, limit)
+        .map_err(|error| ReviewApiError::from_review(error, Some(&workspace)))?;
+    Ok(Json(view))
+}
+
+async fn review_seam(
+    State(app): State<Arc<App>>,
+    Path((id, version, seam_id)): Path<(Uuid, String, String)>,
+) -> Result<Json<RevisionSeamReview>, ReviewApiError> {
+    let workspace = review_workspace(&app, id)
+        .await
+        .map_err(|error| ReviewApiError::from_review(error, None))?;
+    let project = workspace.snapshot().await;
+    let revision_id = review::resolve_fixed_revision(&project, &version)
+        .map_err(|error| ReviewApiError::from_review(error, Some(&workspace)))?;
+    let options = review::SeamReviewOptions::default();
+    let data = review::build_revision_seam_data(&workspace, &project, revision_id, &options)
+        .map_err(|error| ReviewApiError::from_review(error, Some(&workspace)))?;
+    let view = review::review_document_for_seam(&data, &options, &seam_id)
+        .map_err(|error| ReviewApiError::from_review(error, Some(&workspace)))?;
+    Ok(Json(view))
+}
+
+async fn review_seam_audition(
+    State(app): State<Arc<App>>,
+    Path((id, version, seam_id)): Path<(Uuid, String, String)>,
+    RawQuery(raw): RawQuery,
+) -> Result<Json<SeamAuditionOutcome>, ReviewApiError> {
+    let workspace = review_workspace(&app, id)
+        .await
+        .map_err(|error| ReviewApiError::from_review(error, None))?;
+    let project = workspace.snapshot().await;
+    let revision_id = review::resolve_fixed_revision(&project, &version)
+        .map_err(|error| ReviewApiError::from_review(error, Some(&workspace)))?;
+    let params = review_query_params(raw.as_deref())
+        .map_err(|error| ReviewApiError::from_review(error, Some(&workspace)))?;
+    reject_unknown_query_keys(&params, &["context_ms"])
+        .map_err(|error| ReviewApiError::from_review(error, Some(&workspace)))?;
+    let context_ms = query_usize(&params, "context_ms", None)
+        .map_err(|error| ReviewApiError::from_review(error, Some(&workspace)))?
+        .map(|value| u32::try_from(value).map_err(|_| {
+            ReviewError::canonical(
+                ReviewErrorCode::InvalidRequest,
+                "$.context_ms",
+                json!({"reason": "invalid_context_ms", "retryable": false}),
+            )
+        }))
+        .transpose()
+        .map_err(|error| ReviewApiError::from_review(error, Some(&workspace)))?;
+    let outcome = review::ensure_seam_audition(
+        &app.engines,
+        &workspace,
+        revision_id,
+        &seam_id,
+        context_ms,
+    )
+    .await
+    .map_err(|error| ReviewApiError::from_review(error, Some(&workspace)))?;
+    Ok(Json(outcome))
+}
+
+async fn review_seam_audition_audio(
+    State(app): State<Arc<App>>,
+    Path((id, version, seam_id, side)): Path<(Uuid, String, String, String)>,
+    RawQuery(raw): RawQuery,
+) -> Result<Response, ReviewApiError> {
+    let workspace = review_workspace(&app, id)
+        .await
+        .map_err(|error| ReviewApiError::from_review(error, None))?;
+    let project = workspace.snapshot().await;
+    let revision_id = review::resolve_fixed_revision(&project, &version)
+        .map_err(|error| ReviewApiError::from_review(error, Some(&workspace)))?;
+    let side = SeamAuditionSideLabel::parse(&side).ok_or_else(|| {
+        ReviewApiError::from_review(
+            ReviewError::canonical(
+                ReviewErrorCode::InvalidRequest,
+                "$.side",
+                json!({"reason": "invalid_side", "retryable": false}),
+            ),
+            Some(&workspace),
+        )
+    })?;
+    let params = review_query_params(raw.as_deref())
+        .map_err(|error| ReviewApiError::from_review(error, Some(&workspace)))?;
+    reject_unknown_query_keys(&params, &["context_ms"])
+        .map_err(|error| ReviewApiError::from_review(error, Some(&workspace)))?;
+    let context_ms = query_usize(&params, "context_ms", None)
+        .map_err(|error| ReviewApiError::from_review(error, Some(&workspace)))?
+        .map(|value| u32::try_from(value).map_err(|_| {
+            ReviewError::canonical(
+                ReviewErrorCode::InvalidRequest,
+                "$.context_ms",
+                json!({"reason": "invalid_context_ms", "retryable": false}),
+            )
+        }))
+        .transpose()
+        .map_err(|error| ReviewApiError::from_review(error, Some(&workspace)))?;
+    let (_outcome, audio) = review::load_seam_audition_audio(
+        &app.engines,
+        &workspace,
+        revision_id,
+        &seam_id,
+        side,
+        context_ms,
+    )
+    .await
+    .map_err(|error| ReviewApiError::from_review(error, Some(&workspace)))?;
+    let disposition = format!(
+        "inline; filename=\"cutline-seam-{}-{}.m4a\"",
+        audio.seam_id, audio.side.as_str()
+    );
+    let mut response = Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "audio/mp4")
+        .header(header::CONTENT_DISPOSITION, disposition)
+        .header("x-cutline-seam-id", audio.seam_id.as_str())
+        .header("x-cutline-revision-id", audio.revision_id.to_string())
+        .header("x-cutline-side", audio.side.as_str())
+        .header("x-cutline-cut-marker-ms", audio.cut_marker_ms.to_string())
+        .header("x-cutline-input-fingerprint", audio.input_fingerprint.as_str())
+        .header("x-cutline-content-sha256", audio.content_sha256.as_str())
+        .body(Body::from(audio.bytes))
+        .map_err(|_| {
+            ReviewApiError::from_review(
+                ReviewError::canonical(
+                    ReviewErrorCode::Storage,
+                    "$.artifact",
+                    json!({"reason": "audition_response_build_failed", "retryable": false}),
+                ),
+                Some(&workspace),
+            )
+        })?;
+    response
+        .headers_mut()
+        .entry(header::CACHE_CONTROL)
+        .or_insert_with(|| HeaderValue::from_static("no-store"));
+    Ok(response)
+}
+
+async fn review_seam_trial(
+    State(app): State<Arc<App>>,
+    Path((id, version, seam_id)): Path<(Uuid, String, String)>,
+    body: Bytes,
+) -> Result<Json<SafeCorrectionTrialOutcome>, ReviewApiError> {
+    let workspace = review_workspace(&app, id)
+        .await
+        .map_err(|error| ReviewApiError::from_review(error, None))?;
+    let project = workspace.snapshot().await;
+    let revision_id = review::resolve_fixed_revision(&project, &version)
+        .map_err(|error| ReviewApiError::from_review(error, Some(&workspace)))?;
+    let request: SafeCorrectionTrialRequest = serde_json::from_slice(&body).map_err(|_| {
+        ReviewApiError::from_review(
+            ReviewError::canonical(
+                ReviewErrorCode::InvalidRequest,
+                "$",
+                json!({"reason": "invalid_json", "retryable": false}),
+            ),
+            Some(&workspace),
+        )
+    })?;
+    if request.project_id != id {
+        return Err(ReviewApiError::from_review(
+            ReviewError::canonical(
+                ReviewErrorCode::ProjectMismatch,
+                "$.project_id",
+                json!({"reason": "project_id_mismatch", "retryable": false}),
+            ),
+            Some(&workspace),
+        ));
+    }
+    // Path revision must name the same fixed revision as the request parent.
+    let requested_parent = review::resolve_fixed_revision(&project, &request.expected_revision)
+        .map_err(|error| ReviewApiError::from_review(error, Some(&workspace)))?;
+    if requested_parent != revision_id {
+        return Err(ReviewApiError::from_review(
+            ReviewError::canonical(
+                ReviewErrorCode::ProjectMismatch,
+                "$.expected_revision",
+                json!({"reason": "revision_path_mismatch", "retryable": false}),
+            ),
+            Some(&workspace),
+        ));
+    }
+    if request.seam_id != seam_id {
+        return Err(ReviewApiError::from_review(
+            ReviewError::canonical(
+                ReviewErrorCode::InvalidRequest,
+                "$.seam_id",
+                json!({"reason": "seam_path_mismatch", "retryable": false}),
+            ),
+            Some(&workspace),
+        ));
+    }
+    let outcome = review::run_safe_correction_trial(&workspace, request)
+        .await
+        .map_err(|error| ReviewApiError::from_review(error, Some(&workspace)))?;
+    Ok(Json(outcome))
+}
+
+async fn review_preview_retry(
+    State(app): State<Arc<App>>,
+    Path((id, version)): Path<(Uuid, String)>,
+) -> Result<Json<review::PreviewRetryOutcome>, ReviewApiError> {
+    let workspace = review_workspace(&app, id)
+        .await
+        .map_err(|error| ReviewApiError::from_review(error, None))?;
+    let project = workspace.snapshot().await;
+    let revision_id = review::resolve_fixed_revision(&project, &version)
+        .map_err(|error| ReviewApiError::from_review(error, Some(&workspace)))?;
+    let outcome = review::retry_revision_preview(&app.engines, &workspace, id, revision_id)
+        .await
+        .map_err(|error| ReviewApiError::from_review(error, Some(&workspace)))?;
+    Ok(Json(outcome))
+}
+
 async fn serve_file(path: PathBuf, request: Request) -> ApiResult<Response> {
     let response = ServeFile::new(path).oneshot(request).await.map_err(ApiError::internal)?;
     Ok(response.into_response())
@@ -1296,11 +2586,19 @@ async fn workspace(app: &App, id: Uuid) -> ApiResult<Arc<Workspace>> {
 
 type ApiResult<T> = Result<T, ApiError>;
 
-struct ApiError(StatusCode, String);
+struct ApiError {
+    status: StatusCode,
+    message: String,
+    code: Option<&'static str>,
+}
 
 impl ApiError {
     fn new(status: StatusCode, message: impl ToString) -> Self {
-        Self(status, message.to_string())
+        Self { status, message: message.to_string(), code: None }
+    }
+
+    fn with_code(status: StatusCode, code: &'static str, message: impl ToString) -> Self {
+        Self { status, message: message.to_string(), code: Some(code) }
     }
 
     fn bad(message: impl ToString) -> Self { Self::new(StatusCode::BAD_REQUEST, message) }
@@ -1324,12 +2622,23 @@ impl ApiError {
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.0, Json(json!({"error": self.1}))).into_response()
+        match self.code {
+            Some(code) => {
+                let error = format!("{code}: {}", self.message);
+                let body = json!({
+                    "error": error,
+                    "code": code,
+                    "message": self.message,
+                });
+                (self.status, Json(body)).into_response()
+            }
+            None => (self.status, Json(json!({"error": self.message}))).into_response(),
+        }
     }
 }
 
 async fn speech_workspace(app: &App, id: Uuid) -> Result<Arc<Workspace>, SpeechApiError> {
-    workspace(app, id).await.map_err(|ApiError(status, message)| {
+    workspace(app, id).await.map_err(|ApiError { status, message, .. }| {
         let code = if status == StatusCode::NOT_FOUND {
             "project_not_found"
         } else {

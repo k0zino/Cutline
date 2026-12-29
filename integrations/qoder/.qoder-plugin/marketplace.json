@@ -1,0 +1,24 @@
+{
+  "name": "cutline-local",
+  "owner": {
+    "name": "Cutline"
+  },
+  "metadata": {
+    "description": "Local Cutline plugins for Qoder",
+    "version": "0.1.0"
+  },
+  "plugins": [
+    {
+      "name": "cutline",
+      "source": "./plugins/cutline",
+      "category": "Productivity",
+      "tags": [
+        "video",
+        "editing",
+        "mcp",
+        "cutline"
+      ],
+      "strict": true
+    }
+  ]
+}

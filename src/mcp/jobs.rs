@@ -6,6 +6,20 @@
 //! and idempotent: a completed/failed job is never rewritten, repeated cancel
 //! keeps the original `finished_at`, and a cancelled job discards late results.
 //!
+//! For production job dispatch [`JobManager::submit_controlled`] lets the
+//! handler report whether its completion is backed by a durable protected
+//! action (a committed revision or a published export). When cancellation was
+//! requested while the handler was running:
+//! - a non-authoritative result (including a late success after cooperative
+//!   cancellation) still settles as `cancelled` with no result/error;
+//! - an authoritative completion settles as `completed`/`failed` and keeps the
+//!   actual result/credential, so a cancelled job can never hide a committed
+//!   version or a published artifact;
+//! - [`JobManager::cancel_and_wait`] waits a bounded time for that settlement.
+//!   If the handler cannot confirm in time the job stays `running` with
+//!   `cancel_requested=true` / `cancel_confirmation="pending_verification"`
+//!   instead of falsely reporting `cancelled`.
+//!
 //! Resource boundaries:
 //! - At most `max_jobs` entries (default [`DEFAULT_MAX_JOBS`] = 64). Inserting
 //!   when full evicts the oldest terminal job first; if every entry is active,
@@ -23,10 +37,11 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use serde_json::{Value, json};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -38,6 +53,9 @@ use crate::mcp::{
 
 pub const DEFAULT_MAX_JOBS: usize = 64;
 pub const DEFAULT_MAX_JOB_RESULT_BYTES: usize = 8 * 1024 * 1024;
+/// Bounded wait used by `job_cancel` before returning a still-running
+/// `pending_verification` view instead of guessing a terminal state.
+pub const DEFAULT_CANCEL_SETTLE_TIMEOUT: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum JobState {
@@ -64,6 +82,27 @@ impl JobState {
     }
 }
 
+/// Completion reported by a controlled job closure.
+///
+/// `authoritative=true` means the disk/ledger already proves the action
+/// happened (a durable edit commit or a published export) and must survive a
+/// concurrent cancellation request as its real terminal result.
+#[derive(Debug)]
+pub struct JobCompletion {
+    pub result: Result<Value, ToolError>,
+    pub authoritative: bool,
+}
+
+impl JobCompletion {
+    pub fn normal(result: Result<Value, ToolError>) -> Self {
+        Self { result, authoritative: false }
+    }
+
+    pub fn authoritative(result: Result<Value, ToolError>) -> Self {
+        Self { result, authoritative: true }
+    }
+}
+
 fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -84,6 +123,7 @@ struct JobData {
     finished_at: Option<u64>,
     result: Option<Value>,
     error: Option<ToolError>,
+    cancel_requested: bool,
 }
 
 #[derive(Debug)]
@@ -93,12 +133,15 @@ struct JobEntry {
     data: Mutex<JobData>,
     cancel: CancellationToken,
     abort: Mutex<Option<tokio::task::AbortHandle>>,
+    /// Bumped when the job reaches a terminal state so waiters can observe
+    /// settlement without polling or missing a wake-up.
+    settle: watch::Sender<u64>,
 }
 
 impl JobEntry {
     fn view(&self) -> Value {
         let data = lock(&self.data);
-        json!({
+        let mut view = json!({
             "job_id": self.id,
             "tool": data.tool,
             "state": data.state.as_str(),
@@ -110,7 +153,18 @@ impl JobEntry {
                 "code": error.code,
                 "message": error.message,
             })),
-        })
+        });
+        if data.cancel_requested && data.state.is_active() {
+            view["cancel_requested"] = json!(true);
+            view["cancel_confirmation"] = json!("pending_verification");
+        }
+        view
+    }
+
+    fn notify_settled(&self) {
+        let _ = self.settle.send_modify(|version| {
+            *version = version.wrapping_add(1);
+        });
     }
 }
 
@@ -119,6 +173,7 @@ pub struct JobManager {
     max_jobs: usize,
     max_result_bytes: usize,
     next_seq: AtomicU64,
+    cancel_settle_timeout: Duration,
 }
 
 impl Default for JobManager {
@@ -138,7 +193,13 @@ impl JobManager {
             max_jobs: max_jobs.max(1),
             max_result_bytes: max_result_bytes.max(1),
             next_seq: AtomicU64::new(0),
+            cancel_settle_timeout: DEFAULT_CANCEL_SETTLE_TIMEOUT,
         }
+    }
+
+    pub fn with_cancel_settle_timeout(mut self, timeout: Duration) -> Self {
+        self.cancel_settle_timeout = timeout;
+        self
     }
 
     pub fn len(&self) -> usize {
@@ -149,14 +210,17 @@ impl JobManager {
         self.len() == 0
     }
 
-    /// Spawn a background job and return its initial structured view.
-    pub fn submit<F, Fut>(&self, tool: &'static str, make_task: F) -> Result<Value, ToolError>
-    where
-        F: FnOnce(CancellationToken) -> Fut + Send + 'static,
-        Fut: Future<Output = Result<Value, ToolError>> + Send + 'static,
-    {
+    fn insert_entry(
+        &self,
+        tool: &'static str,
+        parent_cancel: Option<CancellationToken>,
+    ) -> Result<Arc<JobEntry>, ToolError> {
         let id = Uuid::new_v4().to_string();
         let seq = self.next_seq.fetch_add(1, Ordering::Relaxed);
+        let (settle, _) = watch::channel(0u64);
+        let cancel = parent_cancel
+            .map(|parent| parent.child_token())
+            .unwrap_or_default();
         let entry = Arc::new(JobEntry {
             id: id.clone(),
             seq,
@@ -168,9 +232,11 @@ impl JobManager {
                 finished_at: None,
                 result: None,
                 error: None,
+                cancel_requested: false,
             }),
-            cancel: CancellationToken::new(),
+            cancel,
             abort: Mutex::new(None),
+            settle,
         });
 
         {
@@ -208,17 +274,62 @@ impl JobManager {
             }
             jobs.insert(id, Arc::clone(&entry));
         }
+        Ok(entry)
+    }
 
+    fn mark_running(entry: &Arc<JobEntry>) -> bool {
+        let mut data = lock(&entry.data);
+        if data.state != JobState::Queued {
+            return false;
+        }
+        data.state = JobState::Running;
+        data.started_at = Some(now_ms());
+        true
+    }
+
+    fn store_terminal_result(
+        data: &mut JobData,
+        result: Result<Value, ToolError>,
+        max_result_bytes: usize,
+    ) {
+        data.finished_at = Some(now_ms());
+        match result {
+            Ok(value) => {
+                if json_size_within(&value, max_result_bytes) {
+                    data.state = JobState::Completed;
+                    data.result = Some(value);
+                } else {
+                    data.state = JobState::Failed;
+                    data.error = Some(ToolError::new(
+                        ERR_RESULT_TOO_LARGE,
+                        format!("任务结果超过最大限制（{max_result_bytes} 字节）"),
+                    ));
+                }
+            }
+            Err(error) => {
+                data.state = JobState::Failed;
+                data.error = Some(error);
+            }
+        }
+    }
+
+    /// Spawn a background job and return its initial structured view.
+    ///
+    /// Legacy/cooperative semantics: cancellation immediately marks the job
+    /// `cancelled` and any late result is discarded. Production MCP dispatch
+    /// uses [`Self::submit_controlled`] so a durable commit/publish can still
+    /// settle as the authoritative result.
+    pub fn submit<F, Fut>(&self, tool: &'static str, make_task: F) -> Result<Value, ToolError>
+    where
+        F: FnOnce(CancellationToken) -> Fut + Send + 'static,
+        Fut: Future<Output = Result<Value, ToolError>> + Send + 'static,
+    {
+        let entry = self.insert_entry(tool, None)?;
         let task_entry = Arc::clone(&entry);
         let max_result_bytes = self.max_result_bytes;
         let handle = tokio::spawn(async move {
-            {
-                let mut data = lock(&task_entry.data);
-                if data.state != JobState::Queued {
-                    return;
-                }
-                data.state = JobState::Running;
-                data.started_at = Some(now_ms());
+            if !Self::mark_running(&task_entry) {
+                return;
             }
             let task_cancel = task_entry.cancel.clone();
             let result = match catch_unwind_future(async move { make_task(task_cancel).await }).await {
@@ -226,28 +337,93 @@ impl JobManager {
                 Err(_) => Err(ToolError::new(ERR_INTERNAL, "后台任务发生内部错误")),
             };
             let mut data = lock(&task_entry.data);
-            if data.state == JobState::Cancelled {
+            if data.state != JobState::Running {
                 return;
             }
-            data.finished_at = Some(now_ms());
-            match result {
-                Ok(value) => {
-                    if json_size_within(&value, max_result_bytes) {
-                        data.state = JobState::Completed;
-                        data.result = Some(value);
-                    } else {
-                        data.state = JobState::Failed;
-                        data.error = Some(ToolError::new(
-                            ERR_RESULT_TOO_LARGE,
-                            format!("任务结果超过最大限制（{max_result_bytes} 字节）"),
-                        ));
-                    }
-                }
-                Err(error) => {
-                    data.state = JobState::Failed;
-                    data.error = Some(error);
-                }
+            Self::store_terminal_result(&mut data, result, max_result_bytes);
+            drop(data);
+            task_entry.notify_settled();
+        });
+        *lock(&entry.abort) = Some(handle.abort_handle());
+        Ok(entry.view())
+    }
+
+    /// Spawn a background job whose completion declares whether its result is
+    /// authoritative (durable commit/publish) or may be superseded by a
+    /// concurrent cancellation request.
+    pub fn submit_controlled<F, Fut>(
+        &self,
+        tool: &'static str,
+        make_task: F,
+    ) -> Result<Value, ToolError>
+    where
+        F: FnOnce(CancellationToken) -> Fut + Send + 'static,
+        Fut: Future<Output = JobCompletion> + Send + 'static,
+    {
+        self.submit_controlled_with_parent(tool, None, make_task)
+    }
+
+    /// Controlled submission whose job cancellation token is a child of the
+    /// caller's request/session token (`parent_cancel`). Cancelling the parent
+    /// before the job starts prevents backend invocation; cancelling while it
+    /// runs lets cooperative handlers cancel while an already committed or
+    /// published authoritative outcome still settles as the real result.
+    pub fn submit_controlled_with_parent<F, Fut>(
+        &self,
+        tool: &'static str,
+        parent_cancel: Option<CancellationToken>,
+        make_task: F,
+    ) -> Result<Value, ToolError>
+    where
+        F: FnOnce(CancellationToken) -> Fut + Send + 'static,
+        Fut: Future<Output = JobCompletion> + Send + 'static,
+    {
+        let entry = self.insert_entry(tool, parent_cancel)?;
+        let task_entry = Arc::clone(&entry);
+        let max_result_bytes = self.max_result_bytes;
+        let handle = tokio::spawn(async move {
+            if !Self::mark_running(&task_entry) {
+                return;
             }
+            let task_cancel = task_entry.cancel.clone();
+            if task_cancel.is_cancelled() {
+                // Parent request/session cancellation arrived before this job
+                // could start: never invoke the backend, settle as cancelled.
+                let mut data = lock(&task_entry.data);
+                if data.state == JobState::Running {
+                    data.state = JobState::Cancelled;
+                    data.finished_at = Some(now_ms());
+                    data.cancel_requested = true;
+                    data.result = None;
+                    data.error = None;
+                }
+                drop(data);
+                task_entry.notify_settled();
+                return;
+            }
+            let completion = match catch_unwind_future(async move { make_task(task_cancel).await }).await {
+                Ok(completion) => completion,
+                Err(_) => JobCompletion::normal(Err(ToolError::new(
+                    ERR_INTERNAL,
+                    "后台任务发生内部错误",
+                ))),
+            };
+            let externally_cancelled = task_entry.cancel.is_cancelled();
+            let mut data = lock(&task_entry.data);
+            if !data.state.is_active() {
+                return;
+            }
+            if (data.cancel_requested || externally_cancelled) && !completion.authoritative {
+                // Confirmed cancellation: discard any late result/error.
+                data.state = JobState::Cancelled;
+                data.finished_at = Some(now_ms());
+                data.result = None;
+                data.error = None;
+            } else {
+                Self::store_terminal_result(&mut data, completion.result, max_result_bytes);
+            }
+            drop(data);
+            task_entry.notify_settled();
         });
         *lock(&entry.abort) = Some(handle.abort_handle());
         Ok(entry.view())
@@ -258,8 +434,8 @@ impl JobManager {
         Some(entry.view())
     }
 
-    /// Cancel an active job. Repeated calls and calls on finished jobs are
-    /// idempotent and return the unchanged state.
+    /// Cancel an active job synchronously (legacy/idempotent semantics).
+    /// Repeated calls and calls on finished jobs return the unchanged state.
     pub fn cancel(&self, job_id: &str) -> Option<Value> {
         let entry = lock(&self.jobs).get(job_id).cloned()?;
         {
@@ -267,10 +443,62 @@ impl JobManager {
             if data.state.is_active() {
                 data.state = JobState::Cancelled;
                 data.finished_at = Some(now_ms());
+                data.cancel_requested = true;
+                data.result = None;
+                data.error = None;
             }
         }
         entry.cancel.cancel();
+        entry.notify_settled();
         Some(entry.view())
+    }
+
+    /// Request cancellation and wait (bounded) for the job to settle.
+    ///
+    /// - Queued jobs cancel immediately and never invoke their backend.
+    /// - Running cooperative handlers settle as `cancelled` only when they
+    ///   cannot claim an authoritative durable outcome.
+    /// - Running handlers that complete a protected commit/publish settle as
+    ///   `completed`/`failed` with their actual result/credential.
+    /// - If settlement is not confirmed before the bounded deadline, the view
+    ///   remains `running` with `cancel_requested=true` and
+    ///   `cancel_confirmation="pending_verification"`.
+    pub async fn cancel_and_wait(&self, job_id: &str) -> Option<Value> {
+        let entry = lock(&self.jobs).get(job_id).cloned()?;
+        let mut settle_rx = entry.settle.subscribe();
+        {
+            let mut data = lock(&entry.data);
+            if !data.state.is_active() {
+                drop(data);
+                return Some(entry.view());
+            }
+            if data.state == JobState::Queued {
+                data.state = JobState::Cancelled;
+                data.finished_at = Some(now_ms());
+                data.cancel_requested = true;
+                data.result = None;
+                data.error = None;
+                drop(data);
+                entry.cancel.cancel();
+                entry.notify_settled();
+                return Some(entry.view());
+            }
+            data.cancel_requested = true;
+        }
+        entry.cancel.cancel();
+        let deadline = tokio::time::Instant::now() + self.cancel_settle_timeout;
+        loop {
+            if !lock(&entry.data).state.is_active() {
+                return Some(entry.view());
+            }
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                return Some(entry.view());
+            }
+            if tokio::time::timeout(remaining, settle_rx.changed()).await.is_err() {
+                return Some(entry.view());
+            }
+        }
     }
 
     /// Cancel every active job and abort their tasks (used when stdio EOF ends
@@ -278,16 +506,25 @@ impl JobManager {
     pub fn shutdown(&self) {
         let entries: Vec<Arc<JobEntry>> = lock(&self.jobs).values().cloned().collect();
         for entry in entries {
-            {
+            let changed = {
                 let mut data = lock(&entry.data);
                 if data.state.is_active() {
                     data.state = JobState::Cancelled;
                     data.finished_at = Some(now_ms());
+                    data.cancel_requested = true;
+                    data.result = None;
+                    data.error = None;
+                    true
+                } else {
+                    false
                 }
-            }
+            };
             entry.cancel.cancel();
             if let Some(abort) = lock(&entry.abort).take() {
                 abort.abort();
+            }
+            if changed {
+                entry.notify_settled();
             }
         }
     }

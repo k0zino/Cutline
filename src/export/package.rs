@@ -182,6 +182,22 @@ pub fn render_delivery_package_exports(
     DeliveryPackageExports::from_revision(workspace, project, revision)
 }
 
+/// Additional deterministic text artifacts (for example D01 version info and
+/// fixed-version object compatibility reports) written into the staging
+/// directory alongside the standard manifest/exports/reports. Paths are
+/// restricted to `compatibility/` and cannot replace built-in report files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeliveryExtraFile {
+    pub relative_path: String,
+    pub bytes: Vec<u8>,
+}
+
+impl DeliveryExtraFile {
+    pub fn new(relative_path: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {
+        Self { relative_path: relative_path.into(), bytes: bytes.into() }
+    }
+}
+
 /// Options for a staged delivery-package publish.
 pub struct DeliveryPackageOptions {
     pub exports: DeliveryPackageExports,
@@ -196,6 +212,9 @@ pub struct DeliveryPackageOptions {
     pub dir_mode: Option<u32>,
     /// Explicit fault-injection hook; `None` means no injection.
     pub fault_hook: Option<Arc<dyn DeliveryPublishHook>>,
+    /// Extra deterministic artifacts under `compatibility/` (empty preserves
+    /// the historical package layout/report file list).
+    pub extra_files: Vec<DeliveryExtraFile>,
 }
 
 impl Default for DeliveryPackageOptions {
@@ -207,6 +226,7 @@ impl Default for DeliveryPackageOptions {
             file_mode: Some(DEFAULT_DELIVERY_FILE_MODE),
             dir_mode: Some(DEFAULT_DELIVERY_DIR_MODE),
             fault_hook: None,
+            extra_files: Vec::new(),
         }
     }
 }
@@ -245,6 +265,16 @@ impl DeliveryPackageOptions {
         self.fault_hook = Some(hook);
         self
     }
+
+    pub fn with_extra_files(mut self, extra_files: Vec<DeliveryExtraFile>) -> Self {
+        self.extra_files = extra_files;
+        self
+    }
+
+    pub fn with_extra_file(mut self, file: DeliveryExtraFile) -> Self {
+        self.extra_files.push(file);
+        self
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -272,6 +302,7 @@ pub enum DeliveryPublishFailureKind {
     VerificationFailed,
     PermissionDenied,
     IoError,
+    RevisionNotFound,
 }
 
 impl DeliveryPublishFailureKind {
@@ -295,6 +326,7 @@ impl DeliveryPublishFailureKind {
             Self::VerificationFailed => "verification_failed",
             Self::PermissionDenied => "permission_denied",
             Self::IoError => "io_error",
+            Self::RevisionNotFound => "revision_not_found",
         }
     }
 
@@ -451,6 +483,7 @@ pub enum DeliveryPublishedFileRole {
     Media,
     ExportFcpxml,
     ExportSrt,
+    CompatibilityReport,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -988,6 +1021,61 @@ pub fn publish_delivery_package_with(
     options: DeliveryPackageOptions,
 ) -> Result<PublishedDeliveryPackage, DeliveryPublishError> {
     PublishState::new(plan, target, options).run()
+}
+
+/// Build a structured preflight failure before any staging directory exists.
+/// Used by the fixed-version bundle constructor when the requested revision is
+/// missing or collection fails before publication starts.
+pub(crate) fn preflight_delivery_error(
+    kind: DeliveryPublishFailureKind,
+    message: impl Into<String>,
+    project_id: Uuid,
+    project_name: &str,
+    revision_id: Uuid,
+    revision_number: usize,
+    manifest_schema_version: u32,
+) -> DeliveryPublishError {
+    let message = message.into();
+    let (automatic_recovery, manual_recovery) = failure_recovery_steps(kind, None);
+    let report = DeliveryPublishReport {
+        schema_version: DELIVERY_PUBLISH_REPORT_SCHEMA_VERSION,
+        package_schema_version: DELIVERY_PACKAGE_SCHEMA_VERSION,
+        status: DeliveryPublishStatus::NotPublished,
+        published: false,
+        project_id,
+        project_name: project_name.to_string(),
+        revision_id,
+        revision_number,
+        manifest_schema_version,
+        manifest_sha256: None,
+        files: Vec::new(),
+        report_files: Vec::new(),
+        steps: Vec::new(),
+        export_checks: Vec::new(),
+        targets: Vec::new(),
+        reconnect: None,
+        failure: Some(DeliveryPublishFailure {
+            kind,
+            code: kind.code().to_string(),
+            retryable: kind.is_retryable(),
+            message,
+            entry_id: None,
+            relative_path: None,
+            staging_leftover: None,
+            backup_leftover: None,
+            automatic_recovery: automatic_recovery.clone(),
+            manual_recovery: manual_recovery.clone(),
+        }),
+        backup_leftover: None,
+        warnings: Vec::new(),
+        package_report_updated: false,
+        package_report_stale: false,
+        package_report_warning: None,
+        automatic_recovery,
+        manual_recovery,
+        notes: report_notes(),
+    };
+    DeliveryPublishError { report }
 }
 
 // ---------------------------------------------------------------------------
@@ -2404,6 +2492,9 @@ fn failure_recovery_steps(
         DeliveryPublishFailureKind::IoError => vec![
             "检查文件系统状态与路径后重试；旧交付未改动。".to_string(),
         ],
+        DeliveryPublishFailureKind::RevisionNotFound => vec![
+            "确认要导出的固定版本 ID 属于该项目后重试；不跟随 current 自动换版。".to_string(),
+        ],
     };
     if let Some(backup) = backup_leftover {
         manual.push(format!(
@@ -2415,7 +2506,7 @@ fn failure_recovery_steps(
     (automatic, manual)
 }
 
-fn summarize_reconnect(report: &crate::export::delivery::DeliveryReconnectReport) -> DeliveryPackageReconnectSummary {
+pub(crate) fn summarize_reconnect(report: &crate::export::delivery::DeliveryReconnectReport) -> DeliveryPackageReconnectSummary {
     let mut entries: Vec<DeliveryPackageReconnectEntry> = report
         .entries
         .iter()
@@ -2646,6 +2737,7 @@ struct PublishState<'a> {
     reconnect: Option<DeliveryPackageReconnectSummary>,
     manifest_sha256: Option<String>,
     report_files: Vec<String>,
+    extra_artifacts: Vec<DeliveryExtraFile>,
     final_report: Option<DeliveryPublishReport>,
     replaced_existing: bool,
     warnings: Vec<String>,
@@ -2685,6 +2777,7 @@ impl<'a> PublishState<'a> {
             reconnect: None,
             manifest_sha256: None,
             report_files: Vec::new(),
+            extra_artifacts: Vec::new(),
             final_report: None,
             replaced_existing: false,
             warnings: Vec::new(),
@@ -3000,8 +3093,54 @@ impl<'a> PublishState<'a> {
                 ));
             }
         }
+        let mut seen_extra = BTreeSet::new();
+        let mut extra_artifacts = Vec::with_capacity(self.options.extra_files.len());
+        for extra in &self.options.extra_files {
+            if let Err(reason) = validate_portable_relative_path(&extra.relative_path) {
+                return Err(RunFailure::new(
+                    DeliveryPublishFailureKind::InvalidOptions,
+                    format!(
+                        "附加报告相对路径不安全（{}）：{}",
+                        reason, extra.relative_path
+                    ),
+                ));
+            }
+            if !extra.relative_path.starts_with("compatibility/") {
+                return Err(RunFailure::new(
+                    DeliveryPublishFailureKind::InvalidOptions,
+                    format!(
+                        "附加报告只能写入 compatibility/ 目录：{}",
+                        extra.relative_path
+                    ),
+                ));
+            }
+            if matches!(
+                extra.relative_path.as_str(),
+                DELIVERY_RECONNECT_REPORT_JSON
+                    | DELIVERY_RECONNECT_REPORT_TEXT
+                    | DELIVERY_PUBLISH_REPORT_JSON
+                    | DELIVERY_PUBLISH_REPORT_TEXT
+            ) {
+                return Err(RunFailure::new(
+                    DeliveryPublishFailureKind::InvalidOptions,
+                    format!(
+                        "附加报告不得覆盖内置报告文件：{}",
+                        extra.relative_path
+                    ),
+                ));
+            }
+            if !seen_extra.insert(extra.relative_path.clone()) {
+                return Err(RunFailure::new(
+                    DeliveryPublishFailureKind::InvalidOptions,
+                    format!("附加报告相对路径重复：{}", extra.relative_path),
+                ));
+            }
+            extra_artifacts.push(extra.clone());
+        }
+        extra_artifacts.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));
         self.file_mode = file_mode;
         self.dir_mode = dir_mode;
+        self.extra_artifacts = extra_artifacts;
         Ok(())
     }
 
@@ -4021,12 +4160,26 @@ impl<'a> PublishState<'a> {
                 "写入报告前缺少 manifest SHA-256",
             )
         })?;
+        let extra_artifacts = self.extra_artifacts.clone();
         let mut report_files = vec![
             DELIVERY_RECONNECT_REPORT_JSON.to_string(),
             DELIVERY_RECONNECT_REPORT_TEXT.to_string(),
             DELIVERY_PUBLISH_REPORT_JSON.to_string(),
             DELIVERY_PUBLISH_REPORT_TEXT.to_string(),
         ];
+        for extra in &extra_artifacts {
+            report_files.push(extra.relative_path.clone());
+            let sha = package_sha256_hex(&extra.bytes);
+            self.files.push(DeliveryPublishedFile {
+                relative_path: extra.relative_path.clone(),
+                role: DeliveryPublishedFileRole::CompatibilityReport,
+                size_bytes: extra.bytes.len() as u64,
+                sha256: sha,
+                entry_id: None,
+                material_kind: None,
+            });
+        }
+        self.sort_files();
         normalize_string_list(&mut report_files);
         self.report_files = report_files;
 
@@ -4093,41 +4246,44 @@ impl<'a> PublishState<'a> {
             notes,
         };
 
-        let files_to_write = [
+        let mut files_to_write: Vec<(String, Vec<u8>)> = vec![
             (
-                DELIVERY_RECONNECT_REPORT_JSON,
-                format!("{}\n", compatibility.to_json_pretty()),
+                DELIVERY_RECONNECT_REPORT_JSON.to_string(),
+                format!("{}\n", compatibility.to_json_pretty()).into_bytes(),
             ),
             (
-                DELIVERY_RECONNECT_REPORT_TEXT,
-                compatibility.to_text(),
+                DELIVERY_RECONNECT_REPORT_TEXT.to_string(),
+                compatibility.to_text().into_bytes(),
             ),
             (
-                DELIVERY_PUBLISH_REPORT_JSON,
-                format!("{}\n", success_report.to_json_pretty()),
+                DELIVERY_PUBLISH_REPORT_JSON.to_string(),
+                format!("{}\n", success_report.to_json_pretty()).into_bytes(),
             ),
             (
-                DELIVERY_PUBLISH_REPORT_TEXT,
-                success_report.to_text(),
+                DELIVERY_PUBLISH_REPORT_TEXT.to_string(),
+                success_report.to_text().into_bytes(),
             ),
         ];
+        for extra in &extra_artifacts {
+            files_to_write.push((extra.relative_path.clone(), extra.bytes.clone()));
+        }
         for (relative_path, content) in &files_to_write {
             self.write_bytes_file(
                 relative_path,
-                content.as_bytes(),
+                content,
                 Some(PackagePublishEventKind::BeforeReportWrite),
                 Some(PackagePublishEventKind::AfterReportWrite),
             )?;
         }
-        // Read back all four report files (JSON and text) byte-for-byte before
-        // touching the target path, then re-parse the JSON structures.
+        // Read back all report files (JSON and text) byte-for-byte before
+        // touching the target path, then re-parse the built-in JSON structures.
         for (relative_path, content) in &files_to_write {
             let path = staging_relative_path(&staging, relative_path);
             let written = fs::read(&path).map_err(|error| {
                 io_failure(error, "回读报告文件", Some(relative_path), false)
                     .with_relative(relative_path)
             })?;
-            if written != content.as_bytes() {
+            if written != *content {
                 return Err(RunFailure::new(
                     DeliveryPublishFailureKind::VerificationFailed,
                     format!("报告文件回读内容不一致：{relative_path}"),
@@ -4555,6 +4711,7 @@ fn role_label(role: DeliveryPublishedFileRole) -> &'static str {
         DeliveryPublishedFileRole::Media => "media",
         DeliveryPublishedFileRole::ExportFcpxml => "export_fcpxml",
         DeliveryPublishedFileRole::ExportSrt => "export_srt",
+        DeliveryPublishedFileRole::CompatibilityReport => "compatibility_report",
     }
 }
 

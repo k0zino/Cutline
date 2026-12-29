@@ -181,6 +181,10 @@ use crate::{
     time::Rate,
 };
 
+pub mod index;
+pub mod natural;
+pub mod protection;
+
 pub const SPEECH_SIDECAR_ROOT: &str = "speech";
 pub const SPEECH_INDEX_DIR: &str = "speech/indexes";
 pub const SPEECH_REVISION_RECORD_DIR: &str = "speech/revisions";
@@ -333,6 +337,10 @@ pub struct SpeechIndexRegistration {
     pub snapshot: SpeechSnapshot,
     pub timing: SpeechTimingSnapshot,
     pub asset_map: BTreeMap<String, Uuid>,
+    /// C02 trusted transcript/cache/engine fingerprint binding. Legacy manual
+    /// registrations may omit this field (None) and keep prior behavior.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<index::SpeechIndexBinding>,
 }
 
 impl SpeechIndexRegistration {
@@ -345,6 +353,21 @@ impl SpeechIndexRegistration {
             snapshot,
             timing,
             asset_map,
+            binding: None,
+        }
+    }
+
+    pub fn new_with_binding(
+        snapshot: SpeechSnapshot,
+        timing: SpeechTimingSnapshot,
+        asset_map: BTreeMap<String, Uuid>,
+        binding: index::SpeechIndexBinding,
+    ) -> Self {
+        Self {
+            snapshot,
+            timing,
+            asset_map,
+            binding: Some(binding),
         }
     }
 }
@@ -492,6 +515,9 @@ pub struct SpeechIndexRecord {
     pub timing: SpeechTimingSnapshot,
     pub asset_map: BTreeMap<String, Uuid>,
     pub asset_map_digest: String,
+    /// C02 trusted transcript/cache/engine binding. Absent for legacy records.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<index::SpeechIndexBinding>,
     pub checksum: String,
 }
 
@@ -507,6 +533,8 @@ struct SpeechIndexChecksumView<'a> {
     timing: &'a SpeechTimingSnapshot,
     asset_map: &'a BTreeMap<String, Uuid>,
     asset_map_digest: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    binding: Option<&'a index::SpeechIndexBinding>,
 }
 
 /// Serializable summary of the existing project operations produced for a
@@ -1073,6 +1101,260 @@ fn resolve_submit_revision_id(
     })
 }
 
+fn apply_restore_clip_attributes(
+    project: &Project,
+    parent_revision_id: Uuid,
+    asset_lookup: &HashMap<String, Uuid>,
+    join_records: &[SpeechJoinRecord],
+    edit: &mut project::Edit,
+) -> Result<(), SpeechApplicationError> {
+    let parent_revision = project.revision(parent_revision_id).map_err(|_| {
+        SpeechApplicationError::new(
+            SpeechApplicationErrorCode::RevisionNotFound,
+            "$.expected_revision",
+            format!("找不到父版本 {parent_revision_id}"),
+        )
+        .with_context(json!({"reason": "revision_not_found", "revision_id": parent_revision_id}))
+    })?;
+    let join_assets: Vec<Option<Uuid>> = join_records
+        .iter()
+        .map(|join| {
+            asset_lookup
+                .get(&join.left_source)
+                .copied()
+                .or_else(|| join.left_source.parse::<Uuid>().ok())
+        })
+        .collect();
+    let mut used_joins: HashSet<usize> = HashSet::new();
+    for operation in &mut edit.operations {
+        let ProjectOperation::InsertSource {
+            asset_id,
+            in_frame,
+            out_frame,
+            timeline_frame,
+            speed,
+            scale,
+            focus_x,
+            focus_y,
+            gain_db,
+            transition_in,
+        } = operation
+        else {
+            continue;
+        };
+        let operation_asset = asset_id.parse::<Uuid>().map_err(|_| {
+            SpeechApplicationError::new(
+                SpeechApplicationErrorCode::InvalidPlan,
+                "$.operations",
+                format!("恢复插入片段 asset_id「{asset_id}」不是规范素材 UUID"),
+            )
+            .with_context(json!({
+                "reason": "restore_operation_asset_not_uuid",
+                "asset_id": asset_id,
+            }))
+        })?;
+        let operation_source = SpeechFrameRange::new(*in_frame, *out_frame);
+        // Match by real join identity geometry, never by edit/operation array
+        // position: compile sorts InsertSource operations by parent timeline
+        // while join_records keep request edit order (including reverse order).
+        let matches: Vec<usize> = join_records
+            .iter()
+            .enumerate()
+            .filter_map(|(index, join)| {
+                (join_assets[index] == Some(operation_asset)
+                    && join.restored_source_range == operation_source
+                    && join.timeline_insert_frame == *timeline_frame)
+                    .then_some(index)
+            })
+            .collect();
+        if matches.is_empty() {
+            return Err(SpeechApplicationError::new(
+                SpeechApplicationErrorCode::InvalidPlan,
+                "$.operations",
+                format!(
+                    "恢复插入操作（asset {} 源 {:?} 时间线 {}）找不到匹配的 join 记录",
+                    operation_asset, operation_source, timeline_frame
+                ),
+            )
+            .with_context(json!({
+                "reason": "restore_operation_join_not_found",
+                "asset_id": operation_asset,
+                "source_range": operation_source,
+                "timeline_frame": timeline_frame,
+                "join_count": join_records.len(),
+            })));
+        }
+        if matches.len() > 1 {
+            return Err(SpeechApplicationError::new(
+                SpeechApplicationErrorCode::InvalidTiming,
+                "$.operations",
+                format!(
+                    "恢复插入操作（asset {} 源 {:?} 时间线 {}）匹配到多个 join 记录，身份歧义",
+                    operation_asset, operation_source, timeline_frame
+                ),
+            )
+            .with_context(json!({
+                "reason": "restore_operation_join_ambiguous",
+                "asset_id": operation_asset,
+                "source_range": operation_source,
+                "timeline_frame": timeline_frame,
+                "matching_join_indices": matches,
+            })));
+        }
+        let join_index = matches[0];
+        if !used_joins.insert(join_index) {
+            return Err(SpeechApplicationError::new(
+                SpeechApplicationErrorCode::InvalidTiming,
+                "$.operations",
+                format!(
+                    "多个恢复插入操作重复匹配同一 join 记录 {}",
+                    join_records[join_index].join_id
+                ),
+            )
+            .with_context(json!({
+                "reason": "restore_operation_join_duplicate",
+                "join_index": join_index,
+                "join_id": join_records[join_index].join_id,
+            })));
+        }
+        let join = &join_records[join_index];
+        let join_asset = join_assets[join_index].ok_or_else(|| {
+            SpeechApplicationError::new(
+                SpeechApplicationErrorCode::AssetMappingMissing,
+                format!("$.join_records[{join_index}].left_source"),
+                format!("无法解析接缝来源 {}", join.left_source),
+            )
+            .with_context(json!({
+                "reason": "unresolved_restore_asset",
+                "join_id": join.join_id,
+            }))
+        })?;
+        if (join.restore_speed - *speed).abs() > 1e-6 {
+            return Err(SpeechApplicationError::new(
+                SpeechApplicationErrorCode::InvalidTiming,
+                format!("$.join_records[{join_index}]"),
+                format!(
+                    "恢复插入操作速度 {} 与 join {} restore_speed {} 不一致",
+                    *speed, join.join_id, join.restore_speed
+                ),
+            )
+            .with_context(json!({
+                "reason": "restore_clip_speed_mismatch",
+                "join_id": join.join_id,
+                "operation_speed": *speed,
+                "restore_speed": join.restore_speed,
+            })));
+        }
+        let mut pair_matches = parent_revision.clips.windows(2).filter(|pair| {
+            let left = &pair[0];
+            let right = &pair[1];
+            left.start_frame + left.duration() == join.parent_timeline_frame
+                && right.start_frame == join.parent_timeline_frame
+                && left.asset_id == join_asset
+                && right.asset_id == join_asset
+                && left.out_frame == join.restored_source_range.start_frame
+                && right.in_frame == join.restored_source_range.end_frame
+        });
+        let pair = pair_matches.next().ok_or_else(|| {
+            SpeechApplicationError::new(
+                SpeechApplicationErrorCode::InvalidTiming,
+                format!("$.join_records[{join_index}]"),
+                format!("找不到接缝 {} 对应的父版本相邻片段", join.join_id),
+            )
+            .with_context(json!({
+                "reason": "restore_clip_pair_not_found",
+                "join_id": join.join_id,
+                "parent_timeline_frame": join.parent_timeline_frame,
+                "restored_source_range": join.restored_source_range,
+            }))
+        })?;
+        if pair_matches.next().is_some() {
+            return Err(SpeechApplicationError::new(
+                SpeechApplicationErrorCode::InvalidTiming,
+                format!("$.join_records[{join_index}]"),
+                format!("接缝 {} 匹配到多个父版本相邻片段对", join.join_id),
+            )
+            .with_context(json!({
+                "reason": "restore_clip_pair_ambiguous",
+                "join_id": join.join_id,
+            })));
+        }
+        let (left, right) = (&pair[0], &pair[1]);
+        let attrs_equal = left.scale == right.scale
+            && left.focus_x == right.focus_x
+            && left.focus_y == right.focus_y
+            && left.gain_db == right.gain_db
+            && left.transition_in == right.transition_in
+            && left.speed == right.speed;
+        if !attrs_equal {
+            return Err(SpeechApplicationError::new(
+                SpeechApplicationErrorCode::InvalidTiming,
+                format!("$.join_records[{join_index}]"),
+                format!(
+                    "接缝 {} 左右片段属性不一致，拒绝用默认值重置恢复片段",
+                    join.join_id
+                ),
+            )
+            .with_context(json!({
+                "reason": "restore_clip_attributes_mismatch",
+                "join_id": join.join_id,
+                "left_scale": left.scale,
+                "right_scale": right.scale,
+                "left_focus_x": left.focus_x,
+                "right_focus_x": right.focus_x,
+                "left_focus_y": left.focus_y,
+                "right_focus_y": right.focus_y,
+                "left_gain_db": left.gain_db,
+                "right_gain_db": right.gain_db,
+                "left_transition": left.transition_in,
+                "right_transition": right.transition_in,
+                "left_speed": left.speed,
+                "right_speed": right.speed,
+            })));
+        }
+        if (left.speed - join.restore_speed).abs() > 1e-6
+            || (left.speed - *speed).abs() > 1e-6
+        {
+            return Err(SpeechApplicationError::new(
+                SpeechApplicationErrorCode::InvalidTiming,
+                format!("$.join_records[{join_index}]"),
+                format!("接缝 {} 恢复速度与父片段速度不一致", join.join_id),
+            )
+            .with_context(json!({
+                "reason": "restore_clip_speed_mismatch",
+                "join_id": join.join_id,
+                "left_speed": left.speed,
+                "restore_speed": join.restore_speed,
+            })));
+        }
+        // Preserve every clip visual/audio attribute through the strict v1
+        // InsertSource restore; never silently reset to compile defaults.
+        *scale = left.scale;
+        *focus_x = left.focus_x;
+        *focus_y = left.focus_y;
+        *gain_db = left.gain_db;
+        *transition_in = left.transition_in;
+        *speed = left.speed;
+    }
+    if used_joins.len() != join_records.len() {
+        let unused: Vec<usize> = (0..join_records.len())
+            .filter(|index| !used_joins.contains(index))
+            .collect();
+        return Err(SpeechApplicationError::new(
+            SpeechApplicationErrorCode::InvalidPlan,
+            "$.join_records",
+            "存在未转换为恢复插入操作的 join 记录",
+        )
+        .with_context(json!({
+            "reason": "restore_join_unused",
+            "unused_join_indices": unused,
+            "join_count": join_records.len(),
+            "used_join_count": used_joins.len(),
+        })));
+    }
+    Ok(())
+}
+
 fn registration_staleness(
     project: &Project,
     resolved_revision_id: Uuid,
@@ -1097,6 +1379,7 @@ fn compute_index_checksum(record: &SpeechIndexRecord) -> Result<String, SpeechAp
         timing: &record.timing,
         asset_map: &record.asset_map,
         asset_map_digest: &record.asset_map_digest,
+        binding: record.binding.as_ref(),
     };
     let bytes = serde_json::to_vec(&view).map_err(|error| {
         SpeechApplicationError::new(
@@ -1228,7 +1511,7 @@ fn strict_json_value(
     })
 }
 
-struct StrictJson;
+pub(crate) struct StrictJson;
 
 impl<'de> Deserialize<'de> for StrictJson {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
@@ -2514,6 +2797,9 @@ fn validate_index_project_binding(
             json!({"revision_id": record.resolved_revision_id}),
         ));
     }
+    if record.binding.is_some() {
+        index::validate_binding_project(project, record, logical_path)?;
+    }
     Ok(())
 }
 
@@ -2551,6 +2837,9 @@ fn validate_index_record(
                 "actual_checksum": record.checksum,
             }),
         ));
+    }
+    if record.binding.is_some() {
+        index::validate_binding_self(record, logical_path)?;
     }
     if let Some(expected) = expected_snapshot_id
         && record.snapshot_id != expected
@@ -2682,6 +2971,7 @@ fn same_index_content(existing: &SpeechIndexRecord, incoming: &SpeechIndexRecord
         && existing.timing == incoming.timing
         && existing.asset_map == incoming.asset_map
         && existing.asset_map_digest == incoming.asset_map_digest
+        && existing.binding == incoming.binding
 }
 
 fn snapshot_conflict(
@@ -2727,6 +3017,7 @@ pub fn register_speech_index(
         snapshot,
         timing,
         asset_map,
+        binding,
     } = registration;
 
     validate_snapshot_structure(&snapshot).map_err(SpeechApplicationError::from_speech)?;
@@ -2779,8 +3070,13 @@ pub fn register_speech_index(
         timing,
         asset_map,
         asset_map_digest: digest,
+        binding,
         checksum: String::new(),
     };
+    if let Some(binding) = record.binding.as_ref() {
+        index::validate_new_registration_binding(binding, "speech_index")?;
+        index::validate_binding_for_registration(project, &record)?;
+    }
     record.checksum = compute_index_checksum(&record)?;
 
     if let Some(existing) = read_index_record_at(workspace, &record.snapshot_id)? {
@@ -3542,6 +3838,26 @@ fn from_commit_error(error: CommitError, workspace_dir: &Path) -> SpeechApplicat
                 "retryable": false,
             }))
         }
+        CommitError::Protection(error) => {
+            use protection::ProtectionErrorCode as Code;
+            let code = match error.code {
+                Code::LockedRegion => SpeechApplicationErrorCode::LockedRegion,
+                Code::AlreadyLocked | Code::NotLocked => SpeechApplicationErrorCode::LockedRegion,
+                Code::ProjectMismatch => SpeechApplicationErrorCode::ProjectMismatch,
+                Code::RevisionNotFound => SpeechApplicationErrorCode::RevisionNotFound,
+                Code::StaleRevision => SpeechApplicationErrorCode::StaleRevision,
+                Code::RequestConflict => SpeechApplicationErrorCode::Conflict,
+                Code::InvalidRequest => SpeechApplicationErrorCode::InvalidRequest,
+                Code::StoreLocked => SpeechApplicationErrorCode::StoreLocked,
+                Code::CorruptProtection
+                | Code::ProtectionInconsistent
+                | Code::UnrepairableProtection => SpeechApplicationErrorCode::CorruptRecord,
+                Code::Storage => SpeechApplicationErrorCode::Storage,
+            };
+            let context = protection::speech_error_context(&error);
+            let message = sanitize_workspace_path(error.message.clone(), workspace_dir);
+            SpeechApplicationError::new(code, error.path.clone(), message).with_context(context)
+        }
         CommitError::Storage(error) => {
             let detail = sanitize_workspace_path(format!("{error:#}"), workspace_dir);
             SpeechApplicationError::new(
@@ -3569,6 +3885,29 @@ fn from_commit_error(error: CommitError, workspace_dir: &Path) -> SpeechApplicat
 pub async fn submit_speech_edit_value(
     workspace: &Workspace,
     request_json: &Value,
+) -> Result<SpeechSubmitOutcome, SpeechApplicationError> {
+    submit_speech_edit_value_internal(workspace, request_json, None).await
+}
+
+/// Internal variant used by the natural-mode semantic execution layer to bind
+/// the strict v1 `remove_words` request to stable candidate/analysis provenance
+/// in the T07 commit content. The v1 request itself is still parsed, compiled
+/// and bound exactly like [`submit_speech_edit_value`]; only the idempotency
+/// content carries the additional provenance, so same request_id with a
+/// different candidate/analysis conflicts even when the deleted word range is
+/// identical. Default/legacy calls keep the original normalized request content.
+pub(crate) async fn submit_speech_edit_value_with_metadata(
+    workspace: &Workspace,
+    request_json: &Value,
+    provenance: Value,
+) -> Result<SpeechSubmitOutcome, SpeechApplicationError> {
+    submit_speech_edit_value_internal(workspace, request_json, Some(&provenance)).await
+}
+
+async fn submit_speech_edit_value_internal(
+    workspace: &Workspace,
+    request_json: &Value,
+    commit_provenance: Option<&Value>,
 ) -> Result<SpeechSubmitOutcome, SpeechApplicationError> {
     let request =
         parse_speech_request_value(request_json).map_err(SpeechApplicationError::from_speech)?;
@@ -3620,7 +3959,7 @@ pub async fn submit_speech_edit_value(
         .to_project_edit_with_assets(&asset_lookup)
         .map_err(map_compile_asset_error)?;
     let operations = planned_operations_from_edit(&edit)?;
-    let normalized_content = serde_json::to_value(&request).map_err(|error| {
+    let request_content = serde_json::to_value(&request).map_err(|error| {
         SpeechApplicationError::new(
             SpeechApplicationErrorCode::Storage,
             "$",
@@ -3628,16 +3967,30 @@ pub async fn submit_speech_edit_value(
         )
         .with_context(json!({"reason": "request_serialize_failed", "retryable": false}))
     })?;
+    let normalized_content = match commit_provenance {
+        None => request_content,
+        Some(provenance) => json!({
+            "kind": "natural_remove_words",
+            "parent_revision_id": parent_revision_id.to_string(),
+            "request": request_content,
+            "provenance": provenance,
+        }),
+    };
 
     let build_error_slot: Arc<StdMutex<Option<SpeechApplicationError>>> =
         Arc::new(StdMutex::new(None));
     let slot_for_build = build_error_slot.clone();
-    let edit_for_build = edit;
+    let mut edit_for_build = edit;
+    let restore_asset_lookup = asset_lookup.clone();
+    let restore_join_records = compiled.join_records.clone();
     let turn_text = format!("speech edit {}", request.request_id);
     let binding_snapshot = index.snapshot.clone();
     let binding_timing = index.timing.clone();
     let binding_asset_map = index.asset_map.clone();
     let binding_expected_revision = request.expected_revision.clone();
+    let freshness_record = index.clone();
+    let freshness_workspace_dir = workspace.dir.clone();
+    let verification_request = request.clone();
     let commit_request = CommitRequest::new(
         request.request_id.clone(),
         Some(parent_revision_id),
@@ -3656,6 +4009,41 @@ pub async fn submit_speech_edit_value(
                 *slot = Some(error);
             }
             return Err(anyhow::anyhow!("口播绑定校验失败"));
+        }
+        if freshness_record.binding.is_some()
+            && let Err(error) = index::verify_speech_index_freshness_sync(
+                &freshness_workspace_dir,
+                disk_project,
+                &freshness_record,
+            )
+        {
+            if let Ok(mut slot) = slot_for_build.lock() {
+                *slot = Some(error);
+            }
+            return Err(anyhow::anyhow!("口播索引新鲜度校验失败"));
+        }
+        if let Err(error) = index::validate_bound_submission_edits(
+            &freshness_workspace_dir,
+            disk_project,
+            &freshness_record,
+            &verification_request,
+        ) {
+            if let Ok(mut slot) = slot_for_build.lock() {
+                *slot = Some(error);
+            }
+            return Err(anyhow::anyhow!("口播绑定词安全校验失败"));
+        }
+        if let Err(error) = apply_restore_clip_attributes(
+            disk_project,
+            parent_revision_id,
+            &restore_asset_lookup,
+            &restore_join_records,
+            &mut edit_for_build,
+        ) {
+            if let Ok(mut slot) = slot_for_build.lock() {
+                *slot = Some(error);
+            }
+            return Err(anyhow::anyhow!("口播恢复片段属性校验失败"));
         }
         let turn = Turn::new(turn_text, None, Some("speech-edit-ir".into()));
         match project::plan(disk_project, &turn, edit_for_build) {

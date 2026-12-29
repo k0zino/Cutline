@@ -1,0 +1,19 @@
+# DeepSeek Harness (DSH) profile patch template.
+# Replace /abs/path/to/cutline, /abs/path/to/cutline-data and
+# /abs/path/to/workspace before copying into
+#   $DSH_HOME/profiles/<profile>/cordis.patch.yml  (e.g. web or desktop)
+# or passing with: dsh --profile web --patch /abs/path/to/this/file
+- insert:
+    - id: mcp-cutline
+      name: '@deepseek-ai/dsh-mcp-client'
+      config:
+        serverName: cutline
+        transport: stdio
+        command: /abs/path/to/cutline
+        args:
+          - mcp
+          - serve
+          - --data
+          - /abs/path/to/cutline-data
+        cwd: /abs/path/to/workspace
+        env: {}
