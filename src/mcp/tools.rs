@@ -2314,28 +2314,21 @@ struct ExportMarkerIdentity {
     dev: u64,
     #[cfg(unix)]
     ino: u64,
-    #[cfg(not(unix))]
     len: u64,
-    #[cfg(not(unix))]
     modified: Option<std::time::SystemTime>,
 }
 
 fn export_marker_file_identity(metadata: &fs::Metadata) -> Option<ExportMarkerIdentity> {
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt as _;
-        Some(ExportMarkerIdentity {
-            dev: metadata.dev(),
-            ino: metadata.ino(),
-        })
-    }
-    #[cfg(not(unix))]
-    {
-        Some(ExportMarkerIdentity {
-            len: metadata.len(),
-            modified: metadata.modified().ok(),
-        })
-    }
+    use std::os::unix::fs::MetadataExt as _;
+    Some(ExportMarkerIdentity {
+        #[cfg(unix)]
+        dev: metadata.dev(),
+        #[cfg(unix)]
+        ino: metadata.ino(),
+        len: metadata.len(),
+        modified: metadata.modified().ok(),
+    })
 }
 
 fn write_export_attempt_file(path: &Path, record: &Value) -> Result<(), ToolError> {
@@ -2482,8 +2475,10 @@ fn cleanup_stale_export_attempts(project_dir: &Path) {
         if !stale {
             continue;
         }
-        drop(file);
+        // Keep the opened inode alive through the path recheck. An unlinked
+        // marker's inode number can otherwise be reused by its replacement.
         let _ = remove_stale_export_attempt_if_same_identity(&path, opened_identity);
+        drop(file);
     }
 }
 
@@ -8952,6 +8947,16 @@ impl ToolHandler for ApplicationHandler {
 mod tests {
     use super::*;
 
+    fn age_export_marker(path: &Path) {
+        let stale = std::time::SystemTime::now() - EXPORT_ATTEMPT_TTL * 2;
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(stale)
+            .unwrap();
+    }
+
     #[test]
     fn definitions_and_validation_share_names_and_constraints() {
         let definitions = tool_definitions();
@@ -9369,13 +9374,9 @@ mod tests {
             fs::write(&stale_marker_path, b"old-marker").unwrap();
             fs::write(&stale_tmp_path, b"old-temp").unwrap();
             fs::write(&unrelated_user, b"user-file").unwrap();
-            let _ = Command::new("touch")
-                .args(["-d", "2 hours ago"])
-                .arg(&test_victim)
-                .arg(&stale_marker_path)
-                .arg(&stale_tmp_path)
-                .arg(&unrelated_user)
-                .status();
+            for path in [&test_victim, &stale_marker_path, &stale_tmp_path, &unrelated_user] {
+                age_export_marker(path);
+            }
             let cleanup_symlink = project_dir
                 .join(format!(".export-attempt-{}.json", Uuid::new_v4()));
             symlink(&test_victim, &cleanup_symlink).unwrap();
@@ -9702,6 +9703,7 @@ mod tests {
 
     #[test]
     fn export_attempt_strict_schema_preparing_and_ledger_file_contract() {
+        #[cfg(unix)]
         use std::process::Command;
         let temp = tempfile::tempdir().expect("tempdir");
         let (
@@ -10018,10 +10020,7 @@ mod tests {
             fs::write(&stale_big, vec![b'x'; (MAX_EXPORT_ATTEMPT_MARKER_BYTES + 1) as usize]).unwrap();
             fs::write(&stale_own, b"own").unwrap();
             for path in [&stale_simple, &stale_braced, &stale_big, &stale_own] {
-                let _ = Command::new("touch")
-                    .args(["-d", "2 hours ago"])
-                    .arg(path)
-                    .status();
+                age_export_marker(path);
             }
             cleanup_stale_export_attempts(&project_dir);
             assert!(stale_simple.exists(), "simple UUID name must be preserved");
@@ -10113,8 +10112,20 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_preserves_marker_refreshed_in_place_after_age_check() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join(format!(".export-attempt-{}.json", Uuid::new_v4()));
+        fs::write(&path, b"old").unwrap();
+        age_export_marker(&path);
+        let file = open_preview_no_follow(&path).unwrap();
+        let stale = export_marker_file_identity(&file.metadata().unwrap()).unwrap();
+        fs::write(&path, b"new").unwrap();
+        assert!(!remove_stale_export_attempt_if_same_identity(&path, stale));
+        assert_eq!(fs::read(&path).unwrap(), b"new");
+    }
+
+    #[test]
     fn cleanup_skips_noncanonical_uuid_names_and_oversize_regular_files() {
-        use std::process::Command;
         let temp = tempfile::tempdir().expect("tempdir");
         let project_dir = temp.path();
         let victim = temp.path().join("victim.txt");
@@ -10137,10 +10148,7 @@ mod tests {
         fs::write(&non_uuid_tmp, b"user").unwrap();
         fs::write(&stale_big, vec![b'x'; (MAX_EXPORT_ATTEMPT_MARKER_BYTES + 1) as usize]).unwrap();
         for path in [&canonical, &tmp_canonical, &simple, &braced, &non_uuid_tmp, &stale_big] {
-            let _ = Command::new("touch")
-                .args(["-d", "2 hours ago"])
-                .arg(path)
-                .status();
+            age_export_marker(path);
         }
         cleanup_stale_export_attempts(project_dir);
         assert!(!canonical.exists());
