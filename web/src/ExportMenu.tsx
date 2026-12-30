@@ -46,7 +46,8 @@ function MovieItem({ projectId, versionId }: { projectId: string; versionId: str
 export function ExportMenu({ projectId, version }: { projectId: string; version?: Revision }) {
   return <Menu.Root modal={false}>
     <Menu.Trigger className="export" aria-label="导出" disabled={!version}
-      title={version ? `导出第 ${version.number} 版` : "生成剪辑版本后即可导出"}>
+      aria-description={version ? `导出第 ${version.number} 版` : undefined}
+      title={version ? undefined : "生成剪辑版本后即可导出"}>
       <Icon name="download" size={17} /><span>导出</span><Icon name="down" size={12} />
     </Menu.Trigger>
     {version && <Menu.Portal>

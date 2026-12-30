@@ -77,7 +77,7 @@ export function Navigation({ entries, current, drawer, busy, disabled, theme, on
     <nav className="navigation" ref={drawer ? setContainer : undefined} id="projects" aria-label="剪辑项目">
       <div className="nav-head">
         <Menu.Root modal={false}>
-          <Menu.Trigger className="brand" aria-label="Cutline" title="Cutline 菜单">
+          <Menu.Trigger className="brand" aria-label="Cutline">
             <Mark size={20} /><span>Cutline</span><Icon name="down" size={12} />
           </Menu.Trigger>
           <Menu.Portal container={container}>

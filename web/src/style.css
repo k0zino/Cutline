@@ -314,7 +314,7 @@ kbd {
 .menu-item[data-disabled] { opacity: .45; }
 .menu-item > span:first-child { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .menu-item > svg:first-child { color: var(--secondary); }
-.menu-item > svg:last-child, .menu-item [data-state="checked"] { margin-left: auto; display: flex; }
+.menu-item > .icon-done, .menu-item > [data-state="checked"] { margin-left: auto; display: flex; }
 .menu-label { padding: 6px 10px 4px; font-size: 12px; color: var(--muted); }
 .menu-divider { height: 1px; margin: 5px; background: var(--line); }
 .tooltip { padding: 5px 9px; border-radius: var(--radius); font-size: 12px; pointer-events: none; }
