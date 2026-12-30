@@ -8,6 +8,9 @@
 //! static/unverified in this round.
 #![cfg(unix)]
 
+#[path = "support/desktop_edit.rs"]
+mod desktop_edit;
+
 use std::{
     collections::BTreeMap,
     fs,
@@ -996,7 +999,8 @@ fn real_owner_shared_project_desktop_edit_conflict_sse_protection_and_cli() {
         })),
     );
     assert_eq!(status, 202, "desktop manual edit failed: {text} {edit_body}");
-    let manifest_v2 = wait_manifest_revision_count(&data, &project_id, 2);
+    let manifest_v2 = desktop_edit::wait_for_completion(&manifest_path(&data, &project_id), &edit_body);
+    assert_eq!(manifest_v2["revisions"].as_array().map(Vec::len), Some(2));
     let v2_id = manifest_v2["revisions"][1]["id"].as_str().unwrap().to_string();
     assert_ne!(v2_id, v1_id);
     assert_eq!(manifest_v2["current"], json!(v2_id));

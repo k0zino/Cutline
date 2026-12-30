@@ -4,6 +4,9 @@
 
 #![cfg(unix)]
 
+#[path = "support/desktop_edit.rs"]
+mod desktop_edit;
+
 use std::{
     collections::BTreeMap,
     fs,
@@ -2383,25 +2386,6 @@ fn http_json(port: u16, method: &str, path: &str, body: Option<&Value>) -> (u16,
     (status, value, text)
 }
 
-fn wait_manifest_revision_count(
-    fixture: &MediaFixture,
-    project_id: &str,
-    expected: usize,
-) -> Value {
-    let started = Instant::now();
-    loop {
-        let manifest = fixture.manifest(project_id);
-        if manifest["revisions"].as_array().map(Vec::len) == Some(expected) {
-            return manifest;
-        }
-        assert!(
-            started.elapsed() < Duration::from_secs(20),
-            "timed out waiting for {expected} revisions: {manifest}"
-        );
-        thread::sleep(Duration::from_millis(20));
-    }
-}
-
 #[test]
 fn r06_owner_routed_speech_flow_desktop_conflict_lock_and_restart_replay() {
     let fixture = MediaFixture::new();
@@ -2478,7 +2462,8 @@ fn r06_owner_routed_speech_flow_desktop_conflict_lock_and_restart_replay() {
         })),
     );
     assert_eq!(status, 202, "desktop caption edit failed: {text} {edit_body}");
-    let manifest_v2 = wait_manifest_revision_count(&fixture, &pid, 2);
+    let manifest_v2 = desktop_edit::wait_for_completion(&fixture.manifest_path(&pid), &edit_body);
+    assert_eq!(manifest_v2["revisions"].as_array().map(Vec::len), Some(2));
     let v2_id = manifest_v2["revisions"][1]["id"].as_str().unwrap().to_string();
     assert_eq!(manifest_v2["current"], json!(v2_id));
     assert_eq!(manifest_v2["revisions"][1]["parent"], json!(v1_id));
@@ -2569,7 +2554,8 @@ fn r06_owner_routed_speech_flow_desktop_conflict_lock_and_restart_replay() {
     assert_eq!(speech_v3["commit"]["revision_number"], json!(3));
     assert_eq!(speech_v3["commit"]["preview_state"], json!("playable"));
     let v3_id = speech_v3["commit"]["revision_id"].as_str().unwrap().to_string();
-    let manifest_v3 = wait_manifest_revision_count(&fixture, &pid, 3);
+    let manifest_v3 = fixture.manifest(&pid);
+    assert_eq!(manifest_v3["revisions"].as_array().map(Vec::len), Some(3));
     assert_eq!(manifest_v3["current"], json!(v3_id));
     assert_eq!(manifest_v3["revisions"][2]["parent"], json!(v2_id));
     assert_eq!(manifest_v3["revisions"][2]["frames"], json!(270));
