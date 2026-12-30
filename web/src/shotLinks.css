@@ -28,8 +28,8 @@
   height: 16px;
   padding-inline: 4px;
   border-radius: 999px;
-  background: var(--accent-soft);
-  color: var(--accent);
+  background: var(--mint-soft);
+  color: var(--mint);
   font-size: 10px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
@@ -46,16 +46,16 @@
 .reply .shot-link {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   max-width: 100%;
   min-width: 0;
   min-height: 24px;
   margin: 0 1px;
-  padding: 1px 8px 1px 6px;
-  border: 1px solid var(--line);
-  border-radius: 7px;
-  background: var(--hover);
-  color: var(--text);
+  padding: 1px 9px 1px 7px;
+  border: 1px solid transparent;
+  border-radius: 12px;
+  background: var(--mint-soft);
+  color: var(--mint);
   font: inherit;
   font-size: .88em;
   font-weight: 500;
@@ -65,16 +65,12 @@
   cursor: pointer;
 }
 .reply .shot-link:hover {
-  border-color: var(--accent);
-  background: color-mix(in srgb, var(--accent) 16%, transparent);
+  border-color: var(--mint);
+  background: color-mix(in srgb, var(--mint-soft) 92%, var(--mint));
 }
 .reply .shot-link:focus-visible {
   outline: 2px solid var(--focus);
   outline-offset: 1px;
-}
-.shot-link .icon-play {
-  flex: none;
-  color: var(--accent);
 }
 .shot-link-label {
   min-width: 0;
@@ -84,8 +80,8 @@
 }
 .shot-link-time {
   flex: none;
-  color: var(--muted);
-  font-size: .88em;
+  font-size: 12px;
+  font-weight: 450;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
 }

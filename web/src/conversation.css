@@ -18,7 +18,7 @@
   margin: 6px auto 0;
   padding-inline: 2px;
 }
-.composer-context button { color: var(--muted); font-size: var(--detail); min-height: 28px; padding-inline: 7px; }
+.composer-context button { color: var(--muted); font-size: var(--detail); min-height: 30px; padding-inline: 9px; border-radius: 20px; }
 .composer-context button:hover, .composer-context button[data-state="open"] { color: var(--text); background: var(--hover); }
 .head-workspace {
   min-width: 0;
@@ -35,7 +35,7 @@
   .head-title-group:not(:hover, :focus-within) .rename-project { opacity: 0; }
 }
 .chat-head .icon-panel { transform: scaleX(-1); }
-.chat-head [aria-pressed="true"] .icon-panel { color: var(--muted); }
+.chat-head [aria-pressed="true"] .icon-panel { color: var(--accent); }
 .chat-body { flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .conversation, .start-panel { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 16px var(--gutter); }
 .reading-column, .composer { max-width: var(--reading-width); margin-inline: auto; }
@@ -54,15 +54,19 @@
   display: flex;
   justify-content: center;
   align-items: center;
-  gap: 9px;
-  margin-block: auto 28px;
-  font-size: 36px;
+  gap: 12px;
+  margin-block: auto 32px;
+  font-size: 42px;
   line-height: 1.2;
-  font-weight: 640;
-  letter-spacing: -.055em;
+  font-weight: 650;
+  letter-spacing: -.05em;
 }
 .welcome .compose-area { padding: 0; width: 100%; max-width: var(--reading-width); margin: 0 auto auto; }
-.welcome .composer textarea { min-height: 68px; }
+.welcome .composer { padding: 16px 15px 14px; }
+.welcome .composer textarea { min-height: 76px; font-size: 16px; }
+.welcome .composer-context { margin-top: 9px; }
+.welcome .composer-context button { font-size: var(--label); }
+.welcome .composer-context .icon-idea { color: var(--accent); }
 .starter-trigger { margin-left: auto; }
 .starters .menu-item { padding: 9px 10px; align-items: flex-start; }
 .starters .menu-item svg { margin-top: 2px; }
@@ -91,7 +95,7 @@
 .start-library button:hover { color: var(--text); }
 
 /* Turns */
-.user-message { width: fit-content; max-width: 92%; margin-left: auto; padding: 10px 15px; background: var(--subtle); border-radius: var(--panel-radius); }
+.user-message { width: fit-content; max-width: 92%; margin-left: auto; padding: 10px 16px; background: var(--message); border-radius: var(--panel-radius) var(--panel-radius) 5px var(--panel-radius); }
 .user-message p { white-space: pre-wrap; }
 .user-message .reference, .draft-reference {
   display: flex;
@@ -133,7 +137,7 @@
 .mini-seg { position: absolute; inset-block: 0; border-radius: 2px; }
 .mini-seg.spine { background: light-dark(#64748b, #94a3b8); }
 .mini-seg.ov { background: light-dark(#6c5ce7, #a29bfe); }
-.mini-seg.cap { background: light-dark(#d97706, #fbbf24); }
+.mini-seg.cap { background: light-dark(#b23a74, #ff98c5); }
 .mini-seg.aud { background: light-dark(#0284c7, #38bdf8); }
 .tool-group summary {
   display: flex;
@@ -245,7 +249,7 @@
 .skim-time { position: absolute; bottom: 9px; right: 9px; color: #fff; font-size: 12px; padding: 1px 6px; border-radius: 4px; background: #000a; }
 .render-title { min-width: 0; flex: 1; }
 .render-title strong, .history-copy strong { display: flex; align-items: center; gap: 9px; font-size: 14px; font-weight: 550; }
-.current-label { font-size: 11px; font-weight: 500; color: var(--accent); background: var(--accent-soft); border-radius: 4px; padding: 1px 5px; }
+.current-label { font-size: 11px; font-weight: 500; color: var(--mint); background: var(--mint-soft); border-radius: 20px; padding: 1px 7px; }
 .render-title small { display: block; margin-top: 3px; color: var(--muted); font-size: 12px; white-space: normal; }
 .render-row > svg { margin-left: auto; color: var(--faint); }
 .render-row:hover > svg { color: var(--text); }
@@ -276,10 +280,10 @@
   border-radius: var(--input-radius);
   box-shadow: var(--shadow);
   border: 1px solid var(--border);
-  padding: 13px 11px 10px;
+  padding: 13px 12px 11px;
   transition: border-color .15s, box-shadow .15s;
 }
-.composer:focus-within { border-color: color-mix(in srgb, var(--text) 30%, var(--border)); }
+.composer:focus-within { border-color: var(--focus); box-shadow: 0 0 0 1px var(--focus), var(--shadow); }
 .composer textarea {
   display: block;
   width: 100%;
@@ -299,11 +303,19 @@
 .composer-actions, .composer-inputs { display: flex; align-items: center; gap: 5px; min-width: 0; }
 .composer-actions { gap: 8px; }
 .composer-inputs { margin-left: auto; }
-.composer-import { padding-inline: 6px 9px; color: var(--secondary); }
+.composer .composer-import {
+  padding-inline: 11px 14px;
+  min-height: 36px;
+  border-radius: 20px;
+  color: var(--mint);
+  background: var(--mint-soft);
+  font-weight: 500;
+}
+.composer .composer-import:enabled:hover { background: color-mix(in srgb, var(--mint-soft) 90%, var(--mint)); }
 .model-name { max-width: 280px; min-width: 0; color: var(--secondary); padding-inline: 8px; }
 .model-name span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .model-name svg { color: var(--muted); }
-.composer .send { background: var(--action); color: var(--on-action); border-radius: 10px; }
+.composer .send { --control: 36px; background: var(--action); color: var(--on-action); border-radius: 50%; }
 .composer .send:enabled:hover { opacity: .84; }
 .composer .send:disabled { background: var(--pressed); color: var(--muted); opacity: 1; }
 .draft-references {
@@ -327,7 +339,7 @@
 .draft-reference .plain { min-width: 0; min-height: 26px; font-size: inherit; padding: 2px 4px; }
 .reference-time { flex: none; color: var(--muted); white-space: nowrap; font-size: 11px; }
 .reference-jump b { color: var(--accent); font-weight: 650; }
-.draft-reference .keep-reference { flex: none; font-weight: 550; color: var(--focus); }
+.draft-reference .keep-reference { flex: none; font-weight: 550; color: var(--accent); }
 .draft-reference .icon-button { width: 26px; min-height: 26px; height: 26px; }
 .draft-reference .icon-close { width: 14px; }
 .reference-note { margin: 0 5px 6px; color: var(--warn); font-size: 12px; }
@@ -365,7 +377,7 @@
   .chat-head .version-actions { display: none; }
   .chat-head .export span, .chat-head .export .icon-down, .head-projects .icon-button:has(.icon-new) { display: none; }
   .composer-actions { gap: 4px; }
-  .composer-import { padding-inline: 5px; }
+  .composer .composer-import { padding-inline: 8px 10px; }
 }
 @media (max-width: 819px) {
   .chat-head { padding-inline: 10px; }

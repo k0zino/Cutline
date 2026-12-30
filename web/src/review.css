@@ -104,7 +104,7 @@
   white-space: normal;
   overflow-wrap: anywhere;
 }
-.review-chip.tone-success { color: light-dark(#2f6b3c, #9bd3a4); }
+.review-chip.tone-success { color: var(--ready); }
 .review-chip.tone-error { color: var(--error); }
 .review-chip.tone-warn { color: var(--warn); }
 .review-chip.tone-progress { color: var(--warn); }

@@ -20,20 +20,9 @@ def main():
     assert 'viewBox="0 0 32 32"' in mark
     paths = mark.split(">", 1)[1].rsplit("</svg>", 1)[0].strip("\n")
     svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
-  <defs>
-    <linearGradient id="tile" x1=".22" y1="0" x2=".74" y2="1">
-      <stop stop-color="#353539"/>
-      <stop offset=".55" stop-color="#1c1c20"/>
-      <stop offset="1" stop-color="#101014"/>
-    </linearGradient>
-    <linearGradient id="rim" x2="0" y2="1">
-      <stop stop-color="#59585b"/>
-      <stop offset="1" stop-color="#252529"/>
-    </linearGradient>
-  </defs>
-  <rect x="8" y="9" width="112" height="112" rx="27" fill="#0c0c0e"/>
-  <rect x="8.5" y="7.5" width="111" height="111" rx="26.5" fill="url(#tile)" stroke="url(#rim)"/>
-  <g transform="translate(28 21) scale(2.625)">
+  <rect x="8" y="9" width="112" height="112" rx="30" fill="#d6cff7"/>
+  <rect x="8.5" y="7.5" width="111" height="111" rx="29.5" fill="#f4f2ff" stroke="#e3defb"/>
+  <g transform="translate(26 23) scale(2.5)">
 {indent(paths, '  ')}
   </g>
 </svg>

@@ -64,7 +64,7 @@ CUTLINE_BIN=target/release/cutline python3 scripts/verify_captions.py
 6. 在导出菜单核对版本号，分别点选 MP4、SRT 和 FCPXML，实际打开文件。比较 MP4 和该版预览的字节，核对中文字幕和 XML。用缺少预览的测试版本确认仅 MP4 停用。
 7. 在隔离的 Linux 下载目录测试同名文件、只读目录，以及恢复写入权限后在同一窗口重试。核对旧文件、实际保存位置和每次提示。macOS 的 Tauri 完成事件可能不含路径，另行核对下载目录。
 
-**应用图标**：网页使用 [favicon.svg](../web/public/favicon.svg)。修改标志后，在有 PyGObject、librsvg、PyCairo 和 Pillow 的环境中执行 `python3 scripts/generate_icons.py`，会更新 Linux、WorkBuddy 的 SVG 和 Tauri 的 PNG、ICO、ICNS。核对透明边缘、深浅底下的辨识度及 16 和 32 像素的小图。普通构建直接使用仓库中的图标。
+**应用图标**：[favicon.svg](../web/public/favicon.svg) 是首页、侧栏和浏览器标签使用的标志。修改后，在有 PyGObject、librsvg、PyCairo 和 Pillow 的环境中执行 `python3 scripts/generate_icons.py`，会加上浅紫底板并更新 Linux、WorkBuddy 的 SVG 和 Tauri 的 PNG、ICO、ICNS。核对底板四角透明，深浅底下的蓝紫色 C 和薄荷青切片在 16、32 像素时仍可辨认。普通构建直接使用仓库中的图标。
 
 ### H 与 Q 应保存的证据
 

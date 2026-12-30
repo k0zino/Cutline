@@ -971,7 +971,7 @@ function App() {
           {project?.turns.length ? <Conversation key={project.id} project={project}
             onAssets={openLibrary} onPlay={playVersion} onSelection={range => showReference(range, false)}
             onPreviewRange={range => showReference(range, true)} />
-            : welcome ? <h2 className="welcome-title"><Mark size={44} />Cutline</h2>
+            : welcome ? <h2 className="welcome-title"><Mark size={52} />Cutline</h2>
             : project && <StartPanel project={project} onAssets={openLibrary}
               onPreviewRange={range => showReference(range, true)} onCompose={range => attachReference(range, false)} attached={attached} />}
           <div className="compose-area">

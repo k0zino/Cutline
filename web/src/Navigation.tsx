@@ -78,7 +78,7 @@ export function Navigation({ entries, current, drawer, busy, disabled, theme, on
       <div className="nav-head">
         <Menu.Root modal={false}>
           <Menu.Trigger className="brand" aria-label="Cutline">
-            <Mark size={20} /><span>Cutline</span><Icon name="down" size={12} />
+            <Mark size={26} /><span>Cutline</span><Icon name="down" size={12} />
           </Menu.Trigger>
           <Menu.Portal container={container}>
             <Menu.Content className="menu" align="start" sideOffset={6}>
@@ -105,7 +105,7 @@ export function Navigation({ entries, current, drawer, busy, disabled, theme, on
         <ProjectToggle expanded onToggle={onToggle} />
       </div>
       <button className="nav-action new-project" type="button" disabled={disabled} onClick={() => onOpen()}>
-        <Icon name="new" size={17} />新建剪辑
+        <Icon name="plus" size={19} weight="bold" />新建剪辑
       </button>
       <button className="nav-action" type="button" aria-label="搜索项目" aria-keyshortcuts="Control+k Meta+k"
         aria-haspopup="dialog" disabled={disabled} onClick={onSearch}>
