@@ -52,16 +52,16 @@
   min-height: 24px;
   margin: 0 1px;
   padding: 1px 8px 1px 6px;
-  border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
+  border: 1px solid var(--line);
   border-radius: 7px;
-  background: var(--accent-soft);
+  background: var(--hover);
   color: var(--text);
   font: inherit;
   font-size: .88em;
   font-weight: 500;
   line-height: 1.5;
   text-align: left;
-  vertical-align: baseline;
+  vertical-align: middle;
   cursor: pointer;
 }
 .reply .shot-link:hover {

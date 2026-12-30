@@ -738,7 +738,7 @@ pub(crate) async fn import_dropped_file(
         "mp4" | "mov" | "mkv" | "webm" => ImportMediaKind::Video,
         "mp3" | "m4a" | "aac" | "wav" | "ogg" | "flac" => ImportMediaKind::Sound,
         "png" | "jpg" | "jpeg" => ImportMediaKind::Artwork,
-        _ => anyhow::bail!("请选择视频、音频或图片；导入文件夹请使用「工作区」"),
+        _ => anyhow::bail!("请选择视频、音频或图片；要导入文件夹，请在输入框下方选择工作区"),
     };
     import_media_file(engines, workspace, None, path, kind, None, true).await?;
     Ok(())

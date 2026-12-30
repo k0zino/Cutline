@@ -2,8 +2,8 @@ import {
   ArrowDownIcon, ArrowUpIcon, ArrowUpRightIcon, ArrowUDownLeftIcon, ArrowUDownRightIcon,
   ArticleIcon, BracketsSquareIcon, CaretDownIcon, CaretRightIcon, CaretUpIcon, ChatCircleIcon, CheckIcon,
   ClockCounterClockwiseIcon, CornersOutIcon, ExportIcon, FilmSlateIcon, FilmStripIcon,
-  FolderSimpleIcon, GearSixIcon, ImagesSquareIcon, KeyboardIcon, ListBulletsIcon,
-  ImageSquareIcon, MagnifyingGlassIcon, MonitorPlayIcon, PauseIcon, PencilSimpleIcon, WaveformIcon,
+  FolderSimpleIcon, GearSixIcon, ImagesSquareIcon, KeyboardIcon, LightbulbIcon, ListBulletsIcon,
+  ImageSquareIcon, MagnifyingGlassIcon, MonitorPlayIcon, NotePencilIcon, PauseIcon, PencilSimpleIcon, WaveformIcon,
   PlayIcon, PlusIcon, ScissorsIcon, SelectionIcon, SidebarSimpleIcon,
   SkipBackIcon, SkipForwardIcon, SpeakerHighIcon, SpeakerSlashIcon, SplitHorizontalIcon, StopIcon,
   SubtitlesIcon, TrashIcon, UploadSimpleIcon, XIcon, type IconWeight,
@@ -19,22 +19,22 @@ const icons = {
   mute: SpeakerSlashIcon, panel: SidebarSimpleIcon, pause: PauseIcon, play: PlayIcon, plus: PlusIcon,
   range: SelectionIcon, right: CaretRightIcon, send: ArrowUpIcon, stop: StopIcon, timeline: ListBulletsIcon,
   undo: ArrowUDownLeftIcon, upload: UploadSimpleIcon, video: FilmStripIcon, volume: SpeakerHighIcon,
-  search: MagnifyingGlassIcon, open: ArrowUpRightIcon,
+  search: MagnifyingGlassIcon, open: ArrowUpRightIcon, new: NotePencilIcon,
   preview: MonitorPlayIcon, media: ImagesSquareIcon, versions: ClockCounterClockwiseIcon,
   latest: ArrowDownIcon, cover: ImageSquareIcon, audio: WaveformIcon,
   transcript: ArticleIcon, captions: SubtitlesIcon, split: SplitHorizontalIcon,
-  up: CaretUpIcon, trash: TrashIcon,
+  up: CaretUpIcon, trash: TrashIcon, idea: LightbulbIcon, article: ArticleIcon,
 };
 
 type Name = keyof typeof icons;
 
+const markUrl = document.querySelector<HTMLLinkElement>('link[rel="icon"]')?.href ?? "/favicon.svg";
+
 export function Mark({ size = 24 }: { size?: number }) {
-  return <svg width={size} height={size} className="mark" viewBox="0 0 32 32" fill="currentColor" aria-hidden="true">
-    <path d="M17 3H30L24 10H15a6 6 0 0 0-3.6 10.8l-4.5 5.3A13 13 0 0 1 15 3Z" />
-    <path d="M18 12.5h8L12.5 28.4a13 13 0 0 1-3.8-1.3L18 12.5Z" />
-    <path d="M21.5 22H30l-6 7H15.5Z" />
-  </svg>;
+  return <img width={size} height={size} className="mark" src={markUrl} alt="" draggable={false} />;
 }
+
+export const modifier = /Mac/.test(navigator.platform) ? "⌘" : "Ctrl";
 
 export function Icon({ name, size = 18, weight = "regular" }: { name: Name; size?: number; weight?: IconWeight }) {
   const Glyph = icons[name];
@@ -54,6 +54,6 @@ export function IconButton({ label, icon, size, weight, shortcut, className = ""
   if (props.disabled) return button;
   return <Tooltip.Root>
     <Tooltip.Trigger asChild>{button}</Tooltip.Trigger>
-    <Tooltip.Portal><Tooltip.Content className="tooltip" sideOffset={7}>{label}{shortcut && <kbd>{shortcut}</kbd>}</Tooltip.Content></Tooltip.Portal>
+    <Tooltip.Portal><Tooltip.Content className="tooltip" sideOffset={7}>{label}{shortcut && <kbd>{shortcut.replace(/^Ctrl/, modifier)}</kbd>}</Tooltip.Content></Tooltip.Portal>
   </Tooltip.Root>;
 }

@@ -43,7 +43,7 @@ interface Props {
   cue: Cue | null;
   playheads: Map<string, number>;
   onCueHandled: () => void;
-  onProjects?: () => void;
+  projectButton?: ReactNode;
   selection: Selection | null;
   disabled: boolean;
   actions: ReactNode;
@@ -223,6 +223,17 @@ export function Preview(props: Props) {
     </Tabs.Content>
   </>;
 
+  const tabs = <Tabs.List className="dock-tabs" aria-label="剪辑面板">
+    <Tabs.Trigger value="monitor">时间线</Tabs.Trigger>
+    <Tabs.Trigger value="transcript">台词</Tabs.Trigger>
+    <Tabs.Trigger value="assets">素材</Tabs.Trigger>
+    <Tabs.Trigger value="versions">版本</Tabs.Trigger>
+    <Tabs.Trigger value="review">审片</Tabs.Trigger>
+  </Tabs.List>;
+  const tools = <div className="dock-actions">
+    {tab === "assets" && library.tab === "cover" ? <CoverActions {...studio} /> : actions}
+    <IconButton icon="close" className="close-preview" label="关闭预览侧栏" onClick={() => onTab(null)} />
+  </div>;
   return <aside className="preview" aria-label="预览侧栏" onPlayCapture={event => {
     // Auditioning a seam or a sound should never mix with the monitor.
     for (const media of event.currentTarget.querySelectorAll<HTMLMediaElement>("audio, video")) {
@@ -230,26 +241,15 @@ export function Preview(props: Props) {
     }
   }}>
     <Tabs.Root className="preview-tabs" value={tab} onValueChange={(value) => onTab(value as PreviewTab)}>
-      <div className="dock-header">
-        {props.onProjects && <IconButton icon="left" label="切换项目侧栏" size={21} onClick={props.onProjects} />}
-        <Tabs.List className="dock-tabs" aria-label="剪辑面板">
-          <Tabs.Trigger value="monitor"><Icon name="preview" />预览</Tabs.Trigger>
-          <Tabs.Trigger value="transcript"><Icon name="transcript" />台词</Tabs.Trigger>
-          <Tabs.Trigger value="assets"><Icon name="media" />素材</Tabs.Trigger>
-          <Tabs.Trigger value="versions"><Icon name="versions" />版本</Tabs.Trigger>
-          <Tabs.Trigger value="review"><Icon name="search" />审片</Tabs.Trigger>
-        </Tabs.List>
-        <div className="dock-actions">
-          {tab === "assets" && library.tab === "cover" ? <CoverActions {...studio} /> : actions}
-          <IconButton icon="close" className="close-preview" label="关闭预览侧栏" onClick={() => onTab(null)} />
-        </div>
-      </div>
       {media && project.rate ?
-        <Monitor {...props} key={media.id} media={media} rate={version?.rate ?? project.rate}
+        <Monitor {...props} key={media.id} media={media} rate={version?.rate ?? project.rate} tabs={tabs} actions={tools}
           muted={muted} onMute={() => setMuted(!muted)} preview={revisionPreview} />
-        : <Tabs.Content className="dock-body empty-preview" value="monitor">
-          <EmptyMonitor disabled={disabled} onImport={onImport} onWorkspace={props.onWorkspace} />
-        </Tabs.Content>}
+        : <>
+          <div className="dock-header">{props.projectButton}{tabs}{tools}</div>
+          <Tabs.Content className="dock-body empty-preview" value="monitor">
+            <EmptyMonitor disabled={disabled} onImport={onImport} onWorkspace={props.onWorkspace} />
+          </Tabs.Content>
+        </>}
       {panels}
     </Tabs.Root>
   </aside>;
@@ -257,7 +257,7 @@ export function Preview(props: Props) {
 
 function EmptyMonitor({ disabled, onImport, onWorkspace }: Pick<Props, "disabled" | "onImport" | "onWorkspace">) {
   return <div className="monitor-empty">
-    <div className="reel" aria-hidden="true" />
+    <Icon name="media" size={32} />
     <h2>拖放素材到这里</h2>
     <p>支持视频、音频和图片</p>
     <div className="start-actions">
@@ -271,10 +271,11 @@ function EmptyMonitor({ disabled, onImport, onWorkspace }: Pick<Props, "disabled
   </div>;
 }
 
-function Monitor({ project, version, source, media, rate, cue, playheads, onCueHandled, selection, disabled, muted,
+function Monitor({ project, version, source, media, rate, cue, playheads, onCueHandled, selection, disabled, muted, projectButton, actions, tabs,
   onMute, onTarget, onSelect, onEdit, onManualEdit, onCompose, onActivate, preview }: Props & {
-    media: Asset | Revision; rate: Rate; muted: boolean; onMute: () => void; preview?: RevisionPreview;
+    media: Asset | Revision; rate: Rate; muted: boolean; onMute: () => void; preview?: RevisionPreview; tabs: ReactNode;
   }) {
+  const [timelineTools, setTimelineTools] = useState<HTMLDivElement | null>(null);
   const player = useRef<HTMLVideoElement>(null);
   const shell = useRef<HTMLDivElement>(null);
   const playUntil = useRef<number | null>(null);
@@ -390,7 +391,8 @@ function Monitor({ project, version, source, media, rate, cue, playheads, onCueH
   const history = !!version && project.current !== version.id;
   const comparison = version && project.revisions.find(r => r.id === (history ? project.current : version.parent));
   return <>
-    <div className="preview-player">
+    <div className="dock-header">
+      {projectButton}
       <div className="monitor-bar">
         <SourceMenu project={project} version={version} source={source} onTarget={onTarget} />
         <span className="media-spec">{media.width} × {media.height}<span className="separator">·</span>{fps.toFixed(rate.den === 1 ? 0 : 2)} fps</span>
@@ -405,7 +407,7 @@ function Monitor({ project, version, source, media, rate, cue, playheads, onCueH
               event.currentTarget.querySelector("summary")?.focus();
             }
           }}>
-          <summary>变更摘要<Icon name="down" size={12} /></summary>
+          <summary aria-label="变更摘要" title="变更摘要"><Icon name="article" size={17} /><span>变更摘要</span></summary>
           <div className="revision-details" tabIndex={0}>
             <strong>{summary.heading}</strong>
             {summary.instruction && <p className="revision-instruction">本轮要求：{summary.instruction}</p>}
@@ -416,12 +418,16 @@ function Monitor({ project, version, source, media, rate, cue, playheads, onCueH
           </div>
         </details>}
         {comparison && <button type="button" className="plain compare"
-          onClick={() => onTarget({ kind: "version", id: comparison.id }, comparisonFrame(version!, comparison, frame))}><Icon name="versions" size={16} />{history ? "回到当前版" : "对比上一版"}</button>}
+          title={history ? "回到当前版" : "对比上一版"} aria-label={history ? "回到当前版" : "对比上一版"}
+          onClick={() => onTarget({ kind: "version", id: comparison.id }, comparisonFrame(version!, comparison, frame))}><Icon name="versions" size={17} /><span>{history ? "回到当前版" : "对比上一版"}</span></button>}
         {history && <button type="button" className="continue" disabled={disabled}
           onClick={() => onActivate(version.id)}>以此版继续</button>}
         {source && project.current && <button className="plain compare" type="button"
           onClick={() => onTarget({ kind: "version", id: project.current! })}>回到当前版</button>}
       </div>
+      {actions}
+    </div>
+    <div className="preview-player">
       {preview && !preview.view.showPlayer ? (
         <PreviewStatePanel view={preview.view} version={version} loading={preview.loading} onReload={preview.onReload} />
       ) : <>
@@ -472,8 +478,12 @@ function Monitor({ project, version, source, media, rate, cue, playheads, onCueH
         </div>
       </>}
     </div>
+    <div className="dock-switcher">
+      {tabs}
+      <div className="timeline-tools" ref={setTimelineTools} />
+    </div>
     <Tabs.Content className="dock-body timeline-body" value="monitor">
-      <Timeline media={media} assets={project.assets} sounds={project.sounds} projectId={project.id} rate={rate} playhead={frame}
+      <Timeline controls={timelineTools} media={media} assets={project.assets} sounds={project.sounds} projectId={project.id} rate={rate} playhead={frame}
         selection={selectedId === id ? selection : null} disabled={disabled} history={history}
         onSeek={seek} onSelect={onSelect} onEdit={onEdit} onManualEdit={onManualEdit} onCompose={onCompose}
         onPlay={(range) => seek(range.start_frame, true, range.end_frame)} />

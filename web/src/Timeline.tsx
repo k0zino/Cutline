@@ -1,15 +1,17 @@
 import { memo, useEffect, useMemo, useRef, useState, type PointerEvent } from "react";
+import { createPortal } from "react-dom";
 import { clipEnd, projectPath, request, stamp, type Asset, type Canvas, type Clip, type EditAction, type Rate, type Revision, type Selection, type Sound, type TimelinePreview } from "./api";
 import { Icon, IconButton } from "./Icon";
 
 export function previewKey(event: KeyboardEvent) {
   if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return false;
-  if (document.querySelector("dialog[open], [role=menu]") || document.querySelector(".nav-scrim")?.getClientRects().length) return false;
+  if (document.querySelector("dialog[open], [role=menu]")) return false;
   return !(event.target instanceof HTMLElement &&
-    event.target.closest("textarea, select, summary, audio, input:not(.scrub), [contenteditable=true], [role=tablist], [role=separator]"));
+    event.target.closest("textarea, select, summary, audio, input:not(.scrub), [contenteditable=true], [role=tablist], [role=separator], .navigation, .head-projects"));
 }
 
 interface Props {
+  controls: HTMLElement | null;
   projectId: string;
   assets: Asset[];
   sounds?: Sound[];
@@ -100,7 +102,7 @@ function packLanes<T>(items: T[], span: (item: T) => [number, number], preferred
 
 const emptyCaptions: never[] = [];
 
-export function Timeline({ projectId, assets, sounds = [], media, rate, playhead, selection, history, disabled,
+export function Timeline({ controls, projectId, assets, sounds = [], media, rate, playhead, selection, history, disabled,
   onSeek, onPlay, onSelect, onEdit, onManualEdit, onCompose }: Props) {
   const total = media.frames;
   const source = !("clips" in media);
@@ -246,14 +248,7 @@ export function Timeline({ projectId, assets, sounds = [], media, rate, playhead
   const sourceMuted = sourceGainDb <= -95.9;
 
   return <section className="timeline" ref={timeline} aria-label={source ? "素材轨道" : "多轨时间线"}>
-    <div className="timeline-header">
-      <h2>{source ? "素材轨道" : "时间线"}</h2>
-      <div className="track-pills" aria-label="轨道摘要">
-        <span className="track-pill">{visualTrackCount} 画面轨</span>
-        {captions.length > 0 && <span className="track-pill">{captions.length} 字幕</span>}
-        {audioTrackCount > 0 && <span className="track-pill">{audioTrackCount} 音轨</span>}
-        <span className="timeline-info">{segments.length} {kind} · {total} 帧</span>
-      </div>
+    {controls && createPortal(<>
       {revision && !history && onManualEdit && <select className="canvas-select" aria-label="画幅比例"
         disabled={disabled} value={currentCanvas}
         onChange={(e) => onManualEdit({ action: "canvas", canvas: e.target.value })}>
@@ -265,11 +260,14 @@ export function Timeline({ projectId, assets, sounds = [], media, rate, playhead
         <option value="4:3">4:3 传统</option>
       </select>}
       <button className="plain list-toggle" type="button" aria-expanded={expanded} aria-label={`${expanded ? "收起" : "展开"}${kind}`}
+        title={`${segments.length} 个${kind} · ${total} 帧 · ${visualTrackCount} 画面轨 · ${captions.length} 字幕 · ${audioTrackCount} 音轨`}
         onClick={() => {
           setShowList(!expanded);
-          if (!expanded) requestAnimationFrame(() => timeline.current?.scrollIntoView({ block: "nearest" }));
-        }}><Icon name="timeline" size={18} />{kind}列表<Icon name="down" size={12} /></button>
-    </div>
+          if (!expanded) requestAnimationFrame(() => {
+            timeline.current?.querySelector(".clip-list")?.scrollIntoView({ block: "nearest" });
+          });
+        }}><Icon name="timeline" size={17} /><span>{kind}列表</span></button>
+    </>, controls)}
 
     <div className="track-stack" aria-label="轨道视图" style={{ "--head": pct(playhead) } as React.CSSProperties}>
       <div className="track-row ruler-row" aria-hidden="true">
@@ -482,10 +480,14 @@ export function Timeline({ projectId, assets, sounds = [], media, rate, playhead
           role="button" tabIndex={0}
           aria-pressed={!layer && !!selection && segment.start === selection.start_frame && selection.end_frame === segment.end}
           onClick={() => select(segment.start, segment.end, segment.start)}
-          onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); select(segment.start, segment.end, segment.start); } }}>
+          onKeyDown={(e) => {
+            if (e.target !== e.currentTarget || (e.key !== "Enter" && e.key !== " ")) return;
+            e.preventDefault();
+            select(segment.start, segment.end, segment.start);
+          }}>
           <span className="clip-title">
             <span className="clip-num time">{String(index + 1).padStart(2, "0")}</span>
-            <span className="clip-name">{segment.title}</span>
+            <span className="clip-name" title={segment.title}>{segment.title}</span>
             {badges.map(b => <span key={b} className="clip-badge">{b}</span>)}
           </span>
           <span className="time">{stamp(segment.start, rate, true)} – {stamp(segment.end, rate, true)}</span>

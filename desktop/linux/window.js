@@ -3,7 +3,7 @@ function connectWindow({ origin, inset, prefs }) {
   const send = (text) => window.webkit.messageHandlers.cutline.postMessage(text);
 
   // A fresh loopback port isolates each launch. Only transfer visual preferences.
-  const keys = ["cutline-appearance", "cutline-width-nav", "cutline-width-dock"];
+  const keys = ["cutline-appearance", "cutline-width-nav", "cutline-width-dock", "cutline-sidebar"];
   for (const key of keys) {
     if (prefs[key]) localStorage.setItem(key, prefs[key]);
   }
@@ -17,7 +17,7 @@ function connectWindow({ origin, inset, prefs }) {
   document.addEventListener("DOMContentLoaded", () => {
     document.documentElement.dataset.desktop = inset > 90 ? "wide-controls" : "gnome";
     document.documentElement.style.setProperty("--window-inset", `${inset}px`);
-    new MutationObserver(sync).observe(document.documentElement, { attributeFilter: ["data-theme"] });
+    new MutationObserver(sync).observe(document.documentElement, { attributeFilter: ["data-theme", "data-sidebar"] });
     document.addEventListener("pointerup", sync);
     document.addEventListener("dblclick", sync);
     document.addEventListener("keyup", sync);
@@ -28,7 +28,7 @@ function connectWindow({ origin, inset, prefs }) {
   let down;
   document.addEventListener("mousedown", (event) => {
     down = null;
-    if (!event.isTrusted || event.button !== 0 || event.target.closest("a, button, input")) return;
+    if (!event.isTrusted || event.button !== 0 || event.target.closest("a, button, input, details")) return;
     if (!event.target.closest(".chat-head, .nav-head, .dock-header")) return;
     event.preventDefault();
     if (event.detail === 2) send("maximize");

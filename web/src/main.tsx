@@ -1,7 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type DragEvent, type FormEvent } from "react";
 import { createRoot } from "react-dom/client";
 import * as Tooltip from "@radix-ui/react-tooltip";
-import { apiFailureFrom, folderBasename, projectEntry, projectPath, request, requestJson, type Caption, type CaptionSaveResult, type Design, type EditAction, type Entry, type Health, type LibraryTab, type Mix, type Project, type Revision, type Selection, type Turn, type UpdateProject, type WorkspaceSyncResponse } from "./api";
+import { apiFailureFrom, projectEntry, projectPath, request, requestJson, type Caption, type CaptionSaveResult, type Design, type EditAction, type Entry, type Health, type LibraryTab, type Mix, type Project, type Revision, type Selection, type Turn, type UpdateProject, type WorkspaceSyncResponse } from "./api";
 import {
   beginRequest, canApplyFallbackResponse, canApplyRefreshResponse, classifyIncomingProject,
   clearOwnProjection, createOwnWriteState, createRequestGate, diffExternalPending,
@@ -14,17 +14,38 @@ import { newDesign } from "./CoverEditor";
 import { DownloadNotice, ExportMenu } from "./ExportMenu";
 import { Conversation, selectionLabel, Starters, StartPanel } from "./Conversation";
 import { MAX_REFERENCES, referenceKey, referencePayload, restoreReferences, withSelection } from "./draftReferences";
-import { Icon, IconButton } from "./Icon";
-import { Navigation, type Theme, type Panel } from "./Navigation";
+import { Icon, IconButton, Mark } from "./Icon";
+import { Navigation, ProjectSearch, ProjectToggle, type Theme, type Panel } from "./Navigation";
+import { folderBasename, sidebarLayout } from "./projectNavigation";
 import { Preview, type Cue, type PreviewTab, type Target } from "./Preview";
 import { ResizeHandle, WorkspaceDialog } from "./Workspace";
 import "./style.css";
 
 const wideScreen = "(min-width: 820px)";
 
-function loadTheme(): Theme {
-  const value = window.localStorage.getItem("cutline-appearance");
-  return value === "light" || value === "system" ? value : "dark";
+function useMedia(query: string) {
+  const [matches, setMatches] = useState(() => window.matchMedia(query).matches);
+  useLayoutEffect(() => {
+    const screen = window.matchMedia(query);
+    const resize = () => setMatches(screen.matches);
+    screen.addEventListener("change", resize);
+    return () => screen.removeEventListener("change", resize);
+  }, [query]);
+  return matches;
+}
+
+interface Appearance {
+  theme: Theme;
+  sidebar: "auto" | "open" | "closed";
+}
+
+function localAppearance(): Appearance {
+  const theme = localStorage.getItem("cutline-appearance");
+  const sidebar = localStorage.getItem("cutline-sidebar");
+  return {
+    theme: theme === "light" || theme === "dark" ? theme : "system",
+    sidebar: sidebar === "open" || sidebar === "closed" ? sidebar : "auto",
+  };
 }
 
 function initialPreview(project: Project): PreviewTab | null {
@@ -34,7 +55,15 @@ function initialPreview(project: Project): PreviewTab | null {
 }
 
 function App() {
-  const [theme, setTheme] = useState<Theme>(loadTheme);
+  const [{ theme, sidebar }, setAppearance] = useState(localAppearance);
+  const appearanceWrite = useRef<Promise<void> | null>(null);
+  function changeAppearance(next: Appearance) {
+    setAppearance(next);
+    // Apply locally immediately, but keep rapid toggles in order on disk.
+    appearanceWrite.current = (appearanceWrite.current ?? Promise.resolve())
+      .then(() => request<void>("/api/appearance", next))
+      .catch(() => setError("外观已更改，但无法保存到本机。重启后可能恢复原设置。"));
+  }
   const [health, setHealth] = useState<Health | null>(null);
   const [entries, setEntries] = useState<Entry[]>([]);
   const [project, setProject] = useState<Project | null>(null);
@@ -54,16 +83,36 @@ function App() {
   const [redo, setRedo] = useState<string[]>([]);
   const [dismissed, setDismissed] = useState<string>();
   const [externalPending, setExternalPending] = useState<ExternalPendingVersions | null>(null);
-  const [sidebarChoice, setSidebarChoice] = useState<boolean | null>(null);
-  const [desktop, setDesktop] = useState(() => window.matchMedia(wideScreen).matches);
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const [searching, setSearching] = useState(false);
+  const desktop = useMedia(wideScreen);
+  const roomForThree = useMedia("(min-width: 1220px)");
   const [previewTab, setPreviewTab] = useState<PreviewTab | null>(null);
   const [library, setLibrary] = useState<LibraryTab>("video");
   const [cover, setCover] = useState<Design | null>(null);
   const [mix, setMix] = useState<Mix | null>(null);
   const previewOpen = previewTab !== null;
   const togglePreview = () => setPreviewTab(previewOpen ? null : "monitor");
-  const sidebarOpen = sidebarChoice ?? (desktop && !previewOpen);
-  const toggleSidebar = () => setSidebarChoice(!sidebarOpen);
+  const { open: sidebarOpen, drawer } = sidebarLayout(desktop, roomForThree, previewOpen, sidebar, drawerOpen);
+  const focusToggle = useRef(false);
+  function toggleSidebar() {
+    if (drawer) {
+      setDrawerOpen(!sidebarOpen);
+      return;
+    }
+    const focused = document.activeElement;
+    focusToggle.current = !!focused?.matches(":focus-visible") && !!focused.closest(".sidebar-toggle, .navigation");
+    changeAppearance({ theme, sidebar: sidebarOpen ? "closed" : "open" });
+  }
+  useLayoutEffect(() => {
+    localStorage.setItem("cutline-sidebar", sidebar);
+    document.documentElement.dataset.sidebar = sidebar;
+  }, [sidebar]);
+  useLayoutEffect(() => {
+    if (!drawer) setDrawerOpen(false);
+    if (focusToggle.current) document.querySelector<HTMLButtonElement>(".sidebar-toggle")?.focus();
+    focusToggle.current = false;
+  }, [drawer, sidebarOpen]);
   const [target, setTarget] = useState<(Target & { suggestion?: Selection }) | null>(null);
   const [cue, setCue] = useState<Cue | null>(null);
   const playheads = useRef(new Map<string, number>());
@@ -177,7 +226,7 @@ function App() {
 
   useEffect(() => {
     if (project) setEntries((list) => list.map((entry) => entry.id === project.id ? projectEntry(project) : entry));
-  }, [id, project?.name, project?.assets.length, project?.revisions.length, project?.covers.length, project?.sounds.length, project?.artwork.length]);
+  }, [id, project?.name, project?.workspace_dir, project?.assets.length, project?.revisions.length, project?.covers.length, project?.sounds.length, project?.artwork.length]);
 
   useEffect(() => {
     if (!id) return;
@@ -199,24 +248,16 @@ function App() {
   }, [project?.name]);
 
   useEffect(() => {
-    const screen = window.matchMedia(wideScreen);
-    const resize = () => {
-      setDesktop(screen.matches);
-      setSidebarChoice(null);
-    };
-    screen.addEventListener("change", resize);
-    return () => screen.removeEventListener("change", resize);
-  }, []);
-
-  useEffect(() => {
     let active = true;
     void (async () => {
       try {
-        const [status, list] = await Promise.all([
+        const [status, list, saved] = await Promise.all([
           request<Health>("/api/status"),
           request<Entry[]>("/api/projects"),
+          request<Appearance | null>("/api/appearance").catch(() => null),
         ]);
         if (!active) return;
+        if (saved && !appearanceWrite.current) setAppearance(saved);
         setHealth(status);
         const requested = new URLSearchParams(window.location.search).get("project");
         const entry = list.find((item) => item.id === requested) ?? list[0];
@@ -403,7 +444,8 @@ function App() {
 
   async function changeProject(next?: string) {
     if (opening || writing || importing) return;
-    if (!desktop || window.innerWidth < 1220) setSidebarChoice(null);
+    setDrawerOpen(false);
+    setSearching(false);
     if (next && next === project?.id) return;
     cancelActiveRefresh();
     const targetKey = next ?? "__new_project__";
@@ -804,21 +846,27 @@ function App() {
   const manualRun = busy && lastTurn.model === null;
   const manualFailure = lastTurn?.model === null && lastTurn.status === "failed" && lastTurn.id !== dismissed ? lastTurn.notice : null;
   const chooseFiles = () => filePicker.current?.click();
-  const welcome = !previewOpen && !project?.turns.length && (!project || !initialPreview(project));
-  const appClasses = ["app", sidebarOpen && "with-navigation", previewOpen && project && "with-preview"].filter(Boolean).join(" ");
+  const welcome = !project?.turns.length && (!project || !initialPreview(project));
+  const appClasses = ["app", sidebarOpen && !drawer && "with-navigation", previewOpen && project && "with-preview"].filter(Boolean).join(" ");
+  const showProjects = (!sidebarOpen || drawer) && <ProjectToggle expanded={sidebarOpen} onToggle={toggleSidebar} />;
 
   const keydownRef = useRef<(event: KeyboardEvent) => void>(() => {});
   keydownRef.current = (event: KeyboardEvent) => {
     if (panel || !project || event.isComposing || event.defaultPrevented || document.querySelector("[role=menu]")) return;
-    if (event.key === "Escape" && sidebarOpen && (!desktop || (previewOpen && window.innerWidth < 1220))) {
-      setSidebarChoice(false);
+    if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
+    const key = event.key.toLowerCase();
+    if (key === "k" && !event.shiftKey && !disabled) {
+      event.preventDefault();
+      if (!event.repeat) setSearching(!searching);
       return;
     }
-    if (!(event.metaKey || event.ctrlKey) || event.altKey) return;
-    switch (event.key.toLowerCase()) {
+    if (searching || (drawerOpen && (key !== "b" || event.shiftKey))) return;
+    switch (key) {
       case "b":
-        if (event.shiftKey) togglePreview();
-        else toggleSidebar();
+        if (!event.repeat) {
+          if (event.shiftKey) togglePreview();
+          else toggleSidebar();
+        }
         break;
       case "/": setPanel("keys"); break;
       case "z":
@@ -882,25 +930,28 @@ function App() {
         if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setDragging(false);
       }}
       onDrop={drop}>
-      <Navigation entries={entries} current={id} busy={busy} disabled={disabled} theme={theme} onTheme={setTheme}
-        expanded={sidebarOpen} onToggle={toggleSidebar} onPanel={setPanel} onOpen={(id) => void changeProject(id)} />
+      {sidebarOpen && <Navigation entries={entries} current={id} busy={busy} disabled={disabled}
+        theme={theme} onTheme={theme => changeAppearance({ theme, sidebar })}
+        autoHide={sidebar === "auto"} onAutoHide={auto => changeAppearance({ theme, sidebar: auto ? "auto" : "open" })}
+        drawer={drawer} onToggle={toggleSidebar} onPanel={setPanel} onSearch={() => setSearching(true)}
+        onOpen={(id) => void changeProject(id)} />}
+      {searching && <ProjectSearch entries={entries} current={id} onClose={() => setSearching(false)}
+        onOpen={(id) => void changeProject(id)} />}
 
       <section className={`chat${welcome ? " welcome" : ""}`} aria-label="剪辑对话">
         <header className="chat-head">
-          {!desktop && !sidebarOpen && <IconButton label="切换项目侧栏" icon="left" size={21} onClick={toggleSidebar} />}
+          {(desktop || !previewOpen) && showProjects && <div className="head-projects">
+            {showProjects}
+            <IconButton label="新建剪辑" icon="new" size={20} disabled={disabled} onClick={() => void changeProject()} />
+          </div>}
           <div className="head-title-group">
-            <h1><button type="button" aria-label="重命名项目" title="重命名项目" disabled={!project || busy || disabled}
-              onClick={() => setPanel("rename")}><span>{project?.name ?? "Cutline"}</span><Icon name="edit" size={15} /></button></h1>
+            <h1><button type="button" aria-haspopup="dialog" aria-keyshortcuts="Control+k Meta+k"
+              title="搜索并切换项目" disabled={!project || disabled} onClick={() => setSearching(true)}>
+              <span>{project?.name ?? "Cutline"}</span><Icon name="down" size={13} />
+            </button></h1>
+            <IconButton className="rename-project" icon="edit" size={16} label="重命名项目"
+              disabled={!project || busy || disabled} onClick={() => setPanel("rename")} />
           </div>
-          {project && <button type="button" className="head-workspace" disabled={busy || disabled}
-            aria-label={project.workspace_dir ? `工作区：${project.workspace_dir}` : "设置工作区目录"}
-            title={project.workspace_dir ? `工作区目录：${project.workspace_dir}（点击切换或重新扫描）` : "绑定本地文件夹，自动读取目录内素材与文稿"}
-            onClick={() => setPanel("workspace")}>
-            <Icon name="folder" size={17} />
-            <span>{project.workspace_dir ? folderBasename(project.workspace_dir) : "工作区"}</span>
-          </button>}
-          {project?.workspace_dir && <button type="button" className="head-sync-btn plain" disabled={busy || disabled}
-            title="重新扫描工作区目录中的新增文件" onClick={() => void syncBoundWorkspace()}>同步</button>}
           {!previewOpen && editActions}
           <IconButton label="切换预览侧栏" icon="panel" size={21} shortcut="Ctrl Shift B" aria-pressed={previewOpen}
             disabled={!project} onClick={togglePreview} />
@@ -920,12 +971,8 @@ function App() {
           {project?.turns.length ? <Conversation key={project.id} project={project}
             onAssets={openLibrary} onPlay={playVersion} onSelection={range => showReference(range, false)}
             onPreviewRange={range => showReference(range, true)} />
-            : welcome ? <div className="welcome-title">
-              <div className="reel" aria-hidden="true" />
-              <h2>{opening ? "正在打开…" : "今天想剪点什么？"}</h2>
-              <p>拖入视频、音频或图片，也可以先聊聊想法。</p>
-            </div>
-            : project && <StartPanel project={project} onAssets={openLibrary} onSuggest={suggest}
+            : welcome ? <h2 className="welcome-title"><Mark size={44} />Cutline</h2>
+            : project && <StartPanel project={project} onAssets={openLibrary}
               onPreviewRange={range => showReference(range, true)} onCompose={range => attachReference(range, false)} attached={attached} />}
           <div className="compose-area">
             <form className="composer" onSubmit={(event) => void send(event)}>
@@ -954,7 +1001,7 @@ function App() {
               <textarea ref={composer} aria-label="剪辑要求" value={draft} rows={2} maxLength={4000}
                 placeholder={references.length > 1 ? "比如：用第 1 段的声音，配第 2 段的画面…"
                   : references.length ? "这段要怎么改？" : project?.turns.length ? "继续描述想做的调整…"
-                    : project?.assets.length ? "这段素材，你想怎么剪？" : "描述你想要的画面、节奏或风格…"}
+                    : project?.assets.length ? "这段素材，你想怎么剪？" : "描述你的剪辑想法，或把素材拖到这里…"}
                 onChange={(event) => setDraft(event.target.value)}
                 onKeyDown={(event) => {
                   if (event.key === "Escape" && !event.nativeEvent.isComposing) {
@@ -967,16 +1014,15 @@ function App() {
                   }
                 }} />
               <div className="composer-actions">
+                <button type="button" className="composer-import" disabled={!canImport} onClick={chooseFiles}
+                  aria-label="从本机导入素材（可多选）" title="从本机导入素材（可多选）">
+                  <Icon name="plus" size={18} /><span>导入素材</span>
+                </button>
                 <div className="composer-inputs">
-                  <button type="button" className="composer-import" disabled={!canImport} onClick={chooseFiles}
-                    aria-label="从本机导入素材（可多选）" title="从本机导入素材（可多选）">
-                    <Icon name="plus" size={17} weight="bold" /><span>导入素材</span>
-                  </button>
                   {importing && <span role="status" className="model-name">正在读取素材…</span>}
                   {!importing && <button type="button" className="model-name" aria-label="模型设置"
                     title={health?.model_ready ? [health.pi_provider, health.model, health.thinking_level].filter(Boolean).join(" · ") : undefined}
                     disabled={!project} onClick={() => setPanel("settings")}>
-                    <i className={`status-dot${health?.model_ready ? " ready" : ""}`} />
                     <span>{health?.model_ready ? health.model : opening ? "正在打开…" : "配置模型"}</span>
                     <Icon name="down" size={12} />
                   </button>}
@@ -987,7 +1033,19 @@ function App() {
                       disabled={!draft.trim() || !project || disabled || tooManyReferences} />}
               </div>
             </form>
-            {welcome && !opening && project && <Starters onSuggest={suggest} />}
+            {project && <div className="composer-context">
+              <button type="button" className="head-workspace" disabled={busy || disabled}
+                aria-label={project.workspace_dir ? `工作区：${project.workspace_dir}` : "设置工作区目录"}
+                title={project.workspace_dir ? `工作区目录：${project.workspace_dir}（点击切换或重新扫描）` : "绑定本地文件夹，自动读取目录内素材与文稿"}
+                onClick={() => setPanel("workspace")}>
+                <Icon name="folder" size={16} />
+                <span>{project.workspace_dir ? folderBasename(project.workspace_dir) : "选择工作区"}</span>
+                <Icon name="down" size={12} />
+              </button>
+              {project.workspace_dir && <button type="button" className="head-sync-btn"
+                disabled={busy || disabled} title="重新扫描工作区目录中的新增文件" onClick={() => void syncBoundWorkspace()}>同步</button>}
+              {!project.turns.length && !opening && <Starters onSuggest={suggest} />}
+            </div>}
             <input className="visually-hidden" ref={filePicker} type="file" accept=".mp4,.mov,.mkv,.webm,.mp3,.m4a,.aac,.wav,.flac,.ogg,.jpg,.jpeg,.png,video/mp4,video/quicktime,video/x-matroska,video/webm" multiple
               aria-label="上传素材" tabIndex={-1} onChange={(event) => {
                 const files = Array.from(event.currentTarget.files ?? []);
@@ -1003,7 +1061,7 @@ function App() {
           library={{ tab: library, onTab: setLibrary, design, onDesign: setCover, mix, onMix: setMix, update,
             model: health?.model_ready ? health.image_model : null, onSettings: () => setPanel("settings") }}
           tab={previewTab} onTab={setPreviewTab} playheads={playheads.current} onCueHandled={() => setCue(null)} actions={editActions}
-          onProjects={!desktop && !sidebarOpen ? toggleSidebar : undefined}
+          projectButton={!desktop && showProjects}
           selection={target?.suggestion ?? selection} disabled={disabled || busy} onEdit={(action, range) => void edit(action, range)}
           onManualEdit={manualEdit}
           onTarget={openTarget} onSelect={selectRange} onImport={chooseFiles} onCompose={attachReference}

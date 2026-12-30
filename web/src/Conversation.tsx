@@ -1,7 +1,8 @@
 import { memo, useEffect, useRef, useState, type ReactNode } from "react";
+import * as Menu from "@radix-ui/react-dropdown-menu";
 import Markdown, { type Components } from "react-markdown";
 import { assetPath, clipEnd, coverPath, moviePath, posterPath, projectPath, request, stamp, type Design, type LibraryTab, type Mix, type Project, type Revision, type Selection, type Turn, type TurnUsage } from "./api";
-import { Icon, IconButton, Mark } from "./Icon";
+import { Icon, IconButton } from "./Icon";
 import { referenceKey } from "./draftReferences";
 import { collectTurnSelections, parseShotLink, resolveShotLink } from "./shotLinks";
 import "./shotLinks.css";
@@ -21,18 +22,28 @@ const starters = [
 ] as const;
 
 export function Starters({ onSuggest }: { onSuggest: (text: string) => void }) {
-  return <div className="starters" role="group" aria-label="试着提问">
-    {starters.map(({ icon, label, text }) =>
-      <button key={icon} type="button" onClick={() => onSuggest(text)} title={text}>
-        <Icon name={icon} size={17} />{label}<Icon name="open" size={15} />
-      </button>)}
-  </div>;
+  const chosen = useRef(false);
+  return <Menu.Root modal={false}>
+    <Menu.Trigger className="starter-trigger"><Icon name="idea" size={16} />指令示例</Menu.Trigger>
+    <Menu.Portal>
+      <Menu.Content className="menu starters" sideOffset={6} align="end" collisionPadding={12}
+        onCloseAutoFocus={event => {
+          if (chosen.current) event.preventDefault();
+          chosen.current = false;
+        }}>
+        {starters.map(({ icon, label, text }) =>
+          <Menu.Item key={icon} className="menu-item" onSelect={() => { chosen.current = true; onSuggest(text); }}>
+            <Icon name={icon} size={17} />
+            <span>{label}<small>{text}</small></span>
+          </Menu.Item>)}
+      </Menu.Content>
+    </Menu.Portal>
+  </Menu.Root>;
 }
 
-export function StartPanel({ project, attached, onAssets, onPreviewRange, onCompose, onSuggest }: Pick<Props, "project" | "onAssets" | "onPreviewRange"> & {
+export function StartPanel({ project, attached, onAssets, onPreviewRange, onCompose }: Pick<Props, "project" | "onAssets" | "onPreviewRange"> & {
   attached: Selection[];
   onCompose: (range: Selection) => void;
-  onSuggest: (text: string) => void;
 }) {
   const { assets, sounds, artwork } = project;
   const count = assets.length + sounds.length + artwork.length;
@@ -68,11 +79,6 @@ export function StartPanel({ project, attached, onAssets, onPreviewRange, onComp
           </button>}
         </div>}
       </section>}
-      <div className="start-prompts">
-        <span className="speaker"><Mark size={19} />Cutline</span>
-        <h2>想从哪里开始？</h2>
-        <Starters onSuggest={onSuggest} />
-      </div>
     </div>
   </div>;
 }
@@ -162,7 +168,6 @@ function Message({ project, turn, onPlay, onSelection, onPreviewRange, onAssets 
   const progress = step?.status === "running"
     ? `${toolLabel(step.tool)}${step.summary ? ` · ${step.summary}` : ""}`
     : "等待模型回复";
-  const author = <span className="speaker"><Mark size={20} />Cutline</span>;
   const usage = usageSummary(turn.usage);
   const usageBadge = usage && <span className="token-badge time" title={usage}>{usage}</span>;
   return <article className="turn">
@@ -177,17 +182,17 @@ function Message({ project, turn, onPlay, onSelection, onPreviewRange, onAssets 
       </button>}
       <p>{turn.user}</p>
     </div>
-    <div className="assistant">
-      <div className="assistant-head">
+    <div className="assistant" role="group" aria-label="Cutline">
+      {(turn.steps.length > 0 || usage) && <div className="assistant-head">
         {turn.steps.length > 0 ? <details className="tool-group">
-          <summary>{author}{turn.steps.length} 项操作{usageBadge}<Icon name="right" size={13} /></summary>
+          <summary><Icon name="right" size={13} />{turn.steps.length} 项操作{usageBadge}</summary>
           <ul>{turn.steps.map((step) => <li key={step.id}>
             <span className={`step-dot ${step.status}`} />
             <strong>{toolLabel(step.tool)}</strong><span>{step.summary || "执行中…"}</span>
             {step.detail && <pre className="step-detail">{step.detail}</pre>}
           </li>)}</ul>
-        </details> : <div className="speaker-row">{author}{usageBadge}</div>}
-      </div>
+        </details> : usageBadge}
+      </div>}
       {turn.reply && <div className="reply">
         <Markdown skipHtml unwrapDisallowed allowedElements={markdownElements}
           urlTransform={(url) => parseShotLink(url) ? url : ""}
@@ -269,7 +274,7 @@ function shotLinkComponents(project: Project, onPreviewRange: Props["onPreviewRa
         onClick={() => onPreviewRange(link.selection)}>
         <Icon name="play" size={12} weight="fill" />
         <span className="shot-link-label">{label}</span>
-        <span className="shot-link-time">{link.timecode}</span>
+        <span className="shot-link-time">{link.timecode.replaceAll(".000", "")}</span>
       </button>;
     },
   };

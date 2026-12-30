@@ -261,13 +261,6 @@ export function projectEntry(project: Project): Entry {
   };
 }
 
-export function folderBasename(raw?: string | null): string {
-  if (!raw) return "";
-  const trimmed = raw.replace(/[\\/]+$/, "");
-  const idx = Math.max(trimmed.lastIndexOf("/"), trimmed.lastIndexOf("\\"));
-  return idx >= 0 ? trimmed.slice(idx + 1) || trimmed : trimmed;
-}
-
 export interface DirListing {
   current: string;
   parent: string | null;

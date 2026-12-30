@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { projectPath, request, type DirListing, type Health, type ModelCatalog, type PiModel, type Project, type WorkspaceSyncResponse } from "./api";
-import { Icon } from "./Icon";
+import { Icon, modifier as mod } from "./Icon";
 import type { Panel } from "./Navigation";
 
 export function ResizeHandle({ side }: { side: "nav" | "dock" }) {
@@ -229,7 +229,6 @@ export function WorkspaceDialog({ panel, health, project, onHealth, onRename, on
 }
 
 function Shortcuts() {
-  const mod = /Mac/.test(navigator.platform) ? "⌘" : "Ctrl";
   function row(name: string, keys: ReactNode) {
     return <div className="key-row"><span>{name}</span><kbd>{keys}</kbd></div>;
   }
@@ -241,7 +240,8 @@ function Shortcuts() {
     {row("清除选区", "Esc")}
     {row("撤销版本", `${mod} + Z`)}
     {row("重做版本", `${mod} + Shift + Z`)}
-    {row("项目侧栏", `${mod} + B`)}
+    {row("搜索并切换项目", `${mod} + K`)}
+    {row("展开 / 隐藏项目侧栏", `${mod} + B`)}
     {row("预览侧栏", `${mod} + Shift + B`)}
     {row("键盘快捷键", `${mod} + /`)}
   </>;

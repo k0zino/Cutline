@@ -61,6 +61,8 @@ use crate::{
     workspace_sync,
 };
 
+mod appearance;
+
 const MAX_UPLOAD: usize = 2 * 1024 * 1024 * 1024;
 
 /// One turn owns this proof token for its whole lifetime. The unique
@@ -172,6 +174,7 @@ fn versioned_index_html() -> &'static str {
             include_str!("../web/dist/assets/app.js").as_bytes(),
             include_str!("../web/dist/assets/ui.js").as_bytes(),
             include_str!("../web/dist/assets/app.css").as_bytes(),
+            include_bytes!("../web/public/favicon.svg").as_slice(),
         ] {
             for &b in chunk {
                 hash ^= u64::from(b);
@@ -181,6 +184,7 @@ fn versioned_index_html() -> &'static str {
         let tag = format!("{hash:012x}");
         raw.replace("/assets/app.js", &format!("/assets/app.js?v={tag}"))
             .replace("/assets/app.css", &format!("/assets/app.css?v={tag}"))
+            .replace("/favicon.svg", &format!("/favicon.svg?v={tag}"))
     })
 }
 
@@ -204,6 +208,7 @@ pub fn routes(app: Arc<App>, port: u16) -> Router {
             ([("content-type", "image/svg+xml")], include_str!("../web/public/favicon.svg"))
         }))
         .route("/api/status", get(status))
+        .route("/api/appearance", get(appearance::load).post(appearance::save))
         .route("/api/models", get(models))
         .route("/api/model", post(configure))
         .route("/api/fs/list", post(list_fs))
