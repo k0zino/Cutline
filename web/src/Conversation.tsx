@@ -1,30 +1,93 @@
-import { memo, useEffect, useRef, useState } from "react";
-import Markdown from "react-markdown";
-import { assetPath, clipEnd, coverPath, folderBasename, moviePath, posterPath, stamp, type Design, type LibraryTab, type Mix, type Project, type Revision, type Selection, type Turn, type TurnUsage } from "./api";
+import { memo, useEffect, useRef, useState, type ReactNode } from "react";
+import Markdown, { type Components } from "react-markdown";
+import { assetPath, clipEnd, coverPath, moviePath, posterPath, projectPath, request, stamp, type Design, type LibraryTab, type Mix, type Project, type Revision, type Selection, type Turn, type TurnUsage } from "./api";
 import { Icon, IconButton, Mark } from "./Icon";
+import { referenceKey } from "./draftReferences";
+import { collectTurnSelections, parseShotLink, resolveShotLink } from "./shotLinks";
+import "./shotLinks.css";
 
 interface Props {
-  project: Project | null;
-  opening: boolean;
-  canImport: boolean;
-  onImport: () => void;
-  onWorkspace: () => void;
+  project: Project;
   onPlay: (revision: Revision, frame?: number) => void;
   onSelection: (selection: Selection) => void;
+  onPreviewRange: (selection: Selection) => void;
   onAssets: (tab: LibraryTab, draft?: Design | Mix) => void;
 }
 
-export function Conversation({ project, opening, canImport, onImport, onWorkspace, onPlay, onSelection, onAssets }: Props) {
+const starters = [
+  { icon: "chat", label: "聊聊剪辑思路", text: "看一下素材，给我几个不同的剪辑思路，先别动时间线。" },
+  { icon: "preview", label: "找个好开头", text: "哪些镜头适合放在开头？让我先看看这几段。" },
+  { icon: "cut", label: "试剪一版", text: "先帮我粗剪一版，保留现场声。" },
+] as const;
+
+export function Starters({ onSuggest }: { onSuggest: (text: string) => void }) {
+  return <div className="starters" role="group" aria-label="试着提问">
+    {starters.map(({ icon, label, text }) =>
+      <button key={icon} type="button" onClick={() => onSuggest(text)} title={text}>
+        <Icon name={icon} size={17} />{label}<Icon name="open" size={15} />
+      </button>)}
+  </div>;
+}
+
+export function StartPanel({ project, attached, onAssets, onPreviewRange, onCompose, onSuggest }: Pick<Props, "project" | "onAssets" | "onPreviewRange"> & {
+  attached: Selection[];
+  onCompose: (range: Selection) => void;
+  onSuggest: (text: string) => void;
+}) {
+  const { assets, sounds, artwork } = project;
+  const count = assets.length + sounds.length + artwork.length;
+  return <div className="start-panel">
+    <div className="reading-column">
+      {count > 0 && <section className="start-media" aria-label="已导入素材">
+        <button type="button" className="ready-assets" onClick={() => onAssets(assets.length ? "video" : sounds.length ? "audio" : "cover")}>
+          <strong>项目素材 <span>{count}</span></strong>查看全部<Icon name="right" size={13} />
+        </button>
+        {assets.slice(0, 3).map(asset => {
+          const range = { asset_id: asset.id, start_frame: 0, end_frame: asset.frames };
+          const included = attached.some(r => referenceKey(r) === referenceKey(range));
+          return <div className="start-asset" key={asset.id}>
+            <button type="button" title={`播放 ${asset.name}`} onClick={() => onPreviewRange(range)}>
+              <span className="start-poster">
+                <img src={`${assetPath(project.id, asset.id)}/poster`} alt="" />
+                <Icon name="play" size={15} weight="fill" />
+              </span>
+              <span className="start-file"><strong>{asset.name}</strong>
+                <small className="time">{project.rate && stamp(asset.frames, project.rate)}<span className="separator">·</span>{asset.width} × {asset.height}</small>
+              </span>
+            </button>
+            <IconButton icon={included ? "done" : "plus"} label={`${included ? "已引用" : "引用整段"}：${asset.name}`}
+              disabled={included} onClick={() => onCompose(range)} />
+          </div>;
+        })}
+        {(sounds.length > 0 || artwork.length > 0) && <div className="start-library">
+          {sounds.length > 0 && <button type="button" onClick={() => onAssets("audio")}>
+            <Icon name="audio" size={16} />{sounds.length} 段音频
+          </button>}
+          {artwork.length > 0 && <button type="button" onClick={() => onAssets("cover")}>
+            <Icon name="cover" size={16} />{artwork.length} 张图片
+          </button>}
+        </div>}
+      </section>}
+      <div className="start-prompts">
+        <span className="speaker"><Mark size={19} />Cutline</span>
+        <h2>想从哪里开始？</h2>
+        <Starters onSuggest={onSuggest} />
+      </div>
+    </div>
+  </div>;
+}
+
+export function Conversation({ project, onPlay, onSelection, onPreviewRange, onAssets }: Props) {
   const log = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
   const [away, setAway] = useState(false);
-  const last = project?.turns.at(-1);
+  const last = project.turns.at(-1);
   function jumpToLast() {
     if (log.current) log.current.scrollTop = log.current.scrollHeight;
   }
   useEffect(() => {
     if (pinned.current) jumpToLast();
-  }, [project?.turns.length, project?.covers.length, project?.sounds.length, last?.reply, last?.steps.length, last?.revision, last?.status]);
+  }, [project.turns.length, project.covers.length, project.sounds.length, last?.reply, last?.steps.length, last?.revision, last?.status, last?.approval?.id]);
   useEffect(() => {
     const observer = new ResizeObserver(() => { if (pinned.current) jumpToLast(); });
     if (log.current) observer.observe(log.current);
@@ -36,38 +99,14 @@ export function Conversation({ project, opening, canImport, onImport, onWorkspac
     pinned.current = view.scrollHeight - view.clientHeight - view.scrollTop < 80;
     setAway(!pinned.current);
   }}>
-    {project?.turns.length ? <div className="reading-column" aria-label="消息">
+    <div className="reading-column" aria-label="消息">
       {project.turns.map((turn) => <Message key={turn.id} project={project} turn={turn} onPlay={onPlay}
-        onSelection={onSelection} onAssets={onAssets} />)}
-    </div> : <div className="reading-column start">
-      <Mark size={38} />
-      <h2>{opening ? "正在打开…" : project?.assets.length || project?.sounds.length || project?.artwork.length ? "想怎么剪？" : "开始一段新剪辑"}</h2>
-      {!opening && (project?.assets.length || project?.sounds.length || project?.artwork.length ? <div className="start-ready">
-        {project.assets.length > 0 && <button className="ready-assets" type="button" onClick={() => onAssets("video")}>
-          <span>{project.assets.slice(0, 3).map((asset) => <img key={asset.id} src={`${assetPath(project.id, asset.id)}/poster`} alt="" />)}</span>
-          {project.assets.length} 段视频{project.sounds.length ? ` · ${project.sounds.length} 音频` : ""}{project.artwork.length ? ` · ${project.artwork.length} 图片` : ""}<Icon name="right" size={14} />
-        </button>}
-        <button className="import-link workspace-chip" type="button" disabled={!canImport} onClick={onWorkspace}
-          title={project.workspace_dir ?? "绑定本地素材工作区目录"}>
-          <Icon name="folder" size={15} />
-          {project.workspace_dir
-            ? `${folderBasename(project.workspace_dir)}${project.workspace_files?.length ? ` · ${project.workspace_files.length} 份文稿` : ""}`
-            : "绑定工作区目录"}
-        </button>
-      </div> : <div className="start-actions">
-        <p className="start-buttons">
-          <button className="import-link primary-action" type="button" disabled={!canImport} onClick={onWorkspace}>
-            <Icon name="folder" size={16} />设置工作区目录
-          </button>
-          <button className="import-link" type="button" disabled={!canImport} onClick={onImport}>
-            <Icon name="upload" size={16} />导入素材
-          </button>
-        </p>
-        <p className="start-hint">绑定文件夹即可自动读取里面的视频、音频、图片与脚本，也可直接把文件拖到这里</p>
-      </div>)}
-    </div>}
+        onSelection={onSelection} onPreviewRange={onPreviewRange} onAssets={onAssets} />)}
+    </div>
   </div>
-    {away && <div className="jump"><IconButton icon="latest" label="回到最新消息" onClick={jumpToLast} /></div>}
+    {away && <div className="jump">{last?.approval
+      ? <button type="button" className="jump-approval" onClick={jumpToLast}>有操作等待确认<Icon name="latest" size={15} /></button>
+      : <IconButton icon="latest" label="回到最新消息" onClick={jumpToLast} />}</div>}
   </>;
 }
 
@@ -93,26 +132,25 @@ function usageSummary(u?: TurnUsage | null) {
   return parts.join(" · ");
 }
 function toolLabel(name: string) {
-  return tools[name] ?? name;
+  return Object.hasOwn(tools, name) ? tools[name] : name;
 }
-const markdownElements = ["p", "strong", "em", "ul", "ol", "li", "code", "pre", "blockquote", "hr", "br", "h1", "h2", "h3"];
+const markdownElements = ["p", "strong", "em", "ul", "ol", "li", "code", "pre", "blockquote", "hr", "br", "h1", "h2", "h3", "a"];
 
-function Message({ project, turn, onPlay, onSelection, onAssets }: {
+function Message({ project, turn, onPlay, onSelection, onPreviewRange, onAssets }: {
   project: Project;
   turn: Turn;
   onPlay: Props["onPlay"];
   onAssets: Props["onAssets"];
   onSelection: (selection: Selection) => void;
+  onPreviewRange: (selection: Selection) => void;
 }) {
-  const reference = turn.selection;
+  const references = collectTurnSelections(turn.selection, turn.additional_selections);
   const revision = project.revisions.find((entry) => entry.id === turn.revision);
   const result = revision && <VersionResult project={project} revision={revision} onPlay={onPlay} />;
   if (turn.model === null) {
     return <article className="manual-turn">
       <div className="manual-title"><Icon name={turn.user === "调整混音" ? "audio" : "cut"} size={17} /><strong>{turn.user}</strong>
-        {reference && <button type="button" onClick={() => onSelection(reference)}>
-          {selectionLabel(project, reference)}
-        </button>}
+        <TurnReferences project={project} selections={references} onSelection={onSelection} showIcon={false} />
       </div>
       {result}
       {!revision && turn.status === "running" && <span className="thinking" role="status"><span className="status-dot working" />正在生成试看…</span>}
@@ -125,11 +163,11 @@ function Message({ project, turn, onPlay, onSelection, onAssets }: {
     ? `${toolLabel(step.tool)}${step.summary ? ` · ${step.summary}` : ""}`
     : "等待模型回复";
   const author = <span className="speaker"><Mark size={20} />Cutline</span>;
+  const usage = usageSummary(turn.usage);
+  const usageBadge = usage && <span className="token-badge time" title={usage}>{usage}</span>;
   return <article className="turn">
     <div className="user-message" aria-label="你">
-      {reference && <button type="button" className="reference" onClick={() => onSelection(reference)}>
-        <Icon name="range" size={16} />{selectionLabel(project, reference)}
-      </button>}
+      <TurnReferences project={project} selections={references} onSelection={onSelection} />
       {turn.cover && <button type="button" className="reference" onClick={() => onAssets("cover", turn.cover)}>
         <Icon name="cover" size={16} />封面 · {turn.cover.ratio}
       </button>}
@@ -142,19 +180,21 @@ function Message({ project, turn, onPlay, onSelection, onAssets }: {
     <div className="assistant">
       <div className="assistant-head">
         {turn.steps.length > 0 ? <details className="tool-group">
-          <summary>{author}{turn.steps.length} 项操作{usageSummary(turn.usage) && <span className="token-badge time">{usageSummary(turn.usage)}</span>}<Icon name="right" size={13} /></summary>
+          <summary>{author}{turn.steps.length} 项操作{usageBadge}<Icon name="right" size={13} /></summary>
           <ul>{turn.steps.map((step) => <li key={step.id}>
             <span className={`step-dot ${step.status}`} />
             <strong>{toolLabel(step.tool)}</strong><span>{step.summary || "执行中…"}</span>
             {step.detail && <pre className="step-detail">{step.detail}</pre>}
           </li>)}</ul>
-        </details> : <div className="speaker-row">{author}{usageSummary(turn.usage) && <span className="token-badge time">{usageSummary(turn.usage)}</span>}</div>}
+        </details> : <div className="speaker-row">{author}{usageBadge}</div>}
       </div>
       {turn.reply && <div className="reply">
-        <Markdown skipHtml unwrapDisallowed allowedElements={markdownElements}>{turn.reply}</Markdown>
+        <Markdown skipHtml unwrapDisallowed allowedElements={markdownElements}
+          urlTransform={(url) => parseShotLink(url) ? url : ""}
+          components={shotLinkComponents(project, onPreviewRange)}>{turn.reply}</Markdown>
       </div>}
       {turn.notice && <p className="turn-notice">{turn.notice}</p>}
-      {turn.status === "running" && <p className="thinking" role="status"><span className="status-dot working" />{progress}…</p>}
+      {turn.status === "running" && !turn.approval && <p className="thinking" role="status"><span className="status-dot working" />{progress}…</p>}
       {result}
       {sounds.length > 0 && <button type="button" className="plain sound-attachment" onClick={() => onAssets("audio")}>
         <Icon name="audio" size={17} />{sounds.length} 条声音素材<Icon name="right" size={13} />
@@ -165,8 +205,98 @@ function Message({ project, turn, onPlay, onSelection, onAssets }: {
           <span className="render-title"><strong>封面 {c.number}</strong><small>{c.design.ratio} · JPG</small></span>
           <Icon name="open" size={17} />
         </button>)}
+      {turn.status === "running" && turn.approval && <ApprovalCard key={turn.approval.id}
+        projectId={project.id} turnId={turn.id} approval={turn.approval} />}
     </div>
   </article>;
+}
+
+function ApprovalCard({ projectId, turnId, approval }: {
+  projectId: string; turnId: string; approval: NonNullable<Turn["approval"]>;
+}) {
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState("");
+  async function answer(allow: boolean) {
+    if (pending) return;
+    setPending(true);
+    setError("");
+    try {
+      await request(`${projectPath(projectId)}/turns/${turnId}/approval`, { id: approval.id, allow });
+    } catch (reason) {
+      setError(reason instanceof Error ? reason.message : "确认失败，请重试");
+      setPending(false);
+    }
+  }
+
+  return <section className="tool-approval" aria-label="本机操作确认">
+    <strong role="status">需要确认：{toolLabel(approval.tool)} · {approval.tool}</strong>
+    <p>此操作使用你的系统权限，可能影响项目外的文件。请先检查内容，5 分钟内未确认将自动拒绝。</p>
+    <pre tabIndex={0} dir="ltr">{approval.input}</pre>
+    <p>运行目录：{approval.cwd}</p>
+    {error && <p role="alert">{error}</p>}
+    <div>
+      <button type="button" disabled={pending} onClick={() => void answer(false)}>拒绝</button>
+      <button type="button" disabled={pending} onClick={() => void answer(true)}>仅允许这次</button>
+    </div>
+  </section>;
+}
+
+function plainText(children: ReactNode): string | null {
+  if (typeof children === "string" || typeof children === "number") return String(children);
+  if (children === null || children === undefined || typeof children === "boolean") return "";
+  if (Array.isArray(children)) {
+    let text = "";
+    for (const child of children) {
+      const part = plainText(child);
+      if (part === null) return null;
+      text += part;
+    }
+    return text;
+  }
+  return null;
+}
+
+function shotLinkComponents(project: Project, onPreviewRange: Props["onPreviewRange"]): Components {
+  return {
+    a({ href, children }) {
+      const link = resolveShotLink(project, href);
+      const text = plainText(children);
+      if (!link || text === null) return <span className="reply-link-text">{children}</span>;
+      const label = text.trim() || link.label;
+      const suffix = text.trim() && text.trim() !== link.label ? `：${text.trim()}` : "";
+      const title = `回看 ${link.title}${suffix}`;
+      return <button type="button" className="shot-link" title={title} aria-label={title}
+        onClick={() => onPreviewRange(link.selection)}>
+        <Icon name="play" size={12} weight="fill" />
+        <span className="shot-link-label">{label}</span>
+        <span className="shot-link-time">{link.timecode}</span>
+      </button>;
+    },
+  };
+}
+
+function TurnReferences({ project, selections, onSelection, showIcon = true }: {
+  project: Project;
+  selections: Selection[];
+  onSelection: (selection: Selection) => void;
+  showIcon?: boolean;
+}) {
+  if (!selections.length) return null;
+  const numbered = selections.length > 1;
+  return <div className="turn-references" role="group" aria-label="引用的选区">
+    {selections.map((selection, index) => {
+      const { title, content } = selectionLabel(project, selection);
+      const order = index + 1;
+      return <button key={index} type="button" className="reference turn-reference"
+        title={numbered ? `${order}. ${title}` : title}
+        aria-label={`${numbered ? `引用 ${order}：` : ""}${title}，点击返回该选区`}
+        onClick={() => onSelection(selection)}>
+        {numbered && <span className="reference-number" aria-hidden="true">{order}</span>}
+        {showIcon && <Icon name="range" size={16} />}
+        {content}
+      </button>;
+    })}
+  </div>;
 }
 
 function VersionResult({ project, revision, onPlay }: {
@@ -244,21 +374,30 @@ const MiniTrackBars = memo(function MiniTrackBars({ revision }: { revision: Revi
 });
 
 export function selectionLabel(project: Project, selection: Selection) {
+  // Keep the time visible even if the filename or caption needs to be truncated.
+  function label(name: string, time?: string) {
+    return {
+      title: time ? `${name} · ${time}` : name,
+      content: <><span className="reference-label">{name}</span>
+        {time && <span className="reference-time time">{time}</span>}</>,
+    };
+  }
   if ("asset_id" in selection) {
     const name = project.assets.find((item) => item.id === selection.asset_id)?.name ?? "原始素材";
-    if (!project.rate) return name;
-    return `${name} · ${stamp(selection.start_frame, project.rate, true)}–${stamp(selection.end_frame, project.rate, true)}`;
+    if (!project.rate) return label(name);
+    return label(name, `${stamp(selection.start_frame, project.rate, true)}–${stamp(selection.end_frame, project.rate, true)}`);
   }
   const revision = project.revisions.find((entry) => entry.id === selection.revision_id);
-  if (!revision) return "时间线选区";
+  if (!revision) return label("时间线选区");
+  const start = stamp(selection.start_frame, revision.rate, true);
   if ("caption_id" in selection) {
     const text = revision.captions?.find(c => c.id === selection.caption_id)?.text ?? "";
-    return `第 ${revision.number} 版 · 字幕「${text.slice(0, 28)}${text.length > 28 ? "…" : ""}」 · ${stamp(selection.start_frame, revision.rate, true)}`;
+    return label(`第 ${revision.number} 版 · 字幕「${text}」`, start);
   }
   if ("overlay_id" in selection) {
     const index = revision.overlays?.findIndex(o => o.id === selection.overlay_id) ?? -1;
-    return `第 ${revision.number} 版 · 叠画 ${index + 1} · ${stamp(selection.start_frame, revision.rate, true)}`;
+    return label(`第 ${revision.number} 版 · 叠画 ${index + 1}`, start);
   }
   const index = revision.clips.findIndex((clip) => clip.id === selection.clip_id);
-  return `第 ${revision.number} 版${index >= 0 ? ` · 片段 ${index + 1}` : ""} · ${stamp(selection.start_frame, revision.rate, true)}–${stamp(selection.end_frame, revision.rate, true)}`;
+  return label(`第 ${revision.number} 版${index >= 0 ? ` · 片段 ${index + 1}` : ""}`, `${start}–${stamp(selection.end_frame, revision.rate, true)}`);
 }

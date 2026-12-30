@@ -230,6 +230,7 @@ for raw_line in sys.stdin.buffer:
     cid = cmd.get("id")
     ctype = cmd.get("type")
     if ctype == "get_state":
+        emit({"type": "extension_ui_request", "method": "setStatus", "statusKey": "cutline:approval", "statusText": "ready-v1"})
         emit({
             "id": cid,
             "type": "response",

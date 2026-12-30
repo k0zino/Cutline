@@ -5,12 +5,15 @@ use std::{
     io::Write,
     path::{Path, PathBuf},
     sync::Arc,
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::Context;
 use serde::Serialize;
-use tokio::sync::{Mutex, OwnedMutexGuard, watch};
+use tokio::{
+    sync::{Mutex, OwnedMutexGuard, oneshot, watch},
+    time::{Instant as TokioInstant, timeout_at},
+};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -24,7 +27,7 @@ tokio::task_local! {
 use crate::{
     application::speech::protection,
     project::{
-        Asset, PreviewError, PreviewState, PreviewStatus, Project, Revision, Status, ToolStep, Turn,
+        Asset, PreviewError, PreviewState, PreviewStatus, Project, Revision, Status, ToolApproval, ToolStep, Turn,
         TurnUsage,
     },
 };
@@ -48,10 +51,38 @@ pub struct Store {
     data_dir: PathBuf,
     root: PathBuf,
     projects: Mutex<BTreeMap<Uuid, Arc<Workspace>>>,
+    desktop_drop: std::sync::Mutex<Option<DesktopDrop>>,
     _lock: File,
 }
 
+struct DesktopDrop {
+    token: Uuid,
+    created: Instant,
+    paths: Vec<PathBuf>,
+}
+
 impl Store {
+    /// Only the native shell supplies paths. The webview can claim the most
+    /// recent drop once, without providing paths or acquiring filesystem access.
+    pub fn stage_desktop_drop(&self, paths: &[PathBuf]) -> Uuid {
+        let token = Uuid::new_v4();
+        *self.desktop_drop.lock().unwrap() = Some(DesktopDrop {
+            token,
+            created: Instant::now(),
+            paths: paths.to_vec(),
+        });
+        token
+    }
+
+    pub(crate) fn take_desktop_drop(&self, token: Uuid) -> Option<Vec<PathBuf>> {
+        let mut pending = self.desktop_drop.lock().unwrap();
+        if pending.as_ref()?.token != token {
+            return None;
+        }
+        let drop = pending.take()?;
+        (drop.created.elapsed() < Duration::from_secs(30)).then_some(drop.paths)
+    }
+
     /// Open a store with the existing warning, lock and recovery behavior.
     pub fn open(dir: &Path) -> anyhow::Result<Self> {
         Self::open_inner(dir, true)
@@ -117,7 +148,7 @@ impl Store {
             }
             projects.insert(id, Arc::new(Workspace::new(dir, project)));
         }
-        Ok(Self { data_dir: dir, root, projects: Mutex::new(projects), _lock: lock })
+        Ok(Self { data_dir: dir, root, projects: Mutex::new(projects), desktop_drop: Default::default(), _lock: lock })
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -186,6 +217,27 @@ struct State {
     project: Project,
     generation: u64,
     cancel: Option<CancellationToken>,
+    approval: Option<PendingApproval>,
+}
+
+struct PendingApproval {
+    request: ToolApproval,
+    deadline: TokioInstant,
+    reply: oneshot::Sender<bool>,
+}
+
+impl State {
+    fn live_approval(&self) -> Option<ToolApproval> {
+        self.approval.as_ref().map(|pending| pending.request.clone())
+    }
+
+    fn live_project(&self) -> Project {
+        let mut project = self.project.clone();
+        if let Some(turn) = project.turns.last_mut() {
+            turn.approval = self.live_approval();
+        }
+        project
+    }
 }
 
 /// Proof token for a workspace writer held for the whole lifetime of one Pi
@@ -233,7 +285,7 @@ impl Workspace {
         Self {
             dir,
             preview_lock: Mutex::new(()),
-            state: Mutex::new(State { project, generation: 0, cancel: None }),
+            state: Mutex::new(State { project, generation: 0, cancel: None, approval: None }),
             writer: Arc::new(Mutex::new(())),
             session_token: Uuid::new_v4().to_string(),
             notify,
@@ -294,17 +346,73 @@ impl Workspace {
     pub async fn stream_event(&self, previous: Option<u64>) -> serde_json::Result<(u64, String)> {
         let state = self.state.lock().await;
         let generation = state.generation;
-        if previous == Some(generation) && let Some(turn) = state.project.turns.last().cloned() {
+        if previous == Some(generation) && let Some(mut turn) = state.project.turns.last().cloned() {
+            turn.approval = state.live_approval();
             drop(state);
             return Ok((generation, format!("event: turn\ndata: {}\n\n", serde_json::to_string(&turn)?)));
         }
-        let project = state.project.clone();
+        let project = state.live_project();
         drop(state);
         Ok((generation, format!("data: {}\n\n", serde_json::to_string(&project)?)))
     }
 
     pub async fn snapshot(&self) -> Project {
         self.state.lock().await.project.clone()
+    }
+
+    pub(crate) async fn live_snapshot(&self) -> Project {
+        self.state.lock().await.live_project()
+    }
+
+    /// The prompt and reply channel live outside project.json and model context.
+    /// A successful decision consumes the channel, including across multiple tabs.
+    pub(crate) async fn request_approval(
+        &self, turn: Uuid, tool: &str, input: &str, limit: Duration,
+    ) -> bool {
+        let mut state = self.state.lock().await;
+        let Some(cancel) = state.cancel.clone() else { return false };
+        if cancel.is_cancelled() || state.approval.is_some() || !state.project.turns.last()
+            .is_some_and(|t| t.id == turn && t.status == Status::Running && t.model.is_some())
+        {
+            return false;
+        }
+        let id = Uuid::new_v4();
+        let (reply, rx) = oneshot::channel();
+        let deadline = TokioInstant::now() + limit;
+        state.approval = Some(PendingApproval {
+            request: ToolApproval {
+                id, tool: tool.into(), input: input.into(), cwd: self.work_dir().display().to_string(),
+            },
+            deadline,
+            reply,
+        });
+        drop(state);
+        self.bump();
+        let approved = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => false,
+            answer = timeout_at(deadline, rx) => matches!(answer, Ok(Ok(true))),
+        };
+        if !approved {
+            self.answer_approval(turn, id, false).await;
+        }
+        approved && !cancel.is_cancelled()
+    }
+
+    pub(crate) async fn answer_approval(&self, turn: Uuid, id: Uuid, allow: bool) -> bool {
+        let mut state = self.state.lock().await;
+        if !state.project.turns.last().is_some_and(|t| t.id == turn && t.status == Status::Running)
+            || !state.approval.as_ref().is_some_and(|pending| pending.request.id == id)
+        {
+            return false;
+        }
+        let pending = state.approval.take().unwrap();
+        // A late HTTP response can win the scheduling race with the timeout task.
+        let active = TokioInstant::now() < pending.deadline
+            && state.cancel.as_ref().is_some_and(|cancel| !cancel.is_cancelled());
+        drop(state);
+        self.bump();
+        pending.reply.send(allow && active).is_ok() && active
     }
 
     pub fn source_path(&self, asset: &Asset) -> PathBuf {
@@ -356,6 +464,7 @@ impl Workspace {
         state.project = next;
         state.generation = state.generation.wrapping_add(1);
         state.cancel = Some(cancel);
+        state.approval = None;
         let project = state.project.clone();
         drop(state);
         self.bump();
@@ -446,6 +555,7 @@ impl Workspace {
             turn.finish(status, notice);
         }
         state.cancel = None;
+        state.approval = None;
         state.generation = state.generation.wrapping_add(1);
         if let Err(error) = persist(&self.dir, &state.project) {
             eprintln!("Could not save the end of turn {id}: {error:#}");
@@ -581,6 +691,120 @@ fn persist(dir: &Path, project: &Project) -> anyhow::Result<()> {
     file.as_file().sync_all()?;
     file.persist(dir.join("project.json"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod drop_tests {
+    use super::*;
+
+    #[test]
+    fn expired_desktop_drop_cannot_be_claimed() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path()).unwrap();
+        let paths = [temp.path().join("片段.mp4")];
+        let expired = store.stage_desktop_drop(&paths);
+        store.desktop_drop.lock().unwrap().as_mut().unwrap().created -= Duration::from_secs(30);
+        assert!(store.take_desktop_drop(expired).is_none());
+        let fresh = store.stage_desktop_drop(&paths);
+        assert_eq!(store.take_desktop_drop(fresh).unwrap(), paths);
+    }
+}
+
+#[cfg(test)]
+mod approval_tests {
+    use super::*;
+    use serde_json::Value;
+
+    const INPUT: &str = r#"{"path":"notes.txt","content":"only-in-live-snapshot"}"#;
+
+    async fn begin(store: &Store) -> (Arc<Workspace>, Uuid) {
+        let project = store.create("approval".into()).await.unwrap();
+        let ws = store.get(project.id).await.unwrap();
+        let turn = Turn::new("写入".into(), None, Some("pi".into()));
+        let id = turn.id;
+        ws.begin(turn, CancellationToken::new()).await.unwrap();
+        (ws, id)
+    }
+
+    async fn pending(ws: &Arc<Workspace>, id: Uuid) -> (Uuid, tokio::task::JoinHandle<bool>) {
+        let mut changes = ws.subscribe();
+        let worker = ws.clone();
+        let result = tokio::spawn(async move {
+            worker.request_approval(id, "write", INPUT, Duration::from_secs(30)).await
+        });
+        tokio::time::timeout(Duration::from_secs(2), changes.changed()).await.unwrap().unwrap();
+        let live = ws.live_snapshot().await;
+        let request = live.turns.last().unwrap().approval.as_ref().unwrap();
+        assert_eq!(request.input, INPUT);
+        (request.id, result)
+    }
+
+    #[tokio::test]
+    async fn approvals_are_live_only_and_consumed_once_per_request() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(&temp.path().join("data")).unwrap();
+        let (ws, turn) = begin(&store).await;
+        let (other, other_turn) = begin(&store).await;
+        let (id, result) = pending(&ws, turn).await;
+        let (generation, full) = ws.stream_event(None).await.unwrap();
+        let (_, delta) = ws.stream_event(Some(generation)).await.unwrap();
+        let data = |event: &str| -> Value {
+            serde_json::from_str(event.split_once("data: ").unwrap().1).unwrap()
+        };
+        assert!(delta.starts_with("event: turn\n"));
+        assert_eq!(data(&full)["turns"][0], data(&delta));
+        assert_eq!(data(&delta)["approval"]["id"], id.to_string());
+        assert!(ws.snapshot().await.turns[0].approval.is_none());
+        let restored: Turn = serde_json::from_value(data(&delta)).unwrap();
+        assert!(restored.approval.is_none());
+        ws.update(|_| Ok(())).await.unwrap();
+        let saved = fs::read_to_string(ws.dir.join("project.json")).unwrap();
+        assert!(!saved.contains(&id.to_string()) && !saved.contains("only-in-live-snapshot"));
+
+        assert!(!other.answer_approval(other_turn, id, true).await);
+        assert!(!ws.answer_approval(other_turn, id, true).await);
+        assert!(!ws.answer_approval(turn, Uuid::new_v4(), true).await);
+        assert!(!ws.request_approval(turn, "edit", INPUT, Duration::ZERO).await);
+        let changes = ws.subscribe();
+        assert!(ws.answer_approval(turn, id, true).await);
+        assert!(changes.has_changed().unwrap());
+        assert!(!ws.answer_approval(turn, id, true).await);
+        assert!(result.await.unwrap());
+        assert!(ws.live_snapshot().await.turns[0].approval.is_none());
+        let (second, result) = pending(&ws, turn).await;
+        assert!(!ws.answer_approval(turn, id, true).await);
+        assert!(ws.answer_approval(turn, second, false).await);
+        assert!(!result.await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn timeout_cancellation_and_turn_end_invalidate_approvals() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(&temp.path().join("data")).unwrap();
+        let (ws, turn) = begin(&store).await;
+        assert!(!ws.request_approval(turn, "write", INPUT, Duration::ZERO).await);
+        assert!(ws.live_snapshot().await.turns[0].approval.is_none());
+        let (expired, result) = pending(&ws, turn).await;
+        ws.state.lock().await.approval.as_mut().unwrap().deadline = TokioInstant::now();
+        assert!(!ws.answer_approval(turn, expired, true).await);
+        assert!(!result.await.unwrap());
+
+        let (stopped, result) = pending(&ws, turn).await;
+        assert!(ws.cancel(turn).await);
+        assert!(!ws.answer_approval(turn, stopped, true).await);
+        assert!(!result.await.unwrap());
+        ws.finish(turn, Status::Stopped, None).await;
+        let next = Turn::new("再试".into(), None, Some("pi".into()));
+        let next_id = next.id;
+        ws.begin(next, CancellationToken::new()).await.unwrap();
+        let (current, result) = pending(&ws, next_id).await;
+        assert!(!ws.answer_approval(next_id, stopped, true).await);
+        assert!(!ws.answer_approval(turn, current, true).await);
+        ws.finish(next_id, Status::Failed, None).await;
+        assert!(!result.await.unwrap());
+        assert!(!ws.answer_approval(next_id, current, true).await);
+        assert!(ws.live_snapshot().await.turns.iter().all(|turn| turn.approval.is_none()));
+    }
 }
 
 #[cfg(test)]

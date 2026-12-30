@@ -200,7 +200,6 @@
   [data-desktop] .cover-actions .export span { display: none; }
 }
 @container dock (min-width: 450px) and (max-width: 520px) {
-  [data-desktop] .dock-tabs { gap: 14px; }
   [data-desktop] .cover-actions button.plain { padding-inline: 2px; }
 }
 @container dock (max-width: 425px) {

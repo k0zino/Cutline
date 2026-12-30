@@ -1,22 +1,4 @@
 /* Seam review panel (C07). Keeps existing timeline/track grid rules untouched. */
-/* Five dock tabs (预览/台词/素材/版本/审片) must never overflow the preview header. */
-.dock-header { min-width: 0; gap: 6px; }
-.dock-tabs { flex: 1 1 auto; min-width: 0; overflow-x: auto; scrollbar-width: none; }
-.dock-tabs::-webkit-scrollbar { display: none; }
-.dock-tabs button { flex: none; }
-.dock-actions { flex: none; min-width: 0; flex-wrap: nowrap; }
-@container dock (max-width: 560px) {
-  .dock-tabs { gap: 10px; }
-  .dock-tabs button > svg { display: none; }
-  .dock-actions .top-actions { gap: 4px; }
-  .dock-actions .top-actions .export span { display: none; }
-}
-@container dock (max-width: 420px) {
-  .dock-tabs { gap: 9px; }
-  .dock-actions .fcpxml-export { display: none; }
-  .dock-actions .version-actions { gap: 0; }
-  .dock-actions .version-actions .icon-button { width: 28px; min-width: 28px; height: 28px; min-height: 28px; }
-}
 .review-panel {
   display: flex;
   flex-direction: column;
@@ -34,16 +16,15 @@
   gap: 10px;
   padding: 12px 0 2px;
 }
-.review-title-group { min-width: 0; }
-.review-title-group h2 { font-size: 15px; font-weight: 620; }
+.review-title-group { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.review-header h2 { font-size: 15px; font-weight: 620; }
 .review-subtitle {
-  margin-top: 3px;
-  color: var(--secondary);
-  font-size: 11px;
+  color: var(--muted);
+  font-size: 12px;
   overflow-wrap: anywhere;
   word-break: break-word;
 }
-.review-subtitle code, .review-panel code {
+.review-panel code {
   font-family: var(--mono);
   font-size: 11px;
   overflow-wrap: anywhere;
@@ -207,6 +188,10 @@
 .review-subsection h4, .review-text-evidence h4 { margin: 10px 0 5px; }
 .review-muted { color: var(--muted); font-size: 11px; line-height: 1.5; overflow-wrap: anywhere; }
 .review-headline { font-size: 12px; line-height: 1.5; margin-bottom: 7px; overflow-wrap: anywhere; }
+.review-metadata { margin-top: 7px; font-size: 11px; color: var(--muted); }
+.review-metadata summary { cursor: pointer; width: fit-content; }
+.review-metadata summary:hover { color: var(--text); }
+.review-metadata p { margin-top: 4px; }
 .review-counts, .review-facts {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(100px, 1fr));

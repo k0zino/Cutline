@@ -207,7 +207,7 @@ export function WorkspaceDialog({ panel, health, project, onHealth, onRename, on
           <label>Images API 密钥<input type="password" name="key" autoComplete="off" maxLength={4096}
             placeholder="仅使用「AI 底图」时需要，留空沿用" /></label>
         </details>
-        <p>由本机 Pi 驱动，复用 Pi 已配置的模型、登录态与通用工具（read / write / edit / shell）。</p>
+        <p>使用本机 Pi 的模型和登录配置。读取文件、常规剪辑无需确认。执行命令或写入文件时，会在对话里逐次征求你的同意。</p>
       </> : <>
         <p className="model-origin">Responses API <span className="time">{health.model_origin}</span></p>
         <label>模型 ID<input name="model" autoComplete="off" spellCheck={false} maxLength={128} defaultValue={health.model} required /></label>
@@ -216,6 +216,7 @@ export function WorkspaceDialog({ panel, health, project, onHealth, onRename, on
           required={!health.model_ready} placeholder={health.model_ready ? "已配置，留空沿用当前密钥" : "输入密钥"} /></label>
         <p>设置对本机工作区的下一轮对话生效。密钥仅保存在服务内存中，重启后恢复启动配置。</p>
       </>) : <label>项目名称<input name="name" maxLength={64} defaultValue={project.name} required autoComplete="off" /></label>}
+      {panel === "settings" && <p>对话时，模型服务可能收到项目摘要、抽取的画面和台词。请确认素材可以分享。</p>}
       {error && <p className="form-error" role="alert">{error}</p>}
       <div className="dialog-footer">
         {panel === "settings" && <button type="button" className="plain" disabled={pending}

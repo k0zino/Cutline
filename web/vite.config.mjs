@@ -9,13 +9,11 @@ export default defineConfig({
     },
   },
   plugins: [{
-    // Vite collects module licenses, but the font and color scales are CSS assets.
+    // Vite collects module licenses separately from the font asset.
     name: "cutline-asset-notices",
     async writeBundle({ dir }) {
-      for (const name of ["@fontsource-variable/inter", "@radix-ui/colors"]) {
-        const license = await readFile(new URL(`./node_modules/${name}/LICENSE`, import.meta.url), "utf8");
-        await appendFile(join(dir, "licenses.txt"), `\n## ${name}\n\n${license}\n`);
-      }
+      const license = await readFile(new URL("./node_modules/@fontsource-variable/inter/LICENSE", import.meta.url), "utf8");
+      await appendFile(join(dir, "licenses.txt"), `\n## @fontsource-variable/inter\n\n${license}\n`);
     },
   }],
   build: {

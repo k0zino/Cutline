@@ -2238,6 +2238,7 @@ export function isFreshProjectSnapshot(
 export interface IncomingTurnLike {
   id: string;
   status: string;
+  approval?: { id: string };
   reply?: string;
   notice?: string | null;
   revision?: string | null;
@@ -2324,6 +2325,7 @@ function turnSnapshot(turn: IncomingTurnLike): string {
   return JSON.stringify([
     turn.id,
     turn.status,
+    turn.approval?.id ?? null,
     turn.reply ?? "",
     turn.notice ?? null,
     turn.revision ?? null,

@@ -7,13 +7,13 @@ import { SoundLibrary } from "./SoundLibrary";
 import { TranscriptPanel } from "./TranscriptPanel";
 import { Icon, IconButton } from "./Icon";
 import { Timeline, previewKey } from "./Timeline";
-import { createPreviewStore, describePreviewEntry, previewMediaPath, previewPollInterval, previewReducer, type PreviewUiState } from "./previewState";
+import { createPreviewStore, describePreviewEntry, playbackFailure, previewMediaPath, previewPollInterval, previewReducer, type PreviewUiState } from "./previewState";
 import { summarizeRevisionChanges } from "./revisionSummary";
 import { ReviewPanel } from "./ReviewPanel";
 import { captionDraftsStorageKey, parseCaptionDrafts, serializeCaptionDrafts, type CaptionDraft } from "./reviewState";
 
 export type Target = { kind: "version" | "asset"; id: string };
-export type Cue = { id: string; frame: number; play: boolean };
+export type Cue = { id: string; frame: number; play: boolean; endFrame?: number };
 export type PreviewTab = "monitor" | "transcript" | "assets" | "versions" | "review";
 
 interface RevisionPreview {
@@ -47,12 +47,13 @@ interface Props {
   selection: Selection | null;
   disabled: boolean;
   actions: ReactNode;
-  onTarget: (target: Target, frame?: number, play?: boolean) => void;
+  onTarget: (target: Target, frame?: number, play?: boolean, endFrame?: number) => void;
   onSelect: (selection: Selection | null) => void;
   onEdit: (action: EditAction, selection: Selection) => void;
   onManualEdit: (payload: Record<string, unknown>) => void;
-  onCompose: () => void;
+  onCompose: (range: Selection) => void;
   onImport: () => void;
+  onWorkspace: () => void;
   onActivate: (id: string) => void;
   onUndo: () => void;
   onSaveCaption: (revisionId: string, captions: Caption[]) => Promise<CaptionSaveResult>;
@@ -154,7 +155,80 @@ export function Preview(props: Props) {
     onVideoError: (token, message) => dispatchPreview({ type: "video_error", key: version.id, token, message }),
   } : undefined;
 
-  return <aside className="preview" aria-label="预览侧栏">
+  const panels = <>
+    <Tabs.Content className="dock-body transcript" value="transcript">
+      <TranscriptPanel maxCaptions={props.maxCaptions} project={project} source={source} version={version} disabled={disabled}
+        selection={props.selection} onTarget={onTarget} onSelect={props.onSelect} onCompose={props.onCompose}
+        onEdit={props.onEdit} onManualEdit={props.onManualEdit} />
+    </Tabs.Content>
+    <Tabs.Content className="dock-body assets" value="assets">
+      <div className="library-header">
+        <div className="switch-group" aria-label="素材类型" role="group">
+          {(["video", "audio", "cover"] as const).map((type, i) => <button key={type} type="button"
+            aria-pressed={library.tab === type} onClick={() => library.onTab(type)}>{["视频", "声音", "封面"][i]}</button>)}
+        </div>
+        <button type="button" onClick={onImport} disabled={disabled}><Icon name="plus" size={17} />添加素材</button>
+      </div>
+      {library.tab === "audio" ? <SoundLibrary {...studio} /> : library.tab === "cover" ? <CoverEditor {...studio} />
+      : project.assets.length ? (
+        <ul className="asset-list" aria-label="原始素材">
+          {project.assets.map((asset) => <li key={asset.id}>
+            <button className="asset-item" aria-pressed={source?.id === asset.id} type="button" onClick={() => {
+              if (source?.id !== asset.id) onTarget({ kind: "asset", id: asset.id });
+              onTab("monitor");
+            }}>
+              <span className="asset-cover"><img src={`${assetPath(project.id, asset.id)}/poster`} alt="" loading="lazy" />
+                <span className="asset-time time">{project.rate && stamp(asset.frames, project.rate, true)}</span>
+              </span>
+              <span className="asset-copy"><strong>{asset.name}</strong>
+                <small>{asset.width} × {asset.height}
+                  {asset.has_audio && <><span className="separator">·</span>原声</>}
+                </small></span>
+            </button>
+          </li>)}
+        </ul>
+      ) : <div className="assets-empty"><Icon name="file" size={20} />
+        <span>还没有素材</span>
+        <button className="plain" type="button" disabled={disabled} onClick={onImport}>导入视频</button>
+      </div>}
+    </Tabs.Content>
+    <Tabs.Content className="dock-body versions" value="versions">
+      <div className="library-header"><h2>版本历史 <span>{project.revisions.length}</span></h2></div>
+      {!project.revisions.length && <p className="assets-empty">剪辑完成后，成片会保存在这里。</p>}
+      {[...project.revisions].reverse().map((item) => {
+        const turn = project.turns.find((turn) => turn.id === item.turn_id);
+        return <button className="history-item" key={item.id} type="button" onClick={() => {
+          if (version?.id !== item.id) onTarget({ kind: "version", id: item.id });
+          onTab("monitor");
+        }}>
+          <img src={posterPath(project.id, item.id)} alt="" loading="lazy"
+            onError={(event) => { event.currentTarget.style.visibility = "hidden"; }} />
+          <span className="history-copy">
+            <strong>第 {item.number} 版{item.id === project.current && <span className="current-label">当前</span>}</strong>
+            <small>{turn?.user}</small>
+          </span>
+          <span className="time">{stamp(item.frames, item.rate, true)}</span>
+          <Icon name="right" size={16} />
+        </button>;
+      })}
+    </Tabs.Content>
+    <Tabs.Content className="dock-body review-dock" value="review">
+      <ReviewPanel project={project} version={version} disabled={disabled}
+        previewUi={revisionPreview?.view} previewLoading={activePreview?.loading ?? false}
+        onReloadPreview={reloadRevisionPreview}
+        captionDrafts={captionDrafts} onCaptionDraft={setCaptionDraft}
+        onTarget={props.onTarget} onActivate={props.onActivate} onUndo={props.onUndo}
+        onSaveCaption={props.onSaveCaption} onProjectRefresh={props.onProjectRefresh}
+        externalNotice={props.externalNotice} onRefreshExternal={props.onRefreshExternal} />
+    </Tabs.Content>
+  </>;
+
+  return <aside className="preview" aria-label="预览侧栏" onPlayCapture={event => {
+    // Auditioning a seam or a sound should never mix with the monitor.
+    for (const media of event.currentTarget.querySelectorAll<HTMLMediaElement>("audio, video")) {
+      if (media !== event.target && !media.paused) media.pause();
+    }
+  }}>
     <Tabs.Root className="preview-tabs" value={tab} onValueChange={(value) => onTab(value as PreviewTab)}>
       <div className="dock-header">
         {props.onProjects && <IconButton icon="left" label="切换项目侧栏" size={21} onClick={props.onProjects} />}
@@ -170,92 +244,31 @@ export function Preview(props: Props) {
           <IconButton icon="close" className="close-preview" label="关闭预览侧栏" onClick={() => onTab(null)} />
         </div>
       </div>
-      <Tabs.Content className="dock-body" value="monitor">
-        {media && project.rate ? <Monitor {...props} key={media.id} media={media} rate={version?.rate ?? project.rate}
-          muted={muted} onMute={() => setMuted(!muted)} preview={revisionPreview} /> : (
-          <div className="monitor-empty-wrap">
-            <div className="monitor-empty">
-              <Icon name="video" size={22} />尚无可播放的画面
-              <button type="button" onClick={onImport} disabled={disabled}>导入素材</button>
-            </div>
-            <div className="empty-tracks" aria-label="轨道占位概览">
-              <div className="timeline-header"><h2>轨道</h2><span className="timeline-info">导入或绑定工作区后显示多轨时间线</span></div>
-              <div className="track-stack is-placeholder">
-                <div className="track-row"><span className="subtrack-label">字幕</span><div className="subtrack-lane" /></div>
-                <div className="track-row"><span className="subtrack-label">画面 1</span><div className="subtrack-lane placeholder-primary" /></div>
-                <div className="track-row"><span className="subtrack-label">音轨</span><div className="subtrack-lane" /></div>
-              </div>
-            </div>
-          </div>
-        )}
-      </Tabs.Content>
-      <Tabs.Content className="dock-body transcript" value="transcript">
-        <TranscriptPanel maxCaptions={props.maxCaptions} project={project} source={source} version={version} disabled={disabled}
-          onTarget={onTarget} onSelect={props.onSelect} onCompose={props.onCompose}
-          onEdit={props.onEdit} onManualEdit={props.onManualEdit} onTab={(next) => onTab(next)} />
-      </Tabs.Content>
-      <Tabs.Content className="dock-body assets" value="assets">
-        <div className="library-header">
-          <div className="switch-group" aria-label="素材类型" role="group">
-            {(["video", "audio", "cover"] as const).map((type, i) => <button key={type} type="button"
-              aria-pressed={library.tab === type} onClick={() => library.onTab(type)}>{["视频", "声音", "封面"][i]}</button>)}
-          </div>
-          <button type="button" onClick={onImport} disabled={disabled}><Icon name="plus" size={17} />添加素材</button>
-        </div>
-        {library.tab === "audio" ? <SoundLibrary {...studio} /> : library.tab === "cover" ? <CoverEditor {...studio} />
-        : project.assets.length ? (
-          <ul className="asset-list" aria-label="原始素材">
-            {project.assets.map((asset) => <li key={asset.id}>
-              <button className="asset-item" aria-pressed={source?.id === asset.id} type="button" onClick={() => {
-                if (source?.id !== asset.id) onTarget({ kind: "asset", id: asset.id });
-                onTab("monitor");
-              }}>
-                <span className="asset-cover"><img src={`${assetPath(project.id, asset.id)}/poster`} alt="" loading="lazy" />
-                  <span className="asset-time time">{project.rate && stamp(asset.frames, project.rate, true)}</span>
-                </span>
-                <span className="asset-copy"><strong>{asset.name}</strong>
-                  <small>{asset.width} × {asset.height}
-                    {asset.has_audio && <><span className="separator">·</span>原声</>}
-                  </small></span>
-              </button>
-            </li>)}
-          </ul>
-        ) : <div className="assets-empty"><Icon name="file" size={20} />
-          <span>还没有素材</span>
-          <button className="plain" type="button" disabled={disabled} onClick={onImport}>导入视频</button>
-        </div>}
-      </Tabs.Content>
-      <Tabs.Content className="dock-body versions" value="versions">
-        <div className="library-header"><h2>版本历史 <span>{project.revisions.length}</span></h2></div>
-        {!project.revisions.length && <p className="assets-empty">剪辑完成后，成片会保存在这里。</p>}
-        {[...project.revisions].reverse().map((item) => {
-          const turn = project.turns.find((turn) => turn.id === item.turn_id);
-          return <button className="history-item" key={item.id} type="button" onClick={() => {
-            if (version?.id !== item.id) onTarget({ kind: "version", id: item.id });
-            onTab("monitor");
-          }}>
-            <img src={posterPath(project.id, item.id)} alt="" loading="lazy"
-              onError={(event) => { event.currentTarget.style.visibility = "hidden"; }} />
-            <span className="history-copy">
-              <strong>第 {item.number} 版{item.id === project.current && <span className="current-label">当前</span>}</strong>
-              <small>{turn?.user}</small>
-            </span>
-            <span className="time">{stamp(item.frames, item.rate, true)}</span>
-            <Icon name="right" size={16} />
-          </button>;
-        })}
-      </Tabs.Content>
-      <Tabs.Content className="dock-body review-dock" value="review">
-        <ReviewPanel project={project} version={version} disabled={disabled}
-          previewUi={revisionPreview?.view} previewLoading={activePreview?.loading ?? false}
-          onReloadPreview={reloadRevisionPreview}
-          captionDrafts={captionDrafts} onCaptionDraft={setCaptionDraft}
-          onTarget={props.onTarget} onActivate={props.onActivate} onUndo={props.onUndo}
-          onSaveCaption={props.onSaveCaption} onProjectRefresh={props.onProjectRefresh}
-          externalNotice={props.externalNotice} onRefreshExternal={props.onRefreshExternal} />
-      </Tabs.Content>
+      {media && project.rate ?
+        <Monitor {...props} key={media.id} media={media} rate={version?.rate ?? project.rate}
+          muted={muted} onMute={() => setMuted(!muted)} preview={revisionPreview} />
+        : <Tabs.Content className="dock-body empty-preview" value="monitor">
+          <EmptyMonitor disabled={disabled} onImport={onImport} onWorkspace={props.onWorkspace} />
+        </Tabs.Content>}
+      {panels}
     </Tabs.Root>
   </aside>;
+}
+
+function EmptyMonitor({ disabled, onImport, onWorkspace }: Pick<Props, "disabled" | "onImport" | "onWorkspace">) {
+  return <div className="monitor-empty">
+    <div className="reel" aria-hidden="true" />
+    <h2>拖放素材到这里</h2>
+    <p>支持视频、音频和图片</p>
+    <div className="start-actions">
+      <button type="button" className="primary-action" onClick={onImport} disabled={disabled}>
+        <Icon name="upload" size={17} />导入素材
+      </button>
+      <button type="button" title="绑定本地素材工作区目录" onClick={onWorkspace} disabled={disabled}>
+        <Icon name="folder" size={17} />选择工作区
+      </button>
+    </div>
+  </div>;
 }
 
 function Monitor({ project, version, source, media, rate, cue, playheads, onCueHandled, selection, disabled, muted,
@@ -266,7 +279,8 @@ function Monitor({ project, version, source, media, rate, cue, playheads, onCueH
   const shell = useRef<HTMLDivElement>(null);
   const playUntil = useRef<number | null>(null);
   const [frame, setFrame] = useState(() => playheads.get(media.id) ?? 0);
-  const [unreadable, setUnreadable] = useState(false);
+  const [playbackError, setPlaybackError] = useState("");
+  const unreadable = !!playbackError;
   const [playing, setPlaying] = useState(false);
   const { id, frames: total } = media;
   const showPlayer = !preview || preview.view.showPlayer;
@@ -279,7 +293,7 @@ function Monitor({ project, version, source, media, rate, cue, playheads, onCueH
     : null, [project.revisions, version, project.turns]);
   useEffect(() => { playheads.set(id, frame); }, [id, frame, playheads]);
   useEffect(() => {
-    setUnreadable(false);
+    setPlaybackError("");
     if (!showPlayer) setPlaying(false);
   }, [id, showPlayer, preview?.reloadToken]);
 
@@ -300,7 +314,7 @@ function Monitor({ project, version, source, media, rate, cue, playheads, onCueH
 
   function applyCue() {
     if (cue?.id !== id || (player.current?.readyState ?? 0) < 1) return;
-    seek(cue.frame, cue.play);
+    seek(cue.frame, cue.play, cue.endFrame ?? null);
     onCueHandled();
   }
   useEffect(applyCue, [cue]);
@@ -322,18 +336,40 @@ function Monitor({ project, version, source, media, rate, cue, playheads, onCueH
     const video = player.current;
     if (!playing || !video) return;
     let raf: number;
+    let deadline: number | undefined;
     const sync = () => {
+      if (video.paused || video.seeking) return;
       const current = Math.floor(video.currentTime * fps + .001);
       if (playUntil.current !== null && current >= playUntil.current) {
         seek(playUntil.current - 1);
         return;
       }
       setFrame(Math.min(total - 1, current));
-      raf = requestAnimationFrame(sync);
     };
-    raf = requestAnimationFrame(sync);
-    return () => cancelAnimationFrame(raf);
-  }, [playing, fps, total]);
+    const animate = () => {
+      sync();
+      raf = requestAnimationFrame(animate);
+    };
+    // WebKit can suspend animation frames while the video keeps playing.
+    // Recheck the media clock at the out point, accounting for buffering and seeks.
+    const followClock = () => {
+      window.clearTimeout(deadline);
+      sync();
+      if (playUntil.current === null || video.paused || video.seeking) return;
+      const remaining = playUntil.current / fps - video.currentTime;
+      deadline = window.setTimeout(followClock, Math.max(10, remaining * 1000));
+    };
+    video.addEventListener("timeupdate", followClock);
+    video.addEventListener("seeked", followClock);
+    followClock();
+    raf = requestAnimationFrame(animate);
+    return () => {
+      cancelAnimationFrame(raf);
+      window.clearTimeout(deadline);
+      video.removeEventListener("timeupdate", followClock);
+      video.removeEventListener("seeked", followClock);
+    };
+  }, [playing, fps, total, seek]);
 
   useEffect(() => {
     function handleKey(event: KeyboardEvent) {
@@ -354,78 +390,94 @@ function Monitor({ project, version, source, media, rate, cue, playheads, onCueH
   const history = !!version && project.current !== version.id;
   const comparison = version && project.revisions.find(r => r.id === (history ? project.current : version.parent));
   return <>
-    <div className="monitor-bar">
-      <SourceMenu project={project} version={version} source={source} onTarget={onTarget} />
-      <span className="media-spec">{media.width} × {media.height}<span className="separator">·</span>{fps.toFixed(rate.den === 1 ? 0 : 2)} fps</span>
-      {comparison && <button type="button" className="plain compare"
-        onClick={() => onTarget({ kind: "version", id: comparison.id }, comparisonFrame(version!, comparison, frame))}><Icon name="versions" size={16} />{history ? "回到当前版" : "对比上一版"}</button>}
-      {history && <button type="button" className="continue" disabled={disabled}
-        onClick={() => onActivate(version.id)}>以此版继续</button>}
-      {source && project.current && <button className="plain compare" type="button"
-        onClick={() => onTarget({ kind: "version", id: project.current! })}>回到当前版</button>}
+    <div className="preview-player">
+      <div className="monitor-bar">
+        <SourceMenu project={project} version={version} source={source} onTarget={onTarget} />
+        <span className="media-spec">{media.width} × {media.height}<span className="separator">·</span>{fps.toFixed(rate.den === 1 ? 0 : 2)} fps</span>
+        {summary && <details className="revision-summary"
+          onBlur={event => {
+            if (!event.currentTarget.contains(event.relatedTarget)) event.currentTarget.open = false;
+          }}
+          onKeyDown={event => {
+            if (event.key === "Escape" && event.currentTarget.open) {
+              event.preventDefault();
+              event.currentTarget.open = false;
+              event.currentTarget.querySelector("summary")?.focus();
+            }
+          }}>
+          <summary>变更摘要<Icon name="down" size={12} /></summary>
+          <div className="revision-details" tabIndex={0}>
+            <strong>{summary.heading}</strong>
+            {summary.instruction && <p className="revision-instruction">本轮要求：{summary.instruction}</p>}
+            {summary.items.length > 0 && <ul className="revision-summary-list">
+              {summary.items.map((item, index) => <li key={index}>{item}</li>)}
+            </ul>}
+            {summary.note && <p className="revision-note">{summary.note}</p>}
+          </div>
+        </details>}
+        {comparison && <button type="button" className="plain compare"
+          onClick={() => onTarget({ kind: "version", id: comparison.id }, comparisonFrame(version!, comparison, frame))}><Icon name="versions" size={16} />{history ? "回到当前版" : "对比上一版"}</button>}
+        {history && <button type="button" className="continue" disabled={disabled}
+          onClick={() => onActivate(version.id)}>以此版继续</button>}
+        {source && project.current && <button className="plain compare" type="button"
+          onClick={() => onTarget({ kind: "version", id: project.current! })}>回到当前版</button>}
+      </div>
+      {preview && !preview.view.showPlayer ? (
+        <PreviewStatePanel view={preview.view} version={version} loading={preview.loading} onReload={preview.onReload} />
+      ) : <>
+        {preview?.view.fetchError && <div className="preview-state-notice" role="status">
+          <span>状态刷新失败：{preview.view.fetchError}</span>
+          {preview.view.canRetry && <button type="button" className="plain" disabled={preview.loading} onClick={preview.onReload}>重试刷新</button>}
+        </div>}
+        <div className="player-shell" ref={shell}>
+          <div className="monitor">
+            <video key={`${project.id}:${id}:${preview?.reloadToken ?? 0}`} ref={player}
+              aria-label={version ? `第 ${version.number} 版播放器` : "素材播放器"}
+              src={path} poster={poster} muted={muted} playsInline preload="metadata"
+              style={{ aspectRatio: `${media.width} / ${media.height}` }}
+              onError={event => {
+                const reason = playbackFailure(event.currentTarget.error?.code, navigator.userAgent);
+                setPlaybackError(reason);
+                setPlaying(false);
+                preview?.onVideoError(preview.reloadToken, reason);
+              }} onClick={togglePlayback}
+              onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)}
+              onEnded={() => { setPlaying(false); setFrame(total - 1); playUntil.current = null; }}
+              onLoadedMetadata={() => {
+                if (cue?.id === id) applyCue();
+                else seek(frame);
+              }} />
+            {unreadable && <p className="preview-error" role="alert">{playbackError}</p>}
+          </div>
+          <div className="transport" aria-label="播放控制">
+            <input className="scrub" type="range" aria-label="定位播放帧" aria-valuetext={stamp(frame, rate, true)}
+              min={0} max={total - 1} value={frame} disabled={unreadable || total < 2}
+              style={{ backgroundSize: `${frame * 100 / Math.max(total - 1, 1)}% 100%` }}
+              onChange={(event) => seek(event.target.valueAsNumber)} />
+            <span className="transport-time time" title={`第 ${frame + 1} 帧 · 共 ${total} 帧`}>
+              {stamp(frame, rate, true)}<span className="transport-total">{stamp(total, rate, true)}</span>
+            </span>
+            <div className="playback">
+              <IconButton icon="back" label="上一帧" weight="fill" shortcut="←" disabled={unreadable || !frame} onClick={() => seek(frame - 1)} />
+              <IconButton className="transport-play" icon={playing ? "pause" : "play"} label={playing ? "暂停" : "播放"}
+                weight="fill" size={22} shortcut="Space" disabled={unreadable} onClick={togglePlayback} />
+              <IconButton icon="forward" label="下一帧" weight="fill" shortcut="→" disabled={unreadable || frame >= total - 1} onClick={() => seek(frame + 1)} />
+            </div>
+            <div className="view-controls">
+              <IconButton icon={muted ? "mute" : "volume"} label={muted ? "取消静音" : "静音"}
+                size={20} disabled={unreadable} onClick={onMute} />
+              <IconButton icon="fullscreen" label="全屏播放" size={20} disabled={unreadable} onClick={toggleFullscreen} />
+            </div>
+          </div>
+        </div>
+      </>}
     </div>
-    {summary && <section className="revision-summary" aria-label="版本变更摘要">
-      <div className="revision-summary-head">
-        <strong>{summary.heading}</strong>
-        <span className="revision-summary-tag">变更摘要</span>
-      </div>
-      {summary.instruction && <p className="revision-instruction" title={summary.instruction}>本轮要求：{summary.instruction}</p>}
-      {summary.items.length > 0 && <ul className="revision-summary-list">
-        {summary.items.map((item, index) => <li key={index}>{item}</li>)}
-      </ul>}
-      {summary.note && <p className="revision-note">{summary.note}</p>}
-    </section>}
-    {preview && !preview.view.showPlayer ? (
-      <PreviewStatePanel view={preview.view} version={version} loading={preview.loading} onReload={preview.onReload} />
-    ) : <>
-      {preview?.view.fetchError && <div className="preview-state-notice" role="status">
-        <span>状态刷新失败：{preview.view.fetchError}</span>
-        {preview.view.canRetry && <button type="button" className="plain" disabled={preview.loading} onClick={preview.onReload}>重试刷新</button>}
-      </div>}
-      <div className="player-shell" ref={shell}>
-      <div className="monitor">
-        <video key={`${project.id}:${id}:${preview?.reloadToken ?? 0}`} ref={player}
-          aria-label={version ? `第 ${version.number} 版播放器` : "素材播放器"}
-          src={path} poster={poster} muted={muted} playsInline preload="metadata"
-          style={{ aspectRatio: `${media.width} / ${media.height}` }}
-          onError={() => {
-            setUnreadable(true);
-            preview?.onVideoError(preview.reloadToken, "预览视频加载失败");
-          }} onClick={togglePlayback}
-          onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)}
-          onEnded={() => { setPlaying(false); setFrame(total - 1); playUntil.current = null; }}
-          onLoadedMetadata={() => {
-            if (cue?.id === id) applyCue();
-            else seek(frame);
-          }} />
-        {unreadable && <p className="preview-error">浏览器无法播放这个文件。剪辑版本使用 H.264 MP4。</p>}
-      </div>
-      <div className="transport" aria-label="播放控制">
-        <input className="scrub" type="range" aria-label="定位播放帧" aria-valuetext={stamp(frame, rate, true)}
-          min={0} max={total - 1} value={frame} disabled={unreadable || total < 2}
-          style={{ backgroundSize: `${frame * 100 / Math.max(total - 1, 1)}% 100%` }}
-          onChange={(event) => seek(event.target.valueAsNumber)} />
-        <span className="transport-time time" title={`第 ${frame + 1} 帧 · 共 ${total} 帧`}>
-          {stamp(frame, rate, true)}<span className="transport-total">{stamp(total, rate, true)}</span>
-        </span>
-        <div className="playback">
-          <IconButton icon="back" label="上一帧" weight="fill" shortcut="←" disabled={unreadable || !frame} onClick={() => seek(frame - 1)} />
-          <IconButton className="transport-play" icon={playing ? "pause" : "play"} label={playing ? "暂停" : "播放"}
-            weight="fill" size={22} shortcut="Space" disabled={unreadable} onClick={togglePlayback} />
-          <IconButton icon="forward" label="下一帧" weight="fill" shortcut="→" disabled={unreadable || frame >= total - 1} onClick={() => seek(frame + 1)} />
-        </div>
-        <div className="view-controls">
-          <IconButton icon={muted ? "mute" : "volume"} label={muted ? "取消静音" : "静音"}
-            size={20} disabled={unreadable} onClick={onMute} />
-          <IconButton icon="fullscreen" label="全屏播放" size={20} disabled={unreadable} onClick={toggleFullscreen} />
-        </div>
-      </div>
-      </div>
-    </>}
-    <Timeline media={media} assets={project.assets} sounds={project.sounds} projectId={project.id} rate={rate} playhead={frame}
-      selection={selectedId === id ? selection : null} disabled={disabled} history={history}
-      onSeek={seek} onSelect={onSelect} onEdit={onEdit} onManualEdit={onManualEdit} onCompose={onCompose}
-      onPlay={(range) => seek(range.start_frame, true, range.end_frame)} />
+    <Tabs.Content className="dock-body timeline-body" value="monitor">
+      <Timeline media={media} assets={project.assets} sounds={project.sounds} projectId={project.id} rate={rate} playhead={frame}
+        selection={selectedId === id ? selection : null} disabled={disabled} history={history}
+        onSeek={seek} onSelect={onSelect} onEdit={onEdit} onManualEdit={onManualEdit} onCompose={onCompose}
+        onPlay={(range) => seek(range.start_frame, true, range.end_frame)} />
+    </Tabs.Content>
   </>;
 }
 
@@ -463,6 +515,7 @@ function SourceMenu({ project, version, source, onTarget }: {
 }) {
   return <Menu.Root modal={false}>
     <Menu.Trigger className="button source-menu" aria-label="预览来源">
+      <Icon name={version ? "versions" : "video"} size={16} />
       <span>{version ? `第 ${version.number} 版${version.id === project.current ? " · 当前" : ""}` : source?.name}</span>
       <Icon name="down" size={13} />
     </Menu.Trigger>

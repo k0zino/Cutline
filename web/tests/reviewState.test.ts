@@ -999,6 +999,16 @@ function incomingSnapshot(
   return { id: projectId, current, revisions, turns };
 }
 
+test("pending approval changes are live progress for the matching turn", () => {
+  const turn = { id: "same", status: "running" };
+  const state = registerOwnTurn(createOwnWriteState(), turn.id, "chat", null);
+  const before = incomingSnapshot(null, [], [turn]);
+  const waiting = incomingSnapshot(null, [], [{ ...turn, approval: { id: "once" } }]);
+  assert.equal(classifyIncomingProject(state, before, waiting).apply, true);
+  assert.equal(classifyIncomingProject(state, waiting, before).apply, true);
+  assert.equal(classifyIncomingProject(createOwnWriteState(), before, waiting).apply, false);
+});
+
 test("own-write classifier consumes exact pending turn/revision once and never matches history", () => {
   const r1 = { id: "rev-1", number: 1, parent: null, turn_id: "t-old" };
   const r2 = { id: "rev-2", number: 2, parent: "rev-1" };

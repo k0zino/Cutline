@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
-"""Offline Cutline acceptance: real media and FilmCraft, local Responses fixture."""
+"""Offline Cutline acceptance: real media and FilmCraft, local Responses and Pi fixtures."""
 
 import base64
+import cmath
 import json
 import os
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -9,7 +10,9 @@ from pathlib import Path
 import queue
 import re
 import shutil
+import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -49,10 +52,10 @@ class Model(BaseHTTPRequestHandler):
                 return
             assert self.path == "/v1/responses"
             assert body["stream"] and body["store"] is False
-            assert {item["name"] for item in body["tools"]} >= {
-                "inspect_project", "look_at_frames", "apply_edit", "preview_cover", "create_cover", "generate_background",
-                "search_audio", "collect_audio", "synthesize_audio", "analyze_audio", "audition_mix",
+            assert {item["name"] for item in body["tools"]} == {
+                "inspect_project", "view_frames", "transcribe_audio", "apply_edit",
             }
+            assert "#cutline:a1:" in body["instructions"]
             output, reply = self.next_output(body["input"])
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -85,49 +88,49 @@ class Model(BaseHTTPRequestHandler):
             self.release.wait(12)
             return [], "已经结束"
         if prompt.startswith("帮我检查这份草稿"):
-            draft = json.loads(prompt.split("Attached unsaved mix draft:\n")[1])
+            draft = json.loads(prompt.split("[Attached mix draft: ")[1].removesuffix("]"))
             assert draft["mix"]["source_gain_db"] == -8 and len(draft["mix"]["cues"]) == 2
-            assert draft["revision_id"] in items[last_user - 1]["content"]
+            assert draft["revision_id"] == self.mix_revision
+            assert "Current Timeline: v4 " in items[last_user - 1]["content"]
             return [], "收到两段声音。"
         second = "12 帧" in prompt
         removal = "删除这段" in prompt
         outputs = [item["output"] for item in items[last_user + 1:] if item["type"] == "function_call_output"]
+        if prompt.startswith("先给我几个方向"):
+            assert "1. source a1 frames 60..90" in prompt and "2. source a1 frames 0..60" in prompt
+            if not outputs:
+                return [ask_tool("synthesize_audio", {}, "not_advertised")], None
+            failure = json.loads(outputs[0][0]["text"])
+            assert not failure["ok"] and failure["error"] == "此工具无法使用", failure
+            return [], "可以[先放结尾](#cutline:a1:60-90)，也可以[顺着讲](#cutline:a1:0-60)。"
         if not outputs:
-            return [ask_tool("inspect_project", {}, "call_inspect")], None
+            return [ask_tool("inspect_project", {"detail": "json"}, "call_inspect")], None
 
         context = json.loads(outputs[0][0]["text"])
         source = context["assets"][0]["asset_id"]
-        if prompt == "合成提示音并混音，再用生图模型做竖版封面":
-            return self.studio(context["current_revision"]["id"], outputs)
         if removal:
-            anchor = json.loads(prompt.split("\n")[-1])
             active = context["current_revision"]
-            assert anchor["revision_id"] == active["id"]
-            assert anchor["clip_id"] is None and (anchor["start_frame"], anchor["end_frame"]) == (50, 70)
+            assert prompt.endswith("[Attached selection: timeline v2 frames 50..70 (end exclusive)]"), prompt
             target, identity, frames = "timeline", active["id"], [50, 69]
-            operations = [{"op": "remove_range", "start_frame": anchor["start_frame"], "end_frame": anchor["end_frame"]}]
+            operations = [{"op": "remove_range", "start_frame": 50, "end_frame": 70}]
             expected = active["id"]
         elif second:
-            anchor = json.loads(prompt.split("\n")[-1])
             active = context["current_revision"]
-            assert anchor["revision_id"] == active["id"]
-            assert (anchor["start_frame"], anchor["end_frame"]) == (60, 120)
-            assert anchor["clip_id"] == active["clips"][1]["id"] != active["clips"][0]["id"]
+            assert prompt.endswith("[Attached selection: timeline v1 (clip c2) frames 60..120 (end exclusive)]"), prompt
+            assert active["clips"][1]["id"] != active["clips"][0]["id"]
             target, identity, frames = "timeline", active["id"], [60, 119]
-            operations = [{"op": "trim_end", "clip_id": anchor["clip_id"], "frames": 12}]
+            operations = [{"op": "trim_end", "clip_id": "c2", "frames": 12}]
             expected = active["id"]
         else:
             assert context["current_revision"] is None
-            if "Attached source selection" in prompt:
-                anchor = json.loads(prompt.split("\n")[-1])
-                assert anchor == {"asset_id": source, "start_frame": 0, "end_frame": 60}
+            assert prompt.endswith("[Attached selection: source a1 frames 0..60 (end exclusive)]"), prompt
             target, identity, frames = "source", source, [0, 59]
             operations = [{"op": "append", "asset_id": source, "in_frame": 0, "out_frame": 60}] * 2
             expected = None
 
         if len(outputs) == 1:
-            return [ask_tool("look_at_frames", {"target": target, "id": identity, "frames": frames}, "call_frames")], None
-        assert json.loads(outputs[1][0]["text"])["frames_in_image_order"] == frames
+            return [ask_tool("view_frames", {"target": target, "id": identity, "frames": frames}, "call_frames")], None
+        assert f"frames {frames} @ 30.00fps" in outputs[1][0]["text"], outputs[1][0]
         assert len(outputs[1]) == len(frames) + 1
         for image in outputs[1][1:]:
             assert image["type"] == "input_image"
@@ -135,57 +138,71 @@ class Model(BaseHTTPRequestHandler):
             assert jpg.startswith(b"\xff\xd8") and jpg.endswith(b"\xff\xd9")
         if len(outputs) == 2:
             return [ask_tool("apply_edit", {"operations": operations, "expected_revision": expected}, "call_edit")], None
-        result = json.loads(outputs[2][0]["text"])
-        assert result.get("verified"), result
+        version, length = (3, 88) if removal else (2, 108) if second else (1, 120)
+        assert f"Current Timeline: v{version} ({length}f " in outputs[2][0]["text"], outputs[2][0]
         if removal:
             return [], "已删除选区。"
         return [], "已剪好第一版。" if not second else "已把第二处的结尾剪短 12 帧。"
 
-    def studio(self, video, outputs):
-        def call(tool, **params):
-            return [ask_tool(tool, params, f"studio_{len(outputs)}")], None
-        if len(outputs) == 1:
-            return call("analyze_audio", target="timeline", id=video, start_ms=500, duration_ms=1200)
-        result = json.loads(outputs[-1][0]["text"])
-        assert result.get("ok"), result
-        if len(outputs) == 2:
-            assert abs(result["analysis"]["duration_ms"] - 1200) < 3
-            return call("synthesize_audio", name="两声提示", layers=[
-                dict(wave="sine", at_ms=i*200, duration_ms=300, attack_ms=10, start_hz=hz, end_hz=hz, gain_db=-6)
-                for i, hz in enumerate([610, 840])
-            ])
-        sound = json.loads(outputs[2][0]["text"])
-        assert sound["analysis"]["duration_ms"] == 500
-        mix = dict(source_gain_db=-6, duck_music=True, cues=[
-            dict(sound_id=sound["sound_id"], role=role, at_ms=at, duration_ms=500, gain_db=-5, fade_out_ms=50)
-            for role, at in [("music", 500), ("effect", 2200)]
-        ])
-        if len(outputs) == 3:
-            return call("audition_mix", revision_id=video, mix=mix, start_ms=1900, duration_ms=1000)
-        if len(outputs) == 4:
-            assert not result["committed"] and result["analysis"]["true_peak_db"] < 0
-            assert 2200 <= result["analysis"]["strongest_ms"] < 2700
-            assert result["analysis"]["duration_ms"] == 1000 and result["start_ms"] == 1900
-            return call("apply_edit", expected_revision=video, operations=[], mix=mix)
-        if len(outputs) == 5:
-            assert result["verified"] and result["revision"]["parent"] == video
-            return call("generate_background", prompt="湖面留白", ratio="3:4")
-        if len(outputs) == 6:
-            return call("preview_cover", background=dict(kind="image", id=result["image"]["id"]),
-                        ratio="3:4", title="水面", subtitle="REFLECTION", font="serif")
+
+def studio():
+    """Exercise the audio/cover CLI handlers through Pi's authenticated bridge."""
+    def call(tool, **params):
+        result, _ = request(os.environ["CUTLINE_URL"],
+                            f"/api/projects/{os.environ['CUTLINE_PROJECT_ID']}/internal/tool",
+                            {"tool": tool, "arguments": params},
+                            headers={"X-Cutline-Internal-Token": os.environ["CUTLINE_INTERNAL_TOKEN"]})
+        assert result["ok"], result
+        if tool in ("preview_cover", "create_cover"):
+            image = result["content"][1]
+            assert image["mimeType"] == "image/jpeg" and base64.b64decode(image["data"]).startswith(b"\xff\xd8")
+        return json.loads(result["content"][0]["text"])
+
+    video = call("inspect_project")["current_revision"]["id"]
+    result = call("analyze_audio", target="timeline", id=video, start_ms=500, duration_ms=1200)
+    assert abs(result["analysis"]["duration_ms"] - 1200) < 3
+    sound = call("synthesize_audio", name="两声提示", layers=[
+        dict(wave="sine", at_ms=i*200, duration_ms=300, attack_ms=10, start_hz=hz, end_hz=hz, gain_db=-6)
+        for i, hz in enumerate([610, 840])
+    ])
+    assert sound["analysis"]["duration_ms"] == 500
+    mix = dict(source_gain_db=-6, duck_music=True, cues=[
+        dict(sound_id=sound["sound_id"], role=role, at_ms=at, duration_ms=500, gain_db=-5, fade_out_ms=50)
+        for role, at in [("music", 500), ("effect", 2200)]
+    ])
+    result = call("audition_mix", revision_id=video, mix=mix, start_ms=1900, duration_ms=1000)
+    assert not result["committed"] and result["analysis"]["true_peak_db"] < 0
+    assert 2200 <= result["analysis"]["strongest_ms"] < 2700
+    assert result["analysis"]["duration_ms"] == 1000 and result["start_ms"] == 1900
+    result = call("apply_edit", expected_revision=video, operations=[], mix=mix)
+    assert result["verified"] and result["revision"]["parent"] == video
+    image = call("generate_background", prompt="湖面留白", ratio="3:4")["image"]
+    preview = call("preview_cover", background=dict(kind="image", id=image["id"]),
+                   ratio="3:4", title="水面", subtitle="REFLECTION", font="serif")
+    assert not preview["saved"]
+    saved = call("create_cover", **preview["design"])
+    assert saved["saved"]
+    for result in (preview, saved):
         assert (result["width"], result["height"]) == (1080, 1440)
-        assert outputs[-1][1]["image_url"].startswith("data:image/jpeg;base64,")
-        if len(outputs) == 7:
-            assert not result["saved"]
-            return call("create_cover", **result["design"])
-        assert result["saved"]
-        return [], "已混音并制作封面。"
 
 
-def run_server(data, url):
+def mock_pi():
+    for line in sys.stdin:
+        cmd = json.loads(line)
+        kind = cmd["type"]
+        if kind == "get_state":
+            print(json.dumps(dict(type="extension_ui_request", method="setStatus", statusKey="cutline:approval", statusText="ready-v1")))
+        data = {"model": {"provider": "local", "id": "fixture"}, "models": []}
+        print(json.dumps(dict(id=cmd.get("id"), type="response", command=kind, success=True, data=data)), flush=True)
+        if kind == "prompt":
+            studio()
+            print(json.dumps(dict(type="agent_settled", aborted=False)), flush=True)
+
+
+def run_server(data, url, pi=None):
     return subprocess.Popen([str(BINARY)], env={
         **os.environ, "CUTLINE_DATA": str(data), "CUTLINE_PORT": "0", "FILMCRAFT_CLI": FILMCRAFT,
-        "CUTLINE_ENGINE": "filmcraft", "CUTLINE_RUNTIME": "responses",
+        "CUTLINE_ENGINE": "filmcraft", "CUTLINE_RUNTIME": "pi" if pi else "responses", "CUTLINE_PI": str(pi or ""),
         "CUTLINE_RESPONSES_URL": url, "OPENAI_API_KEY": "isolated-fixture", "CUTLINE_MODEL": "filmcraft-acceptance",
     }, stdout=subprocess.PIPE, text=True, cwd=ROOT)
 
@@ -320,10 +337,44 @@ def verify(origin, work, data):
     undone, _ = request(origin, url + "/current", {"expected_revision": second["id"], "revision": first["id"]})
     assert undone["current"] == first["id"] and request(origin, first_url)[0] == original
 
+    tail = {**source_range, "start_frame": 60, "end_frame": 90}
+    request(origin, url + "/turns", {"text": "重复", "selection": tail, "additional_selections": [tail]}, expected=400)
+    request(origin, url + "/turns", {"text": "先给我几个方向", "selection": tail,
+                                     "additional_selections": [source_range]}, expected=202)
+    ideas = wait_turn(origin, url)
+    reply = ideas["turns"][-1]
+    assert reply["status"] == "done" and "#cutline:a1:60-90" in reply["reply"], reply
+    assert reply["selection"] == tail and reply["additional_selections"] == [source_range]
+    assert ideas["current"] == first["id"] and len(ideas["revisions"]) == 3 and not ideas["sounds"]
     Model.background = base64.b64encode(cover).decode()
+    return url
+
+
+def verify_studio(origin, url):
     request(origin, url + "/turns", {"text": "合成提示音并混音，再用生图模型做竖版封面"}, expected=202)
     studio = wait_turn(origin, url)
     assert studio["turns"][-1]["status"] == "done", studio["turns"][-1]
+    assert studio["covers"][0]["turn_id"] == studio["turns"][-1]["id"]
+    Model.mix_revision = studio["current"]
+
+
+def check_second_tone(ffmpeg, path, cue_ms):
+    # The 840 Hz layer starts 200 ms into the cue. A digest alone misses
+    # cases where both the audition and export lose the same tail to ducking.
+    pcm = subprocess.check_output([ffmpeg, "-v", "error", "-i", str(path), "-map", "0:a",
+                                   "-ar", "48000", "-ac", "1", "-f", "s16le", "-"])
+    samples = struct.unpack_from("<2400h", pcm, (cue_ms + 250) * 48 * 2)
+    amplitude = 2 * abs(sum(x * cmath.exp(-2j * cmath.pi * 840 * i / 48000)
+                            for i, x in enumerate(samples))) / len(samples)
+    assert amplitude > 500, f"missing second tone in ducked cue at {cue_ms} ms: {amplitude:.1f}"
+
+
+def verify_mix(origin, url, work, data):
+    studio, _ = request(origin, url)
+    first = studio["revisions"][0]
+    ffmpeg = os.environ.get("FFMPEG", "ffmpeg")
+    native = data / "projects" / studio["id"] / "revisions"
+    cover, _ = request(origin, f"{url}/versions/{first['id']}/poster")
     mixed = studio["revisions"][-1]
     assert len(studio["revisions"]) == 4 and len(mixed["mix"]["cues"]) == 2
     assert mixed["frames"] == first["frames"] and mixed["clips"] == first["clips"]
@@ -337,19 +388,24 @@ def verify(origin, work, data):
     audio_digest = subprocess.check_output([ffmpeg, "-v", "error", "-i", str(work / "trial.m4a"),
                                              "-map", "0:a", "-c", "copy", "-f", "md5", "-"])
     assert audio_digest == digest(mixed, "a"), "trial mix must not reapply the previous mix"
+    check_second_tone(ffmpeg, work / "trial.m4a", 500)
+    # Also exercise a cue ending on the very last sample of the dry timeline.
+    cue = mixed["mix"]["cues"][0]
+    ending, _ = request(origin, f"{url}/versions/{first['id']}/audition",
+                        {**mixed["mix"], "cues": [{**cue, "at_ms": 3500}]})
+    (work / "ending.m4a").write_bytes(ending)
+    check_second_tone(ffmpeg, work / "ending.m4a", 3500)
     assert len(request(origin, url)[0]["revisions"]) == 4
     draft = {"revision_id": mixed["id"], "mix": {**mixed["mix"], "source_gain_db": -8}}
     request(origin, url + "/turns", {"text": "帮我检查这份草稿", "mix_draft": {**draft, "revision_id": first["id"]}}, expected=409)
     request(origin, url + "/turns", {"text": "帮我检查这份草稿", "mix_draft": draft}, expected=202)
     checked = wait_turn(origin, url)
     assert checked["turns"][-1]["reply"] == "收到两段声音。" and checked["current"] == mixed["id"]
-    cue = mixed["mix"]["cues"][0]
     request(origin, url + "/edits", {"action": "mix", "expected_revision": mixed["id"],
             "mix": {"cues": [{**cue, "duration_ms": 501}]}}, expected=400)
     request(origin, url + "/edits", {"action": "mix", "expected_revision": mixed["id"], "mix": {"cues": []}}, expected=202)
     restored = wait_turn(origin, url)["revisions"][-1]
     assert digest(restored, "a") == digest(first, "a"), "removing a mix must restore the dry stream"
-    assert studio["covers"][0]["turn_id"] == studio["turns"][-1]["id"]
     jpg, headers = request(origin, f"{url}/covers/{studio['covers'][0]['id']}?download=true")
     assert headers.get_content_type() == "image/jpeg" and "cutline-cover-1.jpg" in headers["Content-Disposition"]
     assert jpg != cover and jpg.startswith(b"\xff\xd8")
@@ -361,7 +417,7 @@ def verify(origin, work, data):
     stopped = wait_turn(origin, url)
     assert stopped["turns"][-1]["status"] == "stopped" and stopped["current"] == first["id"]
     Model.release.set()
-    return url, first["id"]
+    return first["id"]
 
 
 def offline_edits(origin, url, first, db):
@@ -449,7 +505,21 @@ def main():
             provider = f"http://127.0.0.1:{model.server_port}/v1/responses"
             server = run_server(db, provider)
             try:
-                path, first = verify(address(server), work, db)
+                path = verify(address(server), work, db)
+            finally:
+                stop_server(server)
+            # The four Responses tools do not include the CLI audio/cover handlers.
+            pi = work / "fixture-pi"
+            pi.write_text(f"#!/usr/bin/env python3\nimport runpy\nrunpy.run_path({str(Path(__file__).resolve())!r})['mock_pi']()\n")
+            pi.chmod(0o700)
+            server = run_server(db, provider, pi)
+            try:
+                verify_studio(address(server), path)
+            finally:
+                stop_server(server)
+            server = run_server(db, provider)
+            try:
+                first = verify_mix(address(server), path, work, db)
             finally:
                 Model.release.set()
                 stop_server(server)

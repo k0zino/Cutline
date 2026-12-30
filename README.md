@@ -4,9 +4,9 @@
 
 # Cutline
 
-**AI-Native、非破坏式多轨视频剪辑 Harness**
+**边看边聊，剪出自己的版本。**
 
-把 [Pi](https://github.com/earendil-works/pi) 的极简开放哲学（完整终端与代码能力）与面向视频剪辑设计的感知闭环、帧级多轨渲染引擎和可视化人工精修台结合在一起。
+拖入素材，用自己的话说想法。点开对话里的片段回看，选中画面或台词继续改。每次剪辑保留旧版，随时可以回到时间线手动调整。
 
 [![Rust 1.89+](https://img.shields.io/badge/Rust-1.89%2B-orange?logo=rust)](https://www.rust-lang.org/)
 [![Node.js 22.12+](https://img.shields.io/badge/Node.js-22.12%2B-339933?logo=node.js&logoColor=white)](https://nodejs.org/)
@@ -15,9 +15,25 @@
 [![Powered by Pi](https://img.shields.io/badge/Agent-Pi%20RPC%20%2B%20Extension-18181a)](https://github.com/earendil-works/pi)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-[为什么比通用编码 Agent 更好用](#为什么比直接用-codex--cli-剪视频更好用) · [架构设计](#架构设计) · [核心能力](#核心能力) · [工具清单](#agent-工具清单) · [快速开始](#快速开始) · [跨平台桌面端](#跨平台桌面端tauri-v2)
+[为什么比通用编码 Agent 更好用](#为什么比直接用-codex--cli-剪视频更好用) · [架构设计](#架构设计) · [核心能力](#核心能力) · [工具清单](#agent-工具设计pi-极简哲学) · [快速开始](#快速开始) · [跨平台桌面端](#跨平台桌面端tauri-v2)
 
 </div>
+
+## [Vibe Cut · 边看边聊](docs/VIBE_CUT.md)
+
+![Cutline 剪辑工作台：左侧对话里有可回看的镜头和版本卡，右侧预览落日画面，下方显示字幕和三个片段](docs/images/vibe-cut.png)
+
+*《山海之间》示例：用首屏插画制作三段测试素材，本机模拟模型提供对话和剪辑指令，Cutline 实际渲染了这条 11 秒的时间线。*
+
+在[新项目首页](docs/images/new-project.png)直接写想法，或先拖入视频。导入后，右侧自动展开播放器和时间线，左侧保留草稿。点素材缩略图试看，点旁边的 `+` 引用整段。
+
+1. **先聊方向。** 试着问「这段有点平，给我几个开场，先别剪」。首屏的三个例句只填入输入框，可以随意改写。
+2. **指给 Cutline 看。** 点击回复中带时间码的片段即可回看。也可以拖选时间线、用 `I` / `O` 标记范围，或点「台词」里的句子。切换面板时播放器仍在。
+3. **把几段放在一起说。** 选区会跟随拖动。点「固定」或「引用到对话」保留它，再选下一段。一条消息最多引用 8 段，例如「用第 2 段开场，接第 1 段，保留原声」。同一标签页内按项目暂存未发送的文字与引用。
+4. **检查改动。** 点击对话里的版本卡从改动附近播放，展开「变更摘要」查看细节。历史版本可引用讨论；要从旧版接着剪，请先选「以此版继续」。
+5. **导出选中的版本。** 右上角「导出」显示版本号。MP4 需要可播放的预览，FCPXML 和已有字幕的 SRT 可独立导出。桌面端会提示导出结果，系统返回保存路径时会一并显示。
+
+对话需要配置模型。Cutline 会向所选模型服务发送对话、项目摘要和工具结果，可能包含文件名、路径、画面、台词或 Pi 读取的文件内容。请只使用允许分享的素材。手动剪辑和本机转写可独立使用。
 
 ---
 
@@ -38,7 +54,7 @@
 | **视觉与听觉感知** | 手写脚本抽帧、手写命令转写 | 原生 `view_frames`（带帧号故事板与关键帧合二为一）+ `transcribe_audio`（帧精确紧凑台词索引）+ **剪完只对变动处回传核验图** |
 | **多轨与包装** | 极难手写复杂多轨/字幕/转场同步 | **真多轨**（最多 32 条画面轨，每轨视频独立支持声音、变速、缩放与自动避撞排轨）+ **主轨剪切自动跟随**（上层轨道、字幕、音效同步平移/裁切）+ **低 Token 批量剪辑**（传台词序号即可自动留句、去气口、铺双语短字幕） |
 | **极简低 Token 架构** | 每轮重复贴长 JSON 与百行命令 | **仅 4 个常驻核心工具** + 短代号（`a1`/`c1`/`ov1`/`cap1`）+ 增量单条补丁（`caption_ops`/`overlay_ops`）+ 低频功能（封面/声音搜索合成/导出）下沉至本地 `cutline` 命令行 + 每轮 Token 用量直显 |
-| **自由扩展能力** | 全开放 Shell | **同样全开放**（内嵌 Pi 保留 `bash` / `powershell` / `read` / `write` / `edit` + `cutline import`） |
+| **自由扩展能力** | Shell | 内嵌 Pi 支持文件读取，执行命令和写入文件须在对话中逐次确认 |
 | **专业交接** | 只有最终 MP4 | 一键导出 **MP4**（只复制固定版本已有可播预览） + **SRT 字幕** + **FCPXML 1.10 文件层**（含多轨道、字幕样式与音轨；Final Cut Pro 真机导入与第三方宿主续剪未验证，不生成 Premiere 原生 `.prproj`/XMEML），并可由 MCP 交付固定版本工程包 |
 
 ---
@@ -49,7 +65,7 @@
 flowchart LR
   UI["Web UI / Tauri v2 跨平台桌面端<br/>多轨时间线 · 台词面板 · 声音/封面台"] <-->|"HTTP + SSE 实时流"| API["Cutline Rust 服务<br/>Axum · 本地 127.0.0.1"]
   API <-->|"JSONL 双向 RPC"| Pi["Pi 子进程（每项目独立会话）<br/>pi --mode rpc"]
-  Pi --> General["开放通用工具<br/>bash / powershell · read · write · edit"]
+  Pi --> General["读取文件<br/>执行命令、写入和编辑需逐次确认"]
   Pi --> Ext["Cutline 极简扩展<br/>4 个核心工具 + cutline CLI + Skill"]
   General --> Work["项目 work/ 自由生态<br/>python · tts · 降噪 · 自定义特效"]
   Ext -->|"内部校验回调"| API
@@ -74,9 +90,9 @@ flowchart LR
 - **可视化人工精修台**：时间线下方自动按无碰撞轨道展开 **画面 2..N / 字幕轨 / 多音轨**，顶栏支持一键导出 **MP4**、**SRT** 与 **FCPXML 1.10**，对话区实时展示每轮 **Token 与缓存消耗**。
 
 ### 2. AI 原生感知闭环（看得全、听得懂、剪完自查）
-- **故事板扫片（`view_storyboard`）**：一次拉出覆盖任意时间段的多宫格缩略图，并在每格烧录精确 `f{帧号} MM:SS.s` 标签，单张图看清整段素材节奏，省下数倍 Token。
+- **故事板扫片（`view_frames` 省略 `frames`）**：一次拉出覆盖指定时间段的多宫格缩略图，每格标注 `f{帧号} MM:SS.s`。
 - **帧精确语音转写（`transcribe_audio` + 「台词」面板）**：
-  - 自动探测本机离线引擎（优先 Python `faster-whisper` → `whisper-cli` → `whisper`）；当前所有入口采用固定本地策略，本机引擎或模型不可用时返回结构化失败（`local_backend_unavailable` / `local_model_unavailable`），不会因 `OPENAI_API_KEY` 自动回退云端或下载模型，也不会把素材音频、画面帧或转写文本外传；
+  - 自动探测本机离线引擎（优先 Python `faster-whisper` → `whisper-cli` → `whisper`）。转写步骤本身不会把素材音频、画面帧或转写文本外传。本机引擎或模型不可用时返回结构化失败（`local_backend_unavailable` / `local_model_unavailable`），不会因 `OPENAI_API_KEY` 自动回退云端或下载模型；
   - 输出与工程帧时钟严格对齐的句级/词级时间戳，并按素材落盘缓存；
   - 界面内置 **「台词」** 面板：支持关键词搜索台词、点击即跳转播放并选中精确区间、引用给 AI 删口癖/错句，以及 **「一键生成字幕轨」**（自动按当前时间线片段映射生成完整同步字幕）。
 - **剪完自动视觉核验**：每次 `apply_edit` 渲染完成后，引擎自动校验输出流并回传**切点/叠画/字幕关键帧核验拼图**给模型，让 AI 自己一眼检查字幕是否裁边、转场是否黑帧、画中画位置是否遮挡主体。
@@ -124,13 +140,19 @@ MCP 只暴露 7 个受控工具：`project_open`、`project_locate`、`inspect_p
 | | `view_frames` | 统一视觉工具：不传 `frames` 生成带帧号故事板接触表；传 `frames` 查看单帧细节 |
 | | `transcribe_audio` | 本机离线语音转写（当前固定本地策略，不会自动回退云端或下载模型），默认返回极省 Token 的 `#序号 [f入..出] 台词` 列表，按需查词级帧号 |
 | | `apply_edit` | 多轨剪辑核心：支持按台词序号留删句、切气口、自动铺字幕、主轨与 32 轨画面/字幕/音轨增量补丁，并只对变动处回传核验拼图与排版警告 |
-| **开放通用（Pi 内置）** | `bash` / `powershell` / `read` / `write` / `edit` | 跨平台终端执行与代码/文件操作 |
+| **通用工具（Pi 内置）** | `bash` / `powershell` / `read` / `write` / `edit` | `read` 可直接读取；其余四项每次执行前需确认 |
 | **按需 CLI（零常驻开销）** | `cutline import <video\|sound\|artwork> <path>` | 将 `work/` 生成的媒体导入当前工程 |
 | | `cutline audio <analyze\|search\|collect\|synth\|audition>` | LUFS/起音测量、Openverse 免版税音乐检索收录、程序化音效合成与试混 |
 | | `cutline cover <preview\|create\|bg>` | 中文封面构图预览、非破坏保存与 AI 底图生成 |
 | | `cutline export <srt\|fcpxml>` | 导出 `.srt` 字幕或标准 FCPXML 1.10 多轨工程 |
 
 ---
+
+### 本机操作确认
+
+内嵌 Pi 的四个剪辑工具可以直接使用。每次执行 Shell 命令（包括通过 Shell 调用 `cutline`）、写入或编辑文件时，先检查对话卡片里的参数和运行目录，再选「拒绝」或「仅允许这次」。确认只对当前项目、当前轮次的这一次调用有效。等待超过 5 分钟、停止对话或 Pi 断开后，待处理请求失效。已经执行的命令可能留下文件。
+
+这项确认不提供系统沙箱。读取文件无需确认，获准的命令使用当前用户的权限。内嵌 Pi 禁止自动加载其他扩展，依赖第三方扩展注册的模型可能不可见。若 Cutline 扩展未就绪，对话会在发送前停止。直连 Responses 仅提供四个剪辑工具。
 
 ## 快速开始
 
@@ -141,7 +163,7 @@ MCP 只暴露 7 个受控工具：`project_open`、`project_locate`、`inspect_p
 | Rust | `1.89+` | 编译后端服务（Edition 2024） |
 | Node.js | `22.12+` | 构建前端与运行内嵌 Pi |
 | **FFmpeg / FFprobe** | 任意现代版本 | **唯一必需的媒体引擎**（规范化、多轨渲染、取帧、混音与校验） |
-| [Pi](https://github.com/earendil-works/pi)（推荐） | `1.5+` | 默认 Agent 运行时（未安装时可回退 Responses API） |
+| [Pi](https://github.com/earendil-works/pi)（推荐） | 已验证 `1.12.0` 的 RPC 接口 | 需要支持扩展工具和操作确认；未安装时可直连 Responses API |
 | `faster-whisper`（可选） | `pip install faster-whisper` | 开启本机全离线高精度语音转写（未安装或缺少本地模型时返回结构化失败，不会自动回退云端或下载模型） |
 | 中文字体 | 系统自带或 Noto CJK | macOS/Windows 开箱使用系统字体；Linux 安装 `fontconfig` + `fonts-noto-cjk` |
 
@@ -152,12 +174,15 @@ MCP 只暴露 7 个受控工具：`project_open`、`project_locate`、`inspect_p
 npm --prefix web ci
 npm --prefix web run build
 
-# 2. 启动本机服务（--open 自动打开浏览器，默认 http://127.0.0.1:8793）
+# 2. 启动桌面端（原生依赖见下方 Tauri 说明）
+cargo run --manifest-path src-tauri/Cargo.toml --locked
+
+# 或启动浏览器版（默认 http://127.0.0.1:8793）
 cargo run --locked -- --open
 ```
 
 - **离线剪辑 / 多轨操作 / 混音 / 封面 / FCPXML 导出**：无需配置任何模型或 API 密钥即可完整使用。
-- **Pi 对话模式**：本机已登录 `pi` 时启动即就绪；左下角「模型设置」可一键切换厂商、模型与思考强度。
+- **Pi 对话模式**：用本机已登录的 `pi` 启动后，点输入框下方的模型名称或侧栏「模型设置」，选择厂商、模型与思考强度。
 - **前端热开发**：后端运行在 `8793` 时，可另开终端执行 `npm --prefix web run dev`。
 
 ### 常用环境变量
@@ -169,7 +194,7 @@ cargo run --locked -- --open
 | `CUTLINE_ENGINE` | `ffmpeg`（内置多轨） | 设为 `filmcraft` 可切换回外部 FilmCraft 后端（仅基础 V1/A1） |
 | `CUTLINE_WHISPER_MODEL` | `small` | 本地 `faster-whisper` / `whisper-cli` 模型名或 `.bin` 权重路径 |
 | `CUTLINE_PORT` | `8793` | 本机监听端口（桌面模式下自动分配随机端口） |
-| `CUTLINE_DATA` | `./data` | 工程与素材数据目录 |
+| `CUTLINE_DATA` | 浏览器版 `./data`，桌面版见下方平台目录 | 工程与素材数据目录 |
 | `CUTLINE_MODEL` | Pi 默认 / `gpt-5.4-mini` | 覆盖启动默认模型（Pi 模式支持 `provider/model`） |
 | `CUTLINE_RESPONSES_URL` | `https://api.openai.com/v1/responses` | 直连 Responses API URL（用于直连模式与生图；当前转写固定本地策略，不用于自动云端转写） |
 | `OPENAI_API_KEY` | 无 | 直连模式 / AI 封面生图密钥；当前所有转写入口采用固定本地策略，不会因该密钥自动回退云端或下载模型（云端转写 opt-in 未接入） |
@@ -195,6 +220,11 @@ npx --yes @tauri-apps/cli@^2 build
 
 > [!TIP]
 > Linux 构建 Tauri 需先安装 `libwebkit2gtk-4.1-dev`、`libappindicator3-dev`、`librsvg2-dev`、`patchelf`、`libssl-dev`、`libxdo-dev`；也可直接从 [GitHub Actions](https://github.com/k0zino/Cutline/actions/workflows/ci.yml) 下载三端构建产物。
+
+Linux 桌面播放器通过 WebKitGTK 使用 GStreamer。若能导入 MP4 却无法播放，检查以下插件，安装后重启 Cutline：
+
+- Debian / Ubuntu：`gstreamer1.0-plugins-good`、`gstreamer1.0-plugins-bad`、`gstreamer1.0-libav`
+- Arch Linux：`gst-plugins-good`、`gst-plugins-bad`、`gst-libav`
 
 ---
 
@@ -223,7 +253,7 @@ Cutline/
 │   ├── platform.rs        # Linux / macOS / Windows 路径、可执行文件与系统字体适配
 │   ├── api.rs             # Axum HTTP API、SSE 事件流、台词转写、FCPXML 与内部工具桥接
 │   ├── pi.rs              # Pi RPC 进程管理、JSONL 协议解析、模型切换与中止控制
-│   ├── agent.rs           # 14 个剪辑原语、自动切点核验与直连 Responses 回退
+│   ├── agent.rs           # 四个剪辑工具、CLI 内部处理器、切点核验与直连 Responses
 │   ├── project.rs         # 多轨时间线 IR（Clip/Overlay/Caption/Canvas/Split/SetClip）
 │   ├── render.rs          # 自研跨平台 FFmpeg 多轨渲染引擎（分块大工程）与 FCPXML 1.10 导出
 │   ├── transcribe.rs      # 本机多后端语音转写（faster-whisper / whisper-cli / whisper；当前固定本地策略，不自动云端/下载模型）与缓存
@@ -234,7 +264,7 @@ Cutline/
 │   ├── store.rs           # 本地持久化、文件锁、通知广播与损坏工作区容错
 │   └── time.rs / process.rs
 ├── src-tauri/             # Tauri v2 跨平台桌面端
-├── extensions/            # 内嵌 Pi 扩展（cutline.ts）、规则（prompt.md）与剪辑工作流（SKILL.md）
+├── extensions/            # 共享创作提示（conversation.md）、Pi 扩展（cutline.ts）与剪辑工作流
 ├── integrations/          # Codex / DSH / Claude Code / Qoder / WorkBuddy / OpenCode 宿主插件与共享 Skill
 ├── web/                   # React 19 + TypeScript + Vite 前端（多轨时间线、台词、声音、封面）
 ├── .github/workflows/     # GitHub Actions 三端自动测试、多轨 E2E 验收与 Tauri 打包
@@ -249,19 +279,23 @@ Cutline/
 ## 测试与验收
 
 ```sh
+npm --prefix web run build
 cargo check --locked
-cargo test --locked
+cargo test --locked -- --test-threads=1
 cargo build --locked
 
-# 1. 零 FilmCraft 多轨工作室全链路验收
+# 1. 原生多轨工作室与字幕验收（转写使用本地模拟进程）
 python3 scripts/verify_studio.py
+python3 scripts/verify_captions.py
 
-# 2. 嵌入式 Pi RPC + 开放 bash + import_media + 自动核验图验收
+# 2. 模拟 Pi RPC；若有 Pi，再用实际 Pi 和本机模拟模型测试操作确认
 python3 scripts/verify_pi.py
 
 # 3. 可选 FilmCraft 后端回归验收（需安装 filmcraft-cli）
 python3 scripts/verify.py
 ```
+
+桌面复验步骤与各脚本的覆盖范围见[开发验证说明](docs/VERIFY.md)。
 
 ---
 

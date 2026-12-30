@@ -60,7 +60,7 @@ export function Navigation({ entries, current, expanded, busy, disabled, theme, 
       </div>
       {expanded ? <>
         <button className="new-project" type="button" disabled={disabled} onClick={() => onOpen()}>
-          <Icon name="compose" size={19} />新建剪辑
+          <Icon name="plus" weight="bold" size={17} />新建剪辑
         </button>
         <div className="nav-heading">
           {query === null ? <>
@@ -100,12 +100,17 @@ export function Navigation({ entries, current, expanded, busy, disabled, theme, 
           {!results.length && !!query && <li className="no-results">没有匹配的项目</li>}
         </ul>
       </> : <div className="rail-actions">
-        <IconButton label="新建剪辑" icon="compose" size={22} disabled={disabled} onClick={() => onOpen()} />
-        <IconButton label="切换项目侧栏" shortcut="Ctrl B" icon="folder" size={22} onClick={onToggle} />
+        <IconButton label="新建剪辑" icon="plus" size={21} disabled={disabled} onClick={() => onOpen()} />
+        <IconButton label="切换项目侧栏" shortcut="Ctrl B" icon="left" size={21} onClick={onToggle} />
       </div>}
       <div className="nav-footer">
-        <IconButton icon="keys" size={21} label="键盘快捷键" disabled={!current} onClick={() => onPanel("keys")} />
-        <IconButton icon="settings" size={21} label="设置模型" disabled={!current} onClick={() => onPanel("settings")} />
+        {expanded ? <>
+          <button type="button" disabled={!current} onClick={() => onPanel("keys")}><Icon name="keys" size={19} />键盘快捷键</button>
+          <button type="button" disabled={!current} onClick={() => onPanel("settings")}><Icon name="settings" size={19} />模型设置</button>
+        </> : <>
+          <IconButton icon="keys" size={20} label="键盘快捷键" disabled={!current} onClick={() => onPanel("keys")} />
+          <IconButton icon="settings" size={20} label="设置模型" disabled={!current} onClick={() => onPanel("settings")} />
+        </>}
       </div>
     </nav>
     {expanded && <ResizeHandle side="nav" />}

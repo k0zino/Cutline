@@ -1,6 +1,7 @@
 /data/
 /target/
 /src-tauri/target/
+/src-tauri/gen/schemas/
 /web/dist/
 /web/node_modules/
 /.env

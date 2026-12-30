@@ -310,7 +310,9 @@ async fn mixdown(
         inputs.extend(["-f".into(), "lavfi".into(), "-i".into(), "anullsrc=r=48000:cl=stereo".into()]);
     }
     let duck = dry.is_some() && mix.duck_music && mix.cues.iter().any(|cue| cue.role == Role::Music);
-    let split = if duck { ",asplit=2[key]" } else { "" };
+    // Keep the compressor inputs in step. With mismatched AAC/FLAC block
+    // sizes FFmpeg can drop queued music samples when the shorter input ends.
+    let split = if duck { ",asetnsamples=n=1024:p=0,asplit=2[key]" } else { "" };
     let mut graph = format!(
         "[0:a:0]aresample=48000:async=1:first_pts=0,aformat=channel_layouts=stereo,apad=whole_len={samples},atrim=end_sample={samples},volume={}{split}[dry];",
         gain(mix.source_gain_db)
@@ -340,7 +342,7 @@ async fn mixdown(
         }
     }
     if duck {
-        graph.push_str(&format!("{music}amix=inputs={beds}:normalize=0[bed];[bed][key]sidechaincompress=threshold=0.035:ratio=5:attack=15:release=320[duck];"));
+        graph.push_str(&format!("{music}amix=inputs={beds}:normalize=0,asetnsamples=n=1024:p=0[bed];[bed][key]sidechaincompress=threshold=0.035:ratio=5:attack=15:release=320[duck];"));
         tracks.push_str("[duck]");
         count += 1;
     }

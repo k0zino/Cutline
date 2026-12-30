@@ -6,7 +6,7 @@ export function previewKey(event: KeyboardEvent) {
   if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey || event.isComposing) return false;
   if (document.querySelector("dialog[open], [role=menu]") || document.querySelector(".nav-scrim")?.getClientRects().length) return false;
   return !(event.target instanceof HTMLElement &&
-    event.target.closest("textarea, input:not([type=range]), [contenteditable=true], [role=tablist], [role=separator]"));
+    event.target.closest("textarea, select, summary, audio, input:not(.scrub), [contenteditable=true], [role=tablist], [role=separator]"));
 }
 
 interface Props {
@@ -24,7 +24,7 @@ interface Props {
   onSelect: (selection: Selection | null) => void;
   onEdit: (action: EditAction, selection: Selection) => void;
   onManualEdit?: (payload: Record<string, unknown>) => void;
-  onCompose: () => void;
+  onCompose: (range: Selection) => void;
 }
 
 interface Segment {
@@ -212,13 +212,10 @@ export function Timeline({ projectId, assets, sounds = [], media, rate, playhead
   // Keep the shot list within reach in tall panels, without displacing the viewer.
   useEffect(() => {
     const panel = timeline.current!.parentElement!;
-    const observer = new ResizeObserver(([entry]) => {
-      const { width, height } = entry.contentRect;
-      setRoom(height - width * media.height / media.width > 500);
-    });
+    const observer = new ResizeObserver(([entry]) => setRoom(entry.contentRect.height > 400));
     observer.observe(panel);
     return () => observer.disconnect();
-  }, [media.height, media.width]);
+  }, []);
 
   useEffect(() => {
     function handleKey(event: KeyboardEvent) {
@@ -250,7 +247,7 @@ export function Timeline({ projectId, assets, sounds = [], media, rate, playhead
 
   return <section className="timeline" ref={timeline} aria-label={source ? "素材轨道" : "多轨时间线"}>
     <div className="timeline-header">
-      <h2>{source ? "素材轨道" : "轨道"}</h2>
+      <h2>{source ? "素材轨道" : "时间线"}</h2>
       <div className="track-pills" aria-label="轨道摘要">
         <span className="track-pill">{visualTrackCount} 画面轨</span>
         {captions.length > 0 && <span className="track-pill">{captions.length} 字幕</span>}
@@ -443,7 +440,9 @@ export function Timeline({ projectId, assets, sounds = [], media, rate, playhead
     </div>
     <div className="range-actions">
       {selection && <IconButton label="播放选区" icon="play" weight="fill" size={16} onClick={() => onPlay(selection)} />}
-      {selection && <button type="button" onClick={onCompose}><Icon name="chat" size={17} />对话</button>}
+      {selection && <button type="button" title="保留这段引用，继续选择其他片段" onClick={() => onCompose(selection)}>
+        <Icon name="chat" size={17} />引用到对话
+      </button>}
       {layer && !history && <button type="button" disabled={disabled}
         onClick={() => onEdit("caption_id" in layer ? "remove_caption" : "remove_overlay", layer)}>
         <Icon name="trash" size={16} />{"caption_id" in layer ? "删除字幕" : "删除叠画"}

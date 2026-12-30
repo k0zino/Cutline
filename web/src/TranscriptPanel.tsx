@@ -4,24 +4,24 @@ import {
   type Asset, type EditAction, type Project, type Revision, type Selection, type Transcript,
 } from "./api";
 import { Icon } from "./Icon";
-import type { PreviewTab, Target } from "./Preview";
+import type { Target } from "./Preview";
 
 interface Props {
   project: Project;
   maxCaptions: number;
   source?: Asset;
   version?: Revision;
+  selection: Selection | null;
   disabled: boolean;
-  onTarget: (target: Target, frame?: number, play?: boolean) => void;
+  onTarget: (target: Target, frame?: number, play?: boolean, endFrame?: number) => void;
   onSelect: (selection: Selection | null) => void;
-  onCompose: () => void;
+  onCompose: (range: Selection) => void;
   onEdit: (action: EditAction, selection: Selection) => void;
   onManualEdit: (payload: Record<string, unknown>) => void;
-  onTab: (tab: PreviewTab) => void;
 }
 
 export function TranscriptPanel({
-  project, maxCaptions, source, version, disabled, onTarget, onSelect, onCompose, onEdit, onManualEdit, onTab,
+  project, maxCaptions, source, version, selection, disabled, onTarget, onSelect, onCompose, onEdit, onManualEdit,
 }: Props) {
   const defaultAsset = source?.id
     ?? version?.clips[0]?.asset_id
@@ -128,9 +128,14 @@ export function TranscriptPanel({
     {!loading && !transcript && !running && <div className="transcript-empty">
       <p className="studio-note">
         {asset?.has_audio
-          ? "点击「转写对白」提取带精确帧号时间戳的口播文稿。仅使用本机 faster-whisper / whisper-cli / whisper 等本地引擎；本机引擎或模型不可用时返回结构化失败，不会自动回退到云端或下载模型。"
-          : "当前选中的素材不含原声音轨，请选择其他有对白的视频素材。"}
+          ? "点击「转写对白」，之后点任意一句就能回看和引用。"
+          : "这段素材没有原声，请选择有对白的视频。"}
       </p>
+      {asset?.has_audio && <details className="optional-settings">
+        <summary>本地引擎和模型要求</summary>
+        <p className="studio-note">仅使用本机 faster-whisper / whisper-cli / whisper。请先安装其中一个引擎并准备好模型。
+          本机引擎或模型不可用时返回结构化失败，不会自动回退到云端或下载模型。</p>
+      </details>}
     </div>}
 
     {transcript && <>
@@ -168,11 +173,12 @@ export function TranscriptPanel({
       <ul className="transcript-list" aria-label="对白列表">
         {filtered.map((seg) => {
           const range: Selection = { asset_id: assetId, start_frame: seg.start_frame, end_frame: seg.end_frame };
+          const selected = selection && "asset_id" in selection && selection.asset_id === assetId
+            && selection.start_frame === seg.start_frame && selection.end_frame === seg.end_frame;
           return <li key={seg.id} className="transcript-item">
-            <button type="button" className="transcript-body" onClick={() => {
-              onTarget({ kind: "asset", id: assetId }, seg.start_frame, true);
+            <button type="button" className="transcript-body" aria-current={selected || undefined} onClick={() => {
+              onTarget({ kind: "asset", id: assetId }, seg.start_frame, true, seg.end_frame);
               onSelect(range);
-              onTab("monitor");
             }}>
               <span className="transcript-time time">
                 {rate ? `${stamp(seg.start_frame, rate, true)} – ${stamp(seg.end_frame, rate, true)}`
@@ -181,11 +187,9 @@ export function TranscriptPanel({
               <span className="transcript-text">{seg.text}</span>
             </button>
             <div className="transcript-actions">
-              <button type="button" className="plain" title="引用这段台词到对话" onClick={() => {
-                onSelect(range);
-                onCompose();
-              }}><Icon name="chat" size={14} /></button>
-              <button type="button" className="plain" title="添加到时间线" disabled={disabled}
+              <button type="button" className="plain" title="引用这段台词到对话" aria-label="引用这段台词到对话"
+                onClick={() => onCompose(range)}><Icon name="chat" size={14} /></button>
+              <button type="button" className="plain" title="添加到时间线" aria-label="添加这句台词到时间线" disabled={disabled}
                 onClick={() => onEdit("append", range)}>
                 <Icon name="plus" size={14} />
               </button>

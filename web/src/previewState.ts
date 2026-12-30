@@ -510,6 +510,14 @@ export function previewMediaPath(path: string, reloadToken: number): string {
   return `${path}${path.includes("?") ? "&" : "?"}reload=${token}`;
 }
 
+export function playbackFailure(code: number | undefined, userAgent: string): string {
+  if (code === 2) return "读取视频时连接中断，请检查本机服务和文件是否可用。";
+  if ((code === 3 || code === 4) && /Linux.*AppleWebKit/.test(userAgent) && !/Chrome|Chromium|Android/.test(userAgent)) {
+    return "请检查文件和 Linux 的 GStreamer 播放插件（good、bad、libav）。安装后重启 Cutline。";
+  }
+  return "请检查文件能否读取，以及播放器是否支持 H.264 视频和 AAC 音频。";
+}
+
 export type PreviewUiKind =
   | "loading"
   | "saved"
@@ -627,9 +635,9 @@ export function describePreviewEntry(entry: PreviewEntry | null | undefined): Pr
         return {
           ...base,
           kind: "video_error",
-          label: "视频缺失",
+          label: "播放失败",
           title: "预览视频无法加载",
-          description: "预览状态显示可播放，但视频未能加载，文件可能缺失或暂时无法读取。重新检查状态会重新读取并尝试重新加载视频。",
+          description: "预览已生成，播放器未能加载视频。重新检查状态会再次尝试播放。",
           tone: "error",
           showPlayer: false,
           canRetry: true,

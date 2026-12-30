@@ -4,6 +4,10 @@
 
 ## 当前交接
 
+**2026-12-30 · [Vibe Cut 第一阶段](VIBE_CUT.md)**　基线 `main` / `8a1b280`。Linux 桌面已能在同一窗口看素材、聊多个选区、回看建议和手剪建版。先按[桌面复验](VERIFY.md#vibe-cut-桌面复验)试一段真实中文口播与一段录屏，再决定第二阶段的优先级。真实模型遵从性、Mac、FCP 和 CuteCube 联调尚待验证。详见[本轮记录](#2026-12-30--vibe-cut-边看边聊)。
+
+### 历史任务交接
+
 - **本轮收尾状态**　全量 `cargo test --locked` **459 passed / 0 failed / 10 ignored**（使用隔离 `CARGO_TARGET_DIR`，因外置卷 `/Volumes/SANDISK ELE` 已被既有 `target/` 占满）。本波已完成并复核的核心增量：T29 应用层/Store 持久提交 + 本机 HTTP API、T13-B 三策略纯规划、T26-B 进程崩溃/素材/导出恢复测试、T30-B 离线局部变化索引核心、T20-B 交付发布/故障注入、T14-A 风险报告、T12-A 重叠窗口索引、T10-A 预览状态/变更摘要、T11-A 标注契约、T07-B Unix/Windows 静态、T09-B 只读 MCP+插件脚手架。下一步候选：T29 Pi/MCP 接入与真实索引、T30 工具接入（inspect_project/view_frames/cover_speech）与真实录屏 20 条评测、T10-B 接缝台、T14-B/T12-B/T13 真实执行与音频评测、T09-B 写/媒体工具迁移与真实 Codex 任务；真机缺口：T04-B/T16 FCP 13.0.1、T02/T03/T18/T19 原生工程、T07 Windows、T20 三目标重开。T01/T06/T08/T15 已验收；各卡片其余状态见下表。
 - **本轮状态**　T30 进行中：A/B 离线核心均已复核可接受，接入/真实评测待做。T09 进行中：A 已复核，B 已实现部分复核可接受/help 文档同步完成，真实 Codex/写链路/FCP 未完成。T07 进行中：A 已复核，B macOS/Unix 已复核可接受、Windows 证据不足。T16 进行中：A 已复核，B 文件层已复核（可接受）/真机未验证。T29 进行中：A/B + Project/SpanMap + 应用层/Store 持久化 + 本机 HTTP API 均已复核可接受，Pi/MCP/UI/真实索引待做。T10 进行中：A 已复核可接受，B 待开始。T13 进行中：A/B 均已复核可接受，真实执行/评测/API 待做。T14 进行中：A 已复核可接受，B 待开始。T20 进行中：A/B 已复核可接受，真实三目标重开待验证。T11 进行中：A 已复核可接受。T12 进行中：A 已复核可接受，B 待开始。T26 进行中：A/B 已复核可接受，真实平台/软件验收待做。T04 进行中：A 已复核，B 待开始（真机导入）。T05 进行中：A 已复核，B 待开始（缺真实十分钟素材与宿主用量）。T17 进行中：A 已完成，B 待开始（依赖 T15-A/T03）。T08 已验收。T01/T06/T15 已验收。其余卡片状态未变；已有仓库代码可复用，不要按“待开始”推断功能不存在。
 - **T01-A 字段约定**　序列额外含 `channels`（2 为立体声）；`assets[]` 含 `kind`、`duration_frames`、`has_audio`、`description`；`clips[]` 含 `linked_audio`；`overlays[]` 含 `track`（主轨 1、画中画 2）、`muted`、`mode`；`captions[]` 含 `editable`；`audio[]` 含 `gain_db`、`independent`、`role`；数组对象均有全局唯一 `id`，不记录本机绝对路径。详见测试文件顶部说明。
@@ -23,6 +27,7 @@
 
 | 任务卡 | 分工建议 | 开始条件 | 状态 | 下一步与证据 |
 | --- | --- | --- | --- | --- |
+| [Vibe Cut · 边看边聊](VIBE_CUT.md) | 桌面端优先 | 真实素材须允许分享给所选模型 | 进行中，Linux 本机回归已做 | [复验步骤](VERIFY.md#vibe-cut-桌面复验)；下一步用真实模型与素材试剪，Mac 检查拖放、回看及 FCP 续剪 |
 | [T01 · 可复现的工程交接样片](tasks/T01.md) | A 可独立 | A 无依赖，B/C 需素材 | 已验收 | A 已复核（`handoff_fixture` 12 passed）；B 已复核（`handoff_media` 5 passed + 1 ignored）；C 已复核（`handoff_project` 2 passed + 1 ignored，低风险比较精度问题已加固）；证据 `docs/evidence/T01-{B,C}.md`。无真实软件导入，留给 T02–T04 |
 | [T02 · 剪映草稿能否继续创作](tasks/T02.md) | 专业复核 | T01-A 可先做预检，实测用 T01-B/C | 待开始 | — |
 | [T03 · Premiere 两条路径的选择](tasks/T03.md) | 专业复核 | T01-A 可先做数据映射，实测用 T01-B/C | 待开始 | — |
@@ -298,3 +303,15 @@
 - **验证**　`cargo test --locked --test project_task_mcp --test host_integrations --test mcp_stdio`：1 + 4 + 22 passed（详见 `docs/evidence/T22-A.md`）；PyYAML 成功解析 DSH patch。另尝试 `cargo test --locked` 全量，现有 `delivery_reconnect::special_characters_long_names_and_moved_roots_encode_uris_unambiguously` 在本机文件系统因 324 字节中文文件名触发 `InvalidFilename (File name too long)` 失败（与本轮改动无关，未修改该测试）；全量其余项未完整跑完。
 - **未验证**　真实 Codex/Claude Code/Qoder/WorkBuddy/OpenCode/DSH 客户端安装、发现、模型任务与长任务续接；WorkBuddy 商店 npm launcher；FCP 真机导入；OpenCode 隔离 `mcp list`（端口被既有用户服务占用）；DSH `--dump-config`（本机依赖缺失）。T21/T22 整项仍进行中。
 - **下一步**　在有客户端的隔离环境逐个跑真实安装/发现/续剪；补 `project_task` 转写与取消的真实媒体用例；WorkBuddy 发布 npm launcher。
+
+### 2026-12-30 / Vibe Cut 边看边聊
+
+- **基线与范围**　`8a1b280`，开发前工作区干净。`src/{project,api,agent}.rs` 支持每条消息按序引用最多 8 段，并在普通剪辑和 Pi 语义剪辑前检查历史版本。`extensions/conversation.md` 供两种运行时共用。先聊方向由模型提示引导。
+- **界面**　[新项目](images/new-project.png)默认展开最近项目，居中显示输入框、导入入口和可改写的例句。导入视频后进入[剪辑工作台](images/vibe-cut.png)，左侧保留草稿，可试看或引用整段；右侧常驻播放器，下方可切换时间线、台词、素材、版本与审片。用 `web/src/reel.svg` 的三幅插画制成测试片，Chromium 接本机模拟模型完成 11 秒剪辑。播放时引用另外两段素材，播放器保持播放；用 18 种视口尺寸检查原片及版本选区，主要控件无横向溢出。
+- **操作确认**　`extensions/cutline.ts`、`src/{pi,store,api}.rs` 与 `Conversation.tsx`。Pi 扩展注册确认拦截器、四个剪辑工具可用后才发消息。Shell 和文件写入逐次确认，待处理请求只在实时快照中，5 分钟到期。读取免确认，获准命令有用户权限。直连 Responses 只调已声明工具。
+- **桌面**　`src-tauri/src/main.rs` 接原生拖放，避免 Linux WebKit 的空 `FileList`。路径只由桌面壳暂存；`POST /api/projects/{id}/drop` 仅接收本机最新批次的单次令牌，30 秒内有效。虚拟桌面中运行 Tauri（1440×910、820×590），混合投递的中文视频、图片、声音各入库一次，无效 TXT 单独报错。GTK/WebKit 中切换面板仍是同一播放器，25 fps 片段 `[20,45)` 回看停在第 44 帧。使用隔离的 GStreamer 插件与虚拟音频输出。
+- **导出**　`web/src/ExportMenu.tsx` 打开时检查目标版本的预览。Chromium 实测缺失预览时仅停用 MP4。Chromium 和 Linux Tauri（Xvfb，1280×800）均实际下载三种文件，MP4 与预览逐字节相同，SRT 和 FCPXML 1.10 中的中文字幕正确。Tauri 显示结果和可用的保存路径。复现 Wry 0.55.1 在 Linux 写入失败后误报后续下载失败，改为逐个监听 WebKit 下载结果。隔离目录中验证同名文件保留、只读报错及恢复权限后原窗口重试成功。
+- **浏览器与集成**　前端构建及 Node 测试 69 项通过。Chromium 使用合成片、缓存台词和本机模拟模型，覆盖草稿恢复、跨项目、回看、手剪、字幕与三种导出，审片另过 79 项。真实 Pi 1.12.0 接本机模拟模型，覆盖拒绝与批准、停止、过期、刷新、取帧和剪辑。Studio 用模拟本地转写进程检查缓存，字幕脚本检查 272 条字幕与 900 帧 NTSC。
+- **Rust 与 FilmCraft**　`cargo check --locked`、服务及桌面端构建通过。根仓库 `cargo test --locked --quiet --no-fail-fast -- --test-threads=1` 共 57 个测试目标，896 项通过、0 项失败、11 项忽略。并行测试曾遇到工作区锁冲突。`scripts/verify.py` 复测通过，含 FilmCraft 剪辑、离线手剪、混音、恢复干声、封面、导出、撤销、停止及重开。
+- **混音**　FFmpeg 9.1 在自动压低配乐时会间歇丢掉短音轨尾部。`src/audio/mix.rs` 统一压缩器两路输入的采样块大小，`scripts/verify.py` 同时检查音频流一致性和第二声提示音。片中与片尾分别从原声版和混音版试混，合计 160 次，两个位置各自的输出一致，均保留第二声。
+- **未验证**　真实中文素材、模型创作质量、真实本地语音识别、扬声器听感、macOS 桌面与 Final Cut Pro 导入重开。CuteCube 只核对本机 MCP 能力并用合成透明 MOV 验证叠画，未改其仓库或接入实际效果。

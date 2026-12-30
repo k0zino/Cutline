@@ -214,6 +214,7 @@ pub fn routes(app: Arc<App>, port: u16) -> Router {
         .route("/api/projects/{id}/internal/tool", post(internal_tool))
         .route("/api/projects/{id}/name", post(rename))
         .route("/api/projects/{id}/workspace", post(manage_workspace))
+        .route("/api/projects/{id}/drop", post(import_drop))
         .route("/api/projects/{id}/assets", post(import).layer(DefaultBodyLimit::max(MAX_UPLOAD + 64 * 1024)))
         .route("/api/projects/{id}/assets/{asset}/source", get(source))
         .route("/api/projects/{id}/assets/{asset}/poster", get(poster))
@@ -243,6 +244,7 @@ pub fn routes(app: Arc<App>, port: u16) -> Router {
         .route("/api/projects/{id}/protections/unlocks", post(protection_unlock))
         .route("/api/projects/{id}/protections/repair", post(protection_repair))
         .route("/api/projects/{id}/turns/{turn}/stop", post(stop))
+        .route("/api/projects/{id}/turns/{turn}/approval", post(answer_approval))
         .route("/api/projects/{id}/current", post(activate))
         .route("/api/projects/{id}/versions/{version}/preview", get(version_preview))
         .route("/api/projects/{id}/versions/{version}/video", get(movie))
@@ -1068,7 +1070,7 @@ async fn rename(State(app): State<Arc<App>>, Path(id): Path<Uuid>, Json(body): J
 }
 
 async fn project(State(app): State<Arc<App>>, Path(id): Path<Uuid>) -> ApiResult<Json<Project>> {
-    Ok(Json(workspace(&app, id).await?.snapshot().await))
+    Ok(Json(workspace(&app, id).await?.live_snapshot().await))
 }
 
 #[derive(Deserialize)]
@@ -1197,6 +1199,35 @@ async fn internal_tool(
             }
         }
     }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DropRequest {
+    token: Uuid,
+}
+
+#[derive(Serialize)]
+struct DropResult {
+    project: Project,
+    errors: Vec<String>,
+}
+
+async fn import_drop(
+    State(app): State<Arc<App>>, Path(id): Path<Uuid>, Json(request): Json<DropRequest>,
+) -> ApiResult<Json<DropResult>> {
+    let workspace = workspace(&app, id).await?;
+    let paths = app.store.take_desktop_drop(request.token)
+        .ok_or_else(|| ApiError::conflict("拖放已失效，请重新拖入素材"))?;
+    let _write = workspace.acquire().map_err(ApiError::conflict)?;
+    let mut errors = Vec::new();
+    for path in paths {
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if let Err(error) = agent::import_dropped_file(&app.engines, &workspace, path).await {
+            errors.push(format!("{name}: {error}"));
+        }
+    }
+    Ok(Json(DropResult { project: workspace.snapshot().await, errors }))
 }
 
 async fn import(State(app): State<Arc<App>>, Path(id): Path<Uuid>, mut multipart: Multipart) -> ApiResult<Json<Project>> {
@@ -1362,6 +1393,8 @@ async fn cover_file(
 struct Prompt {
     text: String,
     selection: Option<Selection>,
+    #[serde(default)]
+    additional_selections: Vec<Selection>,
     cover: Option<Design>,
     mix_draft: Option<project::MixDraft>,
 }
@@ -1427,9 +1460,9 @@ async fn prompt(State(app): State<Arc<App>>, Path(id): Path<Uuid>, Json(body): J
         provider.model.clone()
     };
     let project = workspace.snapshot().await;
-    if let Some(selection) = body.selection {
-        project.validate_selection(selection).map_err(ApiError::bad)?;
-    }
+    project
+        .validate_selections(body.selection, &body.additional_selections)
+        .map_err(ApiError::bad)?;
     if let Some(cover) = &body.cover {
         cover.validate().map_err(ApiError::bad)?;
     }
@@ -1439,6 +1472,7 @@ async fn prompt(State(app): State<Arc<App>>, Path(id): Path<Uuid>, Json(body): J
         draft.mix.validate(&project, video.rate, video.frames).map_err(ApiError::bad)?;
     }
     let mut turn = Turn::new(text.into(), body.selection, Some(model_name));
+    turn.additional_selections = body.additional_selections;
     turn.cover = body.cover;
     turn.mix_draft = body.mix_draft;
     let cancel = CancellationToken::new();
@@ -1867,6 +1901,25 @@ async fn protection_repair(
         .await
         .map_err(|error| ProtectionApiError::from_error(error, &workspace))?;
     Ok(Json(outcome))
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ApprovalAnswer {
+    id: Uuid,
+    allow: bool,
+}
+
+async fn answer_approval(
+    State(app): State<Arc<App>>,
+    Path((id, turn)): Path<(Uuid, Uuid)>,
+    Json(body): Json<ApprovalAnswer>,
+) -> ApiResult<StatusCode> {
+    if workspace(&app, id).await?.answer_approval(turn, body.id, body.allow).await {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::conflict("这项请求已处理或已失效"))
+    }
 }
 
 async fn stop(State(app): State<Arc<App>>, Path((id, turn)): Path<(Uuid, Uuid)>) -> ApiResult<StatusCode> {
@@ -2769,5 +2822,132 @@ fn sanitize_workspace_paths(value: &mut Value, workspace_dir: &std::path::Path) 
     let raw = workspace_dir.to_string_lossy();
     if !raw.is_empty() {
         walk(value, raw.as_ref());
+    }
+}
+
+#[cfg(test)]
+mod drop_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn desktop_drop_only_imports_native_files_and_consumes_the_batch_once() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = Store::open(&tmp.path().join("data")).unwrap();
+        let id = store.create("拖放".into()).await.unwrap().id;
+        let image = tmp.path().join("图 1.PNG");
+        image::RgbImage::new(16, 12).save(&image).unwrap();
+        let invalid = tmp.path().join("笔记.txt");
+        std::fs::write(&invalid, "private").unwrap();
+        let old = store.stage_desktop_drop(std::slice::from_ref(&image));
+        let token = store.stage_desktop_drop(&[invalid.clone(), image.clone()]);
+        let app = Arc::new(App {
+            store,
+            engines: Engines::from_env(),
+            health: EngineStatus { filmcraft: false, ffmpeg: false, ffprobe: false },
+            provider: RwLock::new(Provider::from_env().unwrap()),
+            pi: None,
+        });
+        let router = routes(app.clone(), 12345);
+        let send = |body: Value, origin: &str| {
+            let request = Request::post(format!("/api/projects/{id}/drop"))
+                .header(header::HOST, "127.0.0.1:12345")
+                .header(header::ORIGIN, origin)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-cutline-client", "local")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            router.clone().oneshot(request)
+        };
+        let local = "http://127.0.0.1:12345";
+        let claim = json!({ "token": token });
+        assert_eq!(send(claim.clone(), "https://example.com").await.unwrap().status(), StatusCode::FORBIDDEN);
+        assert_eq!(send(json!({"token":old}), local).await.unwrap().status(), StatusCode::CONFLICT);
+        assert_eq!(send(json!({"token":token,"path":image}), local).await.unwrap().status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let response = send(claim.clone(), local).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let result: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(result["project"]["artwork"][0]["name"], "图 1.PNG");
+        assert_eq!(result["errors"].as_array().unwrap().len(), 1);
+        assert!(result["errors"][0].as_str().unwrap().starts_with("笔记.txt:"));
+        assert_eq!(send(claim, local).await.unwrap().status(), StatusCode::CONFLICT);
+        let workspace = app.store.get(id).await.unwrap();
+        let writer = workspace.acquire().unwrap();
+        let busy = json!({"token":app.store.stage_desktop_drop(std::slice::from_ref(&image))});
+        assert_eq!(send(busy.clone(), local).await.unwrap().status(), StatusCode::CONFLICT);
+        drop(writer);
+        assert_eq!(send(busy, local).await.unwrap().status(), StatusCode::CONFLICT);
+        assert_eq!(workspace.snapshot().await.artwork.len(), 1);
+        assert_eq!(std::fs::read_to_string(invalid).unwrap(), "private");
+        assert!(image.exists());
+    }
+}
+
+#[cfg(test)]
+mod prompt_selection_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn prompt_accepts_legacy_and_multi_selection_wire_shapes() {
+        let (asset_id, revision_id) = (Uuid::new_v4(), Uuid::new_v4());
+        let first = Selection::Source { asset_id, start_frame: 0, end_frame: 10 };
+        let second = Selection::Timeline { revision_id, start_frame: 0, end_frame: 20, clip_id: None };
+        let legacy: Prompt = serde_json::from_value(json!({"text": "旧", "selection": first})).unwrap();
+        assert_eq!((legacy.selection, legacy.additional_selections), (Some(first), vec![]));
+        let plain: Prompt = serde_json::from_value(json!({"text": "无"})).unwrap();
+        assert!(plain.selection.is_none() && plain.additional_selections.is_empty());
+        let multi: Prompt = serde_json::from_value(json!({
+            "text": "多", "selection": first, "additional_selections": [second],
+            "cover": {"background": {"kind": "source", "id": asset_id, "frame": 0}, "ratio": "16:9", "title": "标题"},
+            "mix_draft": {"revision_id": revision_id, "mix": {}}
+        })).unwrap();
+        assert_eq!(multi.additional_selections, vec![second]);
+        assert!(multi.cover.is_some() && multi.mix_draft.is_some());
+        let missing: Prompt = serde_json::from_value(json!({"text": "缺", "additional_selections": [second]})).unwrap();
+        assert!(missing.selection.is_none() && missing.additional_selections == vec![second]);
+    }
+
+    #[tokio::test]
+    async fn prompt_rejects_bad_batches_before_starting_turn() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(&temp.path().join("data")).unwrap();
+        let project_id = store.create("api".into()).await.unwrap().id;
+        let workspace = store.get(project_id).await.unwrap();
+        let asset_id = Uuid::new_v4();
+        workspace.update(|project| {
+            project.assets.push(serde_json::from_value(json!({
+                "id": asset_id, "name": "a", "extension": "mp4", "width": 1280, "height": 720,
+                "frames": 200, "has_audio": true, "cuts": [], "samples": []
+            })).unwrap());
+            Ok(())
+        }).await.unwrap();
+        let mut provider = Provider::from_env().unwrap();
+        provider.configure("mock-model", None, "sk-test").unwrap();
+        let app = Arc::new(App {
+            store, engines: Engines::from_env(),
+            health: EngineStatus { filmcraft: false, ffmpeg: false, ffprobe: false },
+            provider: RwLock::new(provider), pi: None,
+        });
+        let baseline = std::fs::read(workspace.dir.join("project.json")).unwrap();
+        let source = |start_frame, end_frame| Selection::Source { asset_id, start_frame, end_frame };
+        let too_many: Vec<_> = (1..=crate::project::MAX_SELECTIONS as i64)
+            .map(|i| source(i * 10, i * 10 + 5)).collect();
+        let cases = vec![
+            (None, vec![source(0, 10)], "首个选区"),
+            (Some(source(0, 10)), vec![source(0, 10)], "重复"),
+            (Some(source(0, 10)), too_many, "最多"),
+            (Some(source(0, 10)), vec![source(10, 20), source(0, 999)], "有效"),
+        ];
+        for (selection, additional_selections, expected) in cases {
+            let result = prompt(State(app.clone()), Path(project_id), Json(Prompt {
+                text: "改".into(), selection, additional_selections, cover: None, mix_draft: None,
+            })).await;
+            let error = match result { Ok(_) => panic!("invalid batch must be rejected"), Err(error) => error };
+            assert_eq!(error.status, StatusCode::BAD_REQUEST);
+            assert!(error.message.contains(expected), "{expected}: {}", error.message);
+            assert!(workspace.snapshot().await.turns.is_empty(), "rejected batch must not begin a turn");
+            assert_eq!(std::fs::read(workspace.dir.join("project.json")).unwrap(), baseline);
+        }
     }
 }

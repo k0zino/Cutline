@@ -20,6 +20,7 @@ pub const MAX_SECONDS: i64 = 1800;
 pub const MAX_TRACKS: usize = 32;
 pub const MAX_OVERLAYS: usize = 128;
 pub const MAX_CAPTIONS: usize = 4096;
+pub const MAX_SELECTIONS: usize = 8;
 
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Asset {
@@ -321,7 +322,7 @@ impl Revision {
     }
 }
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
 pub enum Selection {
     Caption { revision_id: Uuid, start_frame: i64, end_frame: i64, caption_id: Uuid },
@@ -436,11 +437,22 @@ impl TurnUsage {
     }
 }
 
+/// Present only in live UI snapshots; never restore an approval from a project file.
+#[derive(Clone, Serialize)]
+pub struct ToolApproval {
+    pub id: Uuid,
+    pub tool: String,
+    pub input: String,
+    pub cwd: String,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Turn {
     pub id: Uuid,
     pub user: String,
     pub selection: Option<Selection>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub additional_selections: Vec<Selection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cover: Option<Design>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -450,6 +462,8 @@ pub struct Turn {
     pub reply: String,
     pub status: Status,
     pub steps: Vec<ToolStep>,
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub approval: Option<ToolApproval>,
     pub revision: Option<Uuid>,
     pub notice: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -459,9 +473,37 @@ pub struct Turn {
 impl Turn {
     pub fn new(user: String, selection: Option<Selection>, model: Option<String>) -> Self {
         Self {
-            id: Uuid::new_v4(), user, selection, cover: None, mix_draft: None, model, reply: String::new(),
-            status: Status::Running, steps: Vec::new(), revision: None, notice: None, usage: None,
+            id: Uuid::new_v4(), user, selection, additional_selections: Vec::new(),
+            cover: None, mix_draft: None, model, reply: String::new(),
+            status: Status::Running, steps: Vec::new(), approval: None, revision: None, notice: None, usage: None,
         }
+    }
+
+    /// All attached references in stable wire order: the legacy first `selection`
+    /// followed by `additional_selections`.
+    pub fn selections(&self) -> impl Iterator<Item = Selection> + '_ {
+        self.selection
+            .into_iter()
+            .chain(self.additional_selections.iter().copied())
+    }
+
+    // Historical references are fine for discussion. Before the turn's first
+    // edit, every version-specific reference must point at the current cut.
+    pub fn check_edit_references(&self, current: Option<Uuid>) -> anyhow::Result<()> {
+        if self.revision.is_none() {
+            for selection in self.selections() {
+                let revision_id = match selection {
+                    Selection::Source { .. } => continue,
+                    Selection::Timeline { revision_id, .. } | Selection::Caption { revision_id, .. }
+                    | Selection::Overlay { revision_id, .. } => revision_id,
+                };
+                anyhow::ensure!(
+                    Some(revision_id) == current,
+                    "这条消息引用了历史版本。请先将该版本设为当前版本，再发出修改要求"
+                );
+            }
+        }
+        Ok(())
     }
 
     pub fn finish(&mut self, status: Status, notice: Option<String>) {
@@ -771,6 +813,29 @@ impl Project {
                     );
                 }
             }
+        }
+        Ok(())
+    }
+
+    /// Validate a complete prompt selection batch before the turn is created.
+    /// The legacy `selection` is the first reference; `additional_selections`
+    /// cannot exist without it, the combined list is bounded, duplicates are
+    /// rejected, and every reference reuses the existing version safety checks.
+    pub fn validate_selections(
+        &self,
+        selection: Option<Selection>,
+        additional_selections: &[Selection],
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            selection.is_some() || additional_selections.is_empty(),
+            "提供附加选区时必须同时提供首个选区"
+        );
+        let total = usize::from(selection.is_some()) + additional_selections.len();
+        anyhow::ensure!(total <= MAX_SELECTIONS, "最多同时引用 {MAX_SELECTIONS} 个选区");
+        let mut seen = HashSet::with_capacity(total);
+        for item in selection.into_iter().chain(additional_selections.iter().copied()) {
+            anyhow::ensure!(seen.insert(item), "引用的选区不能重复");
+            self.validate_selection(item)?;
         }
         Ok(())
     }
@@ -1183,15 +1248,7 @@ pub fn plan(project: &Project, turn: &Turn, edit: Edit) -> anyhow::Result<Revisi
 pub(crate) fn plan_base(project: &Project, turn: &Turn, edit: Edit, pending_captions: bool) -> anyhow::Result<Revision> {
     let expected = project.resolve_expected_revision(edit.expected_revision.as_deref())?;
     anyhow::ensure!(expected == project.current, "版本已变化，请读取当前时间线后重试");
-    if turn.revision.is_none()
-        && let Some(Selection::Timeline { revision_id, .. } | Selection::Caption { revision_id, .. }
-            | Selection::Overlay { revision_id, .. }) = turn.selection
-    {
-        anyhow::ensure!(
-            Some(revision_id) == project.current,
-            "这条消息引用了历史版本。请先将该版本设为当前版本，再发出修改要求"
-        );
-    }
+    turn.check_edit_references(project.current)?;
     anyhow::ensure!(edit.operations.len() <= MAX_CLIPS, "每批最多 {MAX_CLIPS} 项视频操作");
     let rate = project.rate.context("请先导入视频素材")?;
     let prev_rev = project.current();
@@ -2434,5 +2491,112 @@ mod tests {
             SpanMap { b_start: 0, b_end: 100, a_start: 0, a_end: 50 },
         ];
         assert_eq!(project_interval(80, 90, &mixed, 50, true), Some((40, 45, 0)));
+    }
+
+    use crate::project::selection_fixture::fixture;
+    use serde_json::json;
+
+    #[test]
+    fn turn_selection_wire_compat_and_additional_omission() {
+        let f = fixture();
+        let mut turn: Turn = serde_json::from_value(json!({
+            "id": Uuid::new_v4(), "user": "旧", "selection": {
+                "asset_id": f.asset_id, "start_frame": 1, "end_frame": 5
+            }, "model": "mock", "reply": "", "status": "done", "steps": [],
+            "revision": null, "notice": null
+        })).unwrap();
+        let wire = serde_json::to_value(&turn).unwrap();
+        assert!(turn.additional_selections.is_empty() && wire.get("additional_selections").is_none());
+        let extra = Selection::Source { asset_id: f.asset_id, start_frame: 10, end_frame: 20 };
+        turn.additional_selections = vec![extra];
+        let restored: Turn = serde_json::from_value(serde_json::to_value(&turn).unwrap()).unwrap();
+        assert_eq!(restored.selections().collect::<Vec<_>>(), turn.selections().collect::<Vec<_>>());
+        let empty = serde_json::to_value(Turn::new("新".into(), None, None)).unwrap();
+        assert!(empty["selection"].is_null() && empty.get("additional_selections").is_none());
+    }
+
+    #[test]
+    fn validate_selections_batch_rules_and_history_discussion() {
+        let f = fixture();
+        let p = &f.project;
+        let source = |start_frame, end_frame| Selection::Source { asset_id: f.asset_id, start_frame, end_frame };
+        let timeline = |revision_id, clip_id| Selection::Timeline {
+            revision_id, start_frame: 0, end_frame: 50, clip_id: Some(clip_id),
+        };
+        let old = timeline(f.old_id, f.old_clip);
+        let current = timeline(f.current_id, f.current_clip);
+        let caption = Selection::Caption { revision_id: f.current_id, start_frame: 20, end_frame: 40, caption_id: f.caption_id };
+        let overlay = Selection::Overlay { revision_id: f.current_id, start_frame: 10, end_frame: 30, overlay_id: f.overlay_id };
+        assert!(p.validate_selections(None, &[]).is_ok());
+        assert!(p.validate_selections(Some(source(0, 10)), &[old, current, caption, overlay]).is_ok());
+        assert!(p.validate_selections(None, &[source(0, 10)]).unwrap_err().to_string().contains("首个选区"));
+        assert!(p.validate_selections(Some(source(0, 10)), &[current, source(0, 10)]).unwrap_err().to_string().contains("重复"));
+        let eight: Vec<_> = (0..8i64).map(|i| source(i * 10, i * 10 + 5)).collect();
+        assert!(p.validate_selections(Some(eight[0]), &eight[1..]).is_ok());
+        let nine: Vec<_> = (0..9i64).map(|i| source(i * 10, i * 10 + 5)).collect();
+        assert!(p.validate_selections(Some(nine[0]), &nine[1..]).unwrap_err().to_string().contains("最多"));
+        assert!(p.validate_selections(Some(source(0, 10)), &[source(10, 20), source(0, 999)]).is_err());
+        let changed = Selection::Caption { revision_id: f.current_id, start_frame: 21, end_frame: 40, caption_id: f.caption_id };
+        assert!(p.validate_selections(Some(caption), &[changed]).unwrap_err().to_string().contains("字幕"));
+    }
+
+    #[test]
+    fn plan_rejects_any_historical_selection_when_modifying() {
+        let mut f = fixture();
+        f.project.rate = None; // If the history guard is skipped, the missing-rate error surfaces instead.
+        let source = Selection::Source { asset_id: f.asset_id, start_frame: 0, end_frame: 10 };
+        let timeline = |revision_id, clip_id| Selection::Timeline {
+            revision_id, start_frame: 0, end_frame: 50, clip_id: Some(clip_id),
+        };
+        let current = timeline(f.current_id, f.current_clip);
+        let old = timeline(f.old_id, f.old_clip);
+        let edit = || Edit {
+            expected_revision: Some(f.current_id.to_string()), operations: vec![], mix: None, cue_ops: vec![],
+            source_gain_db: None, duck_music: None, canvas: None, overlays: None, overlay_ops: vec![],
+            captions: None, caption_ops: vec![],
+        };
+        for (first, extra) in [(current, old), (old, current), (source, old)] {
+            let mut turn = Turn::new("改".into(), Some(first), None);
+            turn.additional_selections = vec![extra];
+            let error = match plan(&f.project, &turn, edit()) {
+                Ok(_) => panic!("historical selection must reject modification"),
+                Err(error) => error.to_string(),
+            };
+            assert!(error.contains("历史版本"), "{error}");
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod selection_fixture {
+    use super::Project;
+    use uuid::Uuid;
+
+    pub(crate) struct Fixture {
+        pub project: Project, pub asset_id: Uuid, pub current_id: Uuid, pub old_id: Uuid,
+        pub current_clip: Uuid, pub old_clip: Uuid, pub caption_id: Uuid, pub overlay_id: Uuid,
+    }
+
+    pub(crate) fn fixture() -> Fixture {
+        let (asset_id, current_id, old_id, current_clip, old_clip, caption_id, overlay_id) =
+            (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(),
+             Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let project: Project = serde_json::from_value(serde_json::json!({
+            "id": Uuid::new_v4(), "name": "selections", "created_at": 0, "rate": {"num": 25, "den": 1},
+            "assets": [{"id": asset_id, "name": "a", "extension": "mp4", "width": 1280, "height": 720,
+                "frames": 200, "has_audio": true, "cuts": [], "samples": []}],
+            "revisions": [
+                {"id": old_id, "number": 1, "parent": null, "actor": "test", "turn_id": Uuid::new_v4(),
+                 "clips": [{"id": old_clip, "asset_id": asset_id, "in_frame": 0, "out_frame": 100, "start_frame": 0}],
+                 "rate": {"num": 25, "den": 1}, "width": 1280, "height": 720, "frames": 100, "focus_frame": 0},
+                {"id": current_id, "number": 2, "parent": old_id, "actor": "test", "turn_id": Uuid::new_v4(),
+                 "clips": [{"id": current_clip, "asset_id": asset_id, "in_frame": 0, "out_frame": 200, "start_frame": 0}],
+                 "rate": {"num": 25, "den": 1}, "width": 1280, "height": 720, "frames": 200, "focus_frame": 0,
+                 "overlays": [{"id": overlay_id, "source": {"kind": "asset", "id": asset_id}, "start_frame": 10, "end_frame": 30}],
+                 "captions": [{"id": caption_id, "start_frame": 20, "end_frame": 40, "text": "字"}]}
+            ],
+            "current": current_id, "turns": []
+        })).expect("selection fixture");
+        Fixture { project, asset_id, current_id, old_id, current_clip, old_clip, caption_id, overlay_id }
     }
 }

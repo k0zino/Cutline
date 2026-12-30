@@ -6,11 +6,10 @@
   CJK/English captions with keyword highlights, audio mix, automatic cut-boundary proof strip
 - Direct manual NLE ops: split, move, set_clip, canvas switch to 16:9
 - FCPXML 1.10 export
-- Speech-to-text transcription + caching (via local mock OpenAI /v1/audio/transcriptions endpoint)
+- Speech-to-text transcription + caching (via a local faster-whisper process fixture)
 """
 
 import base64
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -18,7 +17,6 @@ import re
 import stat
 import subprocess
 import tempfile
-import threading
 import time
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
@@ -30,36 +28,21 @@ FFMPEG = os.environ.get("FFMPEG", "ffmpeg")
 FFPROBE = os.environ.get("FFPROBE", "ffprobe")
 
 
-class MockASR(BaseHTTPRequestHandler):
-    calls = 0
-
-    def log_message(self, *_args):
-        pass
-
-    def do_POST(self):
-        length = int(self.headers.get("Content-Length", "0"))
-        body = self.rfile.read(length)
-        if self.path == "/v1/audio/transcriptions":
-            MockASR.calls += 1
-            assert b'name="file"' in body and b'name="model"' in body
-            payload = {
-                "language": "zh",
-                "duration": 3.0,
-                "segments": [
-                    {"id": 0, "start": 0.2, "end": 1.4, "text": "大家好，欢迎来到 Cutline 剪辑工作室"},
-                    {"id": 1, "start": 1.5, "end": 2.8, "text": "现在演示多轨字幕和画中画"},
-                ],
-                "words": [
-                    {"word": "Cutline", "start": 0.6, "end": 1.0},
-                    {"word": "字幕", "start": 1.9, "end": 2.3},
-                ],
-            }
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.end_headers()
-            self.wfile.write(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
-            return
-        self.send_error(404)
+MOCK_WHISPER = r'''#!/usr/bin/env python3
+import json, os, sys
+if len(sys.argv) <= 3:
+    print("9.9.9")
+    sys.exit()
+assert sys.argv[-1] == "1" and os.path.isfile(sys.argv[-4])
+with open(os.environ["STUDIO_ASR_CALLS"], "a") as calls:
+    calls.write("transcribe\n")
+print(json.dumps({"language": "zh", "segments": [
+    {"start": 0.2, "end": 1.4, "text": "大家好，欢迎来到 Cutline 剪辑工作室",
+     "words": [{"word": "Cutline", "start": 0.6, "end": 1.0}]},
+    {"start": 1.5, "end": 2.8, "text": "现在演示多轨字幕和画中画",
+     "words": [{"word": "字幕", "start": 1.9, "end": 2.3}]},
+]}))
+'''
 
 
 MOCK_STUDIO_PI = r'''#!/usr/bin/env python3
@@ -194,7 +177,7 @@ def run_prompt(_message):
     segs = tr_data["transcript"]["segments"]
     assert len(segs) == 2 and "Cutline" in segs[0]["text"], tr_data
 
-    compact_tr = call_cutline("transcribe_audio", {"compact": True, "id": "a1"})
+    compact_tr = call_cutline("transcribe_audio", {"compact": True, "id": "a1", "language": "zh"})
     assert compact_tr["ok"], compact_tr
     compact_tr_text = compact_tr["content"][0]["text"]
     assert "#1 [f" in compact_tr_text and "#2 [f" in compact_tr_text, compact_tr_text
@@ -300,6 +283,7 @@ for raw_line in sys.stdin.buffer:
     cmd = json.loads(line.decode("utf-8"))
     cid, ctype = cmd.get("id"), cmd.get("type")
     if ctype == "get_state":
+        emit({"type": "extension_ui_request", "method": "setStatus", "statusKey": "cutline:approval", "statusText": "ready-v1"})
         emit({
             "id": cid, "type": "response", "command": "get_state", "success": True,
             "data": {"model": {"id": "studio-mock", "name": "Studio Mock", "provider": "mock", "reasoning": False, "input": ["text", "image"]}, "thinkingLevel": "off", "isStreaming": False},
@@ -308,7 +292,8 @@ for raw_line in sys.stdin.buffer:
         emit({"id": cid, "type": "response", "command": "get_available_models", "success": True, "data": {"models": []}})
     elif ctype == "prompt":
         emit({"id": cid, "type": "response", "command": "prompt", "success": True, "data": {"disposition": "started"}})
-        threading.Thread(target=run_prompt, args=(cmd["message"],), daemon=True).start()
+        # Let fixture failures exit the RPC process instead of timing out in wait_turn.
+        run_prompt(cmd["message"])
     elif ctype in ("abort", "clear_queue"):
         emit({"id": cid, "type": "response", "command": ctype, "success": True})
 '''
@@ -395,23 +380,29 @@ def main():
             "-frames:v", "1", str(badge_png),
         ], check=True)
 
-        with ThreadingHTTPServer(("127.0.0.1", 0), MockASR) as asr_srv:
-            threading.Thread(target=asr_srv.serve_forever, daemon=True).start()
-            # Provide an empty PATH override or nonexistent whisper so ASR falls back cleanly to our mock cloud endpoint,
-            # while still keeping ffmpeg/ffprobe via explicit env vars.
-            env = {
-                **os.environ,
-                "CUTLINE_DATA": str(db),
-                "CUTLINE_PORT": "0",
-                "FILMCRAFT_CLI": "",
-                "CUTLINE_RUNTIME": "pi",
-                "CUTLINE_PI": str(mock_pi),
-                "FFMPEG": FFMPEG,
-                "FFPROBE": FFPROBE,
-                "CUTLINE_RESPONSES_URL": f"http://127.0.0.1:{asr_srv.server_port}/v1/responses",
-                "OPENAI_API_KEY": "studio-test-key",
-            }
-            server = subprocess.Popen([str(BINARY)], env=env, stdout=subprocess.PIPE, text=True, cwd=ROOT)
+        whisper = work / "whisper.py"
+        whisper.write_text(MOCK_WHISPER)
+        whisper.chmod(whisper.stat().st_mode | stat.S_IEXEC)
+        model = work / "model.bin"
+        model.write_bytes(b"local model fixture")
+        calls = work / "transcriptions.log"
+        env = {
+            **os.environ,
+            "CUTLINE_DATA": str(db),
+            "CUTLINE_PORT": "0",
+            "FILMCRAFT_CLI": "",
+            "CUTLINE_RUNTIME": "pi",
+            "CUTLINE_PI": str(mock_pi),
+            "FFMPEG": FFMPEG,
+            "FFPROBE": FFPROBE,
+            "CUTLINE_PYTHON": str(whisper),
+            "CUTLINE_WHISPER_MODEL": str(model),
+            "CUTLINE_WHISPER_MODEL_VERSION": "studio-v1",
+            "STUDIO_ASR_CALLS": str(calls),
+            "CUTLINE_RESPONSES_URL": "",
+            "OPENAI_API_KEY": "",
+        }
+        with subprocess.Popen([str(BINARY)], env=env, stdout=subprocess.PIPE, text=True, cwd=ROOT) as server:
             try:
                 line = server.stdout.readline()
                 assert re.fullmatch(r"Cutline: http://127\.0\.0\.1:\d+\n", line), repr(line)
@@ -447,6 +438,7 @@ def main():
                 # Verify transcript was cached by the tool call and GET /transcript returns it without re-calling ASR
                 cached_after, _ = req(origin, f"{purl}/assets/{a1['id']}/transcript")
                 assert cached_after and len(cached_after["segments"]) == 2, cached_after
+                assert calls.read_text().splitlines() == ["transcribe"], "expected one local ASR invocation"
 
                 # Probe actual rendered preview.mp4 with ffprobe
                 mp4_path = db / "projects" / proj["id"] / "revisions" / v1["id"] / "preview.mp4"
@@ -570,9 +562,6 @@ def main():
                 if server.poll() is None:
                     server.terminate()
                     server.wait(timeout=10)
-                if server.stdout:
-                    server.stdout.close()
-                asr_srv.shutdown()
 
 
 if __name__ == "__main__":

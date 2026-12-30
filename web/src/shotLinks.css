@@ -1,0 +1,92 @@
+/* Turn reference lists */
+.turn-references {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  max-width: 100%;
+  min-width: 0;
+}
+.user-message .turn-references { margin-bottom: 4px; }
+.manual-title .turn-references { margin-left: 2px; margin-bottom: 0; min-width: 0; }
+.turn-references .turn-reference {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: fit-content;
+  max-width: 100%;
+  min-width: 0;
+}
+.user-message .turn-references .turn-reference { margin-bottom: 0; }
+.manual-title .turn-references .turn-reference { padding: 3px 0; }
+.turn-reference .icon-range { flex: none; }
+.reference-number {
+  flex: none;
+  display: inline-grid;
+  place-items: center;
+  min-width: 16px;
+  height: 16px;
+  padding-inline: 4px;
+  border-radius: 999px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  line-height: 1;
+}
+.reference-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Resolved shot links in assistant markdown */
+.reply .shot-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+  min-width: 0;
+  min-height: 24px;
+  margin: 0 1px;
+  padding: 1px 8px 1px 6px;
+  border: 1px solid color-mix(in srgb, var(--accent) 22%, transparent);
+  border-radius: 7px;
+  background: var(--accent-soft);
+  color: var(--text);
+  font: inherit;
+  font-size: .88em;
+  font-weight: 500;
+  line-height: 1.5;
+  text-align: left;
+  vertical-align: baseline;
+  cursor: pointer;
+}
+.reply .shot-link:hover {
+  border-color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 16%, transparent);
+}
+.reply .shot-link:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 1px;
+}
+.shot-link .icon-play {
+  flex: none;
+  color: var(--accent);
+}
+.shot-link-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.shot-link-time {
+  flex: none;
+  color: var(--muted);
+  font-size: .88em;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+.reply .reply-link-text { color: inherit; }

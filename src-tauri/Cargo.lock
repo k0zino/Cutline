@@ -601,9 +601,11 @@ name = "cutline-desktop"
 version = "0.1.0"
 dependencies = [
  "cutline",
+ "serde_json",
  "tauri",
  "tauri-build",
  "tokio",
+ "webkit2gtk",
 ]
 
 [[package]]

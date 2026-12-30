@@ -6,6 +6,7 @@ import {
   createPreviewStore,
   describePreviewEntry,
   parsePreviewStatus,
+  playbackFailure,
   previewMediaPath,
   previewPollInterval,
   previewReducer,
@@ -818,12 +819,21 @@ test("load errors are retryable and sanitized; polling stops on errors", () => {
   assert.equal(shouldPollEntry(store.entries.v1), false);
 });
 
-test("video load failure marks Playable as missing and retries with a fresh token", () => {
+test("playback hints distinguish Linux WebKit decoder errors and interrupted transfers", () => {
+  const webkit = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/605.1.15 Safari/605.1.15";
+  assert.match(playbackFailure(4, webkit), /GStreamer/);
+  assert.match(playbackFailure(3, webkit), /libav/);
+  assert.match(playbackFailure(2, webkit), /连接中断/);
+  assert.doesNotMatch(playbackFailure(4, webkit + " Chrome/140"), /GStreamer/);
+  assert.doesNotMatch(playbackFailure(4, "Macintosh AppleWebKit"), /GStreamer/);
+});
+
+test("video load failure offers a retry without assuming a missing file", () => {
   let store = readyStore("v1", { state: "playable" });
   store = apply(store, { type: "video_error", key: "v1", token: 0, message: "404" });
   let view = previewView(store, "v1");
   assert.equal(view.kind, "video_error");
-  assert.equal(view.label, "视频缺失");
+  assert.equal(view.label, "播放失败");
   assert.equal(view.showPlayer, false);
   assert.equal(view.canRetry, true);
   assert.equal(view.errorCode, "video_load_failed");

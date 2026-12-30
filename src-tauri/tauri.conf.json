@@ -24,6 +24,16 @@
       "icons/icon.ico"
     ],
     "category": "Video",
+    "linux": {
+      "deb": {
+        "recommends": [
+          "ffmpeg",
+          "gstreamer1.0-plugins-good",
+          "gstreamer1.0-plugins-bad",
+          "gstreamer1.0-libav"
+        ]
+      }
+    },
     "shortDescription": "A conversation-first local video editing agent harness",
     "longDescription": "Cutline combines an embedded Pi coding agent with a frame-accurate video timeline, FilmCraft rendering, lossless audio remixing, and CJK cover typography."
   }

@@ -2,6 +2,7 @@
 """End-to-end verification for Cutline's embedded Pi RPC runtime, extension bridge, import_media, and SSE."""
 
 import base64
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
@@ -30,6 +31,7 @@ MOCK_PI_SCRIPT = r'''#!/usr/bin/env python3
 import base64
 import json
 import os
+import queue
 import subprocess
 import sys
 import threading
@@ -42,6 +44,7 @@ state = {
     "thinking": "high",
 }
 abort_event = threading.Event()
+decisions = queue.Queue()
 lock = threading.Lock()
 
 
@@ -49,6 +52,14 @@ def emit(obj):
     with lock:
         sys.stdout.write(json.dumps(obj, ensure_ascii=False) + "\n")
         sys.stdout.flush()
+
+
+def confirm(call_id, args):
+    emit({"type": "extension_ui_request", "id": "ui-" + call_id, "method": "confirm",
+          "title": "cutline:approve:" + call_id, "message": json.dumps(args)})
+    reply = decisions.get(timeout=10)
+    assert reply["id"] == "ui-" + call_id, reply
+    return reply.get("confirmed") is True
 
 
 def call_cutline(tool, arguments):
@@ -161,9 +172,38 @@ def run_prompt(message):
         emit({"type": "agent_settled", "aborted": False})
         return
 
+    if "DENY_WRITE" in message:
+        args = {"path": "denied.txt", "content": "only after approval"}
+        emit({"type": "tool_execution_start", "toolCallId": "file", "toolName": "write", "args": args})
+        allowed = confirm("file", args)
+        if allowed:
+            with open(args["path"], "w") as file:
+                file.write(args["content"])
+        emit({"type": "tool_execution_end", "toolCallId": "file", "toolName": "write",
+              "isError": not allowed, "result": {"content": []}})
+        emit({"type": "agent_settled", "aborted": False})
+        return
+
+    if "EXIT_WHILE_PENDING" in message:
+        args = {"command": "echo disconnected"}
+        emit({"type": "tool_execution_start", "toolCallId": "end", "toolName": "powershell", "args": args})
+        emit({"type": "extension_ui_request", "id": "ui-end", "method": "confirm",
+              "title": "cutline:approve:end", "message": json.dumps(args)})
+        # Disconnect only after Cutline has actually published the pending request.
+        events = f"{os.environ['CUTLINE_URL']}/api/projects/{os.environ['CUTLINE_PROJECT_ID']}/events"
+        with urlopen(events, timeout=5) as stream:
+            for line in stream:
+                if line.startswith(b"data: "):
+                    approval = json.loads(line[6:])["turns"][-1].get("approval")
+                    if approval:
+                        with open("disconnected.json", "w") as file:
+                            json.dump(approval, file)
+                        os._exit(1)
+
     if "WAIT_FOR_ABORT" in message:
         call_id = "call_wait"
         emit({"type": "tool_execution_start", "toolCallId": call_id, "toolName": "bash", "args": {"command": "sleep 30"}})
+        assert not confirm(call_id, {"command": "sleep 30"})
         for _ in range(100):
             if abort_event.is_set():
                 emit({
@@ -205,6 +245,7 @@ def run_prompt(message):
     ffmpeg = os.environ.get("FFMPEG", "ffmpeg")
     cmd = f"{ffmpeg} -v error -y -f lavfi -i sine=frequency=520:sample_rate=48000:duration=0.6 generated.wav"
     emit({"type": "tool_execution_start", "toolCallId": "c2", "toolName": "bash", "args": {"command": cmd}})
+    assert confirm("c2", {"command": cmd})
     emit({
         "type": "tool_execution_update",
         "toolCallId": "c2",
@@ -318,6 +359,8 @@ for raw_line in sys.stdin.buffer:
     cid = cmd.get("id")
     ctype = cmd.get("type")
     if ctype == "get_state":
+        if not os.environ.get("MOCK_MISSING_GUARD"):
+            emit({"type": "extension_ui_request", "method": "setStatus", "statusKey": "cutline:approval", "statusText": "ready-v1"})
         emit({
             "id": cid,
             "type": "response",
@@ -350,17 +393,20 @@ for raw_line in sys.stdin.buffer:
         state["thinking"] = cmd["level"]
         emit({"id": cid, "type": "response", "command": "set_thinking_level", "success": True})
     elif ctype == "prompt":
+        assert not os.environ.get("MOCK_MISSING_GUARD"), "prompt sent without a guard"
         emit({"id": cid, "type": "response", "command": "prompt", "success": True, "data": {"disposition": "started"}})
         threading.Thread(target=run_prompt, args=(cmd["message"],), daemon=True).start()
+    elif ctype == "extension_ui_response":
+        decisions.put(cmd)
     elif ctype in ("abort", "clear_queue"):
         abort_event.set()
         emit({"id": cid, "type": "response", "command": ctype, "success": True})
 '''
 
 
-def start_server(env_extra):
+def start_server(env_extra, *, isolated=False):
     env = {
-        **os.environ,
+        **({"PATH": os.environ["PATH"]} if isolated else os.environ),
         "CUTLINE_PORT": "0",
         "FILMCRAFT_CLI": "",
         "CUTLINE_RESPONSES_URL": "",
@@ -407,6 +453,19 @@ def wait_turn(origin, proj_url, timeout=60):
             return state
         time.sleep(0.1)
     raise AssertionError("timed out waiting for Pi turn")
+
+
+def wait_approval(origin, purl, tool):
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        turn = req(origin, purl)[0]["turns"][-1]
+        assert turn["status"] == "running", turn
+        if "approval" in turn:
+            approval = turn["approval"]
+            assert approval["tool"] == tool, approval
+            return f"{purl}/turns/{turn['id']}/approval", approval
+        time.sleep(0.05)
+    raise AssertionError(f"no approval for {tool}")
 
 
 def test_mock_pi_e2e():
@@ -506,6 +565,8 @@ def test_mock_pi_e2e():
 
             # Subscribe to SSE stream in background
             sse_snapshots = []
+            sse_ready = threading.Event()
+            sse_approval = threading.Event()
             sse_stop = threading.Event()
 
             def read_sse():
@@ -517,6 +578,9 @@ def test_mock_pi_e2e():
                             if raw.startswith(b"data: "):
                                 snap = json.loads(raw[6:].decode("utf-8"))
                                 sse_snapshots.append(snap)
+                                sse_ready.set()
+                                if snap["turns"] and "approval" in snap["turns"][-1]:
+                                    sse_approval.set()
                                 if snap["turns"] and snap["turns"][-1]["status"] == "done":
                                     break
                 except Exception:
@@ -524,10 +588,21 @@ def test_mock_pi_e2e():
 
             sse_thread = threading.Thread(target=read_sse, daemon=True)
             sse_thread.start()
-            time.sleep(0.15)
+            assert sse_ready.wait(5), "SSE subscription failed"
 
-            # Trigger Pi turn: inspect -> bash -> import_media -> look_at_frames -> apply_edit -> stream reply
+            # Trigger Pi turn: inspect -> bash -> import_media -> view_frames -> apply_edit -> stream reply
             req(origin, f"{purl}/turns", {"text": "用 bash 生成一段提示音并剪出 2 秒成片"}, expected=202)
+            answer_url, approval = wait_approval(origin, purl, "bash")
+            assert sse_approval.wait(5) and sse_snapshots[-1]["turns"][-1]["approval"] == approval
+            assert "generated.wav" in json.loads(approval["input"])["command"]
+            cwd = db / "projects" / proj["id"] / "work"
+            assert Path(approval["cwd"]) == cwd.resolve() and not (cwd / "generated.wav").exists()
+            assert approval["id"] not in (cwd.parent / "project.json").read_text()
+            answer = {"id": approval["id"], "allow": True}
+            req(origin, answer_url, {**answer, "id": str(uuid.uuid4())}, expected=409)
+            req(origin, answer_url, answer, expected=403, headers={"Origin": "https://example.test"})
+            req(origin, answer_url, answer, expected=204)
+            req(origin, answer_url, answer, expected=409)
             done = wait_turn(origin, purl)
             sse_thread.join(timeout=3)
             sse_stop.set()
@@ -546,6 +621,7 @@ def test_mock_pi_e2e():
             assert done["revisions"][0]["mix"]["cues"][0]["sound_id"] == done["sounds"][0]["id"]
             assert len(sse_snapshots) >= 2, f"expected SSE streaming updates, got {len(sse_snapshots)}"
             assert sse_snapshots[-1]["turns"][-1]["status"] == "done"
+            assert "approval" not in sse_snapshots[-1]["turns"][-1]
 
             # Verify follow-up turn sends incremental fingerprint notice instead of full project JSON dump
             req(origin, f"{purl}/turns", {"text": "CHECK_INCREMENTAL_DELTA"}, expected=202)
@@ -574,12 +650,31 @@ def test_mock_pi_e2e():
             req(origin, f"{purl}/internal/tool", {"tool": "inspect_project", "arguments": {}},
                 expected=403, headers={"X-Cutline-Internal-Token": "invalid"})
 
-            # Verify abort flow
+            # A previous decision does not carry over to a new request.
+            req(origin, f"{purl}/turns", {"text": "DENY_WRITE"}, expected=202)
+            deny_url, denied = wait_approval(origin, purl, "write")
+            req(origin, deny_url, answer, expected=409)
+            req(origin, answer_url, {"id": denied["id"], "allow": True}, expected=409)
+            req(origin, deny_url, {"id": denied["id"], "allow": False}, expected=204)
+            rejected = wait_turn(origin, purl)["turns"][-1]
+            assert rejected["steps"][-1]["status"] == "failed" and "approval" not in rejected
+            assert not (cwd / "denied.txt").exists()
+
+            # Stopping a prompt with a pending command must unblock and deny it.
             running, _ = req(origin, f"{purl}/turns", {"text": "WAIT_FOR_ABORT"}, expected=202)
-            time.sleep(0.3)
+            stop_url, pending = wait_approval(origin, purl, "bash")
             req(origin, f"{purl}/turns/{running['turns'][-1]['id']}/stop", {}, expected=202)
             stopped = wait_turn(origin, purl)
             assert stopped["turns"][-1]["status"] == "stopped", stopped["turns"][-1]
+            req(origin, stop_url, {"id": pending["id"], "allow": True}, expected=409)
+            assert "approval" not in stopped["turns"][-1]
+
+            req(origin, f"{purl}/turns", {"text": "EXIT_WHILE_PENDING"}, expected=202)
+            lost = wait_turn(origin, purl, timeout=12)["turns"][-1]
+            assert lost["status"] == "failed" and "approval" not in lost, lost
+            disconnected = json.loads((cwd / "disconnected.json").read_text())
+            assert disconnected["tool"] == "powershell"
+            req(origin, f"{purl}/turns/{lost['id']}/approval", {"id": disconnected["id"], "allow": True}, expected=409)
         finally:
             stop_server(server)
 
@@ -591,25 +686,76 @@ def test_mock_pi_e2e():
             "CUTLINE_DATA": str(db),
             "CUTLINE_RUNTIME": "pi",
             "CUTLINE_PI": str(mock_pi),
+            "MOCK_MISSING_GUARD": "1",
         })
         try:
             listed, _ = req(origin2, "/api/projects")
             assert len(listed) == 1 and listed[0]["name"] == "Pi 混合验收", listed
+            req(origin2, f"{purl}/turns", {"text": "缺少扩展时停止"}, expected=202)
+            failure = wait_turn(origin2, purl)["turns"][-1]
+            assert failure["status"] == "failed" and "操作确认" in failure["notice"], failure
         finally:
             stop_server(server2)
 
 
-def test_real_pi_boot():
-    pi_bin = shutil.which("pi") or str(Path.home() / ".pi/agent/bin/pi")
+class LocalPiProvider(BaseHTTPRequestHandler):
+    """A deterministic, loopback-only tool call for the actual Pi extension."""
+
+    def log_message(self, *_args):
+        pass
+
+    def do_POST(self):
+        payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        if self.path != "/v1/chat/completions" or payload["model"] != "cutline-fixture":
+            self.send_error(400)
+            return
+        self.server.requests.append(payload)
+        call = payload["messages"][-1]["role"] == "user"
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.end_headers()
+
+        def emit(delta, finish=None):
+            chunk = {"id": "fixture", "object": "chat.completion.chunk", "created": int(time.time()),
+                     "model": payload["model"], "choices": [{"index": 0, "delta": delta, "finish_reason": finish}]}
+            self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
+
+        emit({"role": "assistant", "content": "请求写入。" if call else "已结束。"})
+        if call:
+            args = {"path": "fixture.txt", "content": "approved once"}
+            emit({"tool_calls": [{"index": 0, "type": "function", "id": f"call_{len(self.server.requests)}",
+                                  "function": {"name": "write", "arguments": json.dumps(args)}}]})
+        emit({}, "tool_calls" if call else "stop")
+        self.wfile.write(b"data: [DONE]\n\n")
+
+
+def test_real_pi():
+    pi_bin = os.environ.get("CUTLINE_PI") or shutil.which("pi") or str(Path.home() / ".pi/agent/bin/pi")
     if not Path(pi_bin).is_file():
         print("Real Pi service/model turn NOT TESTED: pi binary not found; mock Pi results are separate.")
         return False
-    with tempfile.TemporaryDirectory(prefix="cutline-real-pi-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="cutline-real-pi-") as tmp, \
+            ThreadingHTTPServer(("127.0.0.1", 0), LocalPiProvider) as fixture:
         db = Path(tmp) / "data"
+        agent = Path(tmp) / "agent"
+        agent.mkdir()
+        (agent / "models.json").write_text(json.dumps({"providers": {"fixture": {
+            "baseUrl": f"http://127.0.0.1:{fixture.server_port}/v1", "api": "openai-completions",
+            "apiKey": "fixture-key", "models": [{"id": "cutline-fixture", "input": ["text", "image"]}],
+        }}}))
+        (agent / "settings.json").write_text(json.dumps({
+            "defaultProvider": "fixture", "defaultModel": "cutline-fixture", "defaultThinkingLevel": "off",
+            "defaultProjectTrust": "no", "retry": {"enabled": False},
+        }))
+        fixture.requests = []
         server, origin = start_server({
+            "HOME": tmp, "TMPDIR": tmp, "PI_CODING_AGENT_DIR": str(agent), "PI_OFFLINE": "1",
+            "CUTLINE_MODEL": "fixture/cutline-fixture",
             "CUTLINE_DATA": str(db),
             "CUTLINE_RUNTIME": "pi",
-        })
+            "CUTLINE_PI": str(Path(pi_bin).absolute()),
+        }, isolated=True)
+        threading.Thread(target=fixture.serve_forever, daemon=True).start()
         try:
             status, _ = req(origin, "/api/status")
             assert status["runtime"] == "pi", status
@@ -620,17 +766,35 @@ def test_real_pi_boot():
             skill = db / ".runtime/skills/cutline-editing/SKILL.md"
             assert ext.is_file() and prompt.is_file() and skill.is_file()
             assert ext.read_text().count("pi.registerTool({") == 4
-            print("Real Pi boot probe passed: binary/models discovery and four-tool extension materialization only; no authorized model turn was executed.")
+            project, _ = req(origin, "/api/projects", {"name": "本机确认测试"}, 201)
+            purl = f"/api/projects/{project['id']}"
+            output = db / "projects" / project["id"] / "work" / "fixture.txt"
+            for allow in (False, True):
+                req(origin, f"{purl}/turns", {"text": "写入测试文件"}, 202)
+                url, approval = wait_approval(origin, purl, "write")
+                assert json.loads(approval["input"]) == {"path": "fixture.txt", "content": "approved once"}
+                assert not output.exists(), "write executed before permission"
+                req(origin, url, {"id": approval["id"], "allow": allow}, 204)
+                turn = wait_turn(origin, purl)["turns"][-1]
+                assert turn["status"] == "done" and "approval" not in turn, turn
+                assert turn["steps"][-1]["status"] == ("done" if allow else "failed"), turn
+                assert output.exists() == allow
+                req(origin, url, {"id": approval["id"], "allow": True}, 409)
+            assert output.read_text() == "approved once"
+            assert len(fixture.requests) == 4
+            assert "Creative direction" in json.dumps(fixture.requests[0]["messages"])
+            print("Real Pi RPC passed with an isolated local model fixture: extension handshake, denied/approved write, replay rejection. No external model used.")
             return True
         finally:
             stop_server(server)
+            fixture.shutdown()
 
 
 def main():
     assert BINARY.is_file(), f"Build Cutline first: {BINARY}"
     test_mock_pi_e2e()
-    real_pi = test_real_pi_boot()
-    print("Cutline Pi RPC verification passed (native FFmpeg engine, no FilmCraft): mock Pi bridge, bash + import_media + view_frames + legacy apply_edit, speech index/remove_words/duplicate replay, SSE, abort, cache headers, corrupt-project tolerance.")
+    real_pi = test_real_pi()
+    print("Cutline Pi RPC verification passed (native FFmpeg engine, no FilmCraft): mock Pi bridge, one-time approval/denial/missing guard, bash + import_media + view_frames + legacy apply_edit, speech index/remove_words/duplicate replay, SSE, abort, cache headers, corrupt-project tolerance.")
     if not real_pi:
         print("Real Pi service/model turn remains NOT TESTED and is not claimed as accepted.")
 

@@ -19,11 +19,13 @@
 
 ```sh
 npm --prefix web run build
+node --test --test-isolation=none web/tests/*.test.ts
 cargo check --locked
-cargo test --locked
+cargo test --locked -- --test-threads=1
+cargo build --manifest-path src-tauri/Cargo.toml --locked
 ```
 
-Rust 目标测试可先用 `cargo test --locked -- --list` 查真实名称，选中后运行并确认执行数量大于零。只改 Rust 且静态资源已齐全、前端无变化时可复用已有构建。不要为了通过测试生成假的前端空文件。
+前端测试命令使用支持直接运行 TypeScript 的 Node.js 版本（如 Node 24）。在 Node 22.12 上需加 `--experimental-strip-types`。Rust 目标测试可先用 `cargo test --locked -- --list` 查真实名称，选中后运行并确认执行数量大于零。只改 Rust 且静态资源已齐全、前端无变化时可复用已有构建。不要为了通过测试生成假的前端空文件。
 
 ### S 的可用入口
 
@@ -36,10 +38,23 @@ CUTLINE_BIN=target/release/cutline python3 scripts/verify_pi.py
 CUTLINE_BIN=target/release/cutline python3 scripts/verify_captions.py
 ```
 
-- [Studio](../scripts/verify_studio.py) 涵盖工作室与多轨、规范化、部分 XML 结构。XML 能解析不能证明 Final Cut Pro 导入成功。
-- [Pi](../scripts/verify_pi.py) 含模拟 RPC 和真实启动分支。本机没有 Pi 时真实启动可能跳过，单独报告。模拟通过不代表外部插件支持。
+- [Studio](../scripts/verify_studio.py) 涵盖工作室与多轨、规范化、转写缓存、部分 XML 结构。使用模拟的本地 Whisper 进程，实际识别质量与 Final Cut Pro 导入需分别实测。
+- [Pi](../scripts/verify_pi.py) 的模拟 RPC 覆盖确认、拒绝、停止、进程断开、握手缺失、SSE、剪辑和重放。发现 Pi（可设 `CUTLINE_PI` 为绝对路径）时，还会启动实际 Pi，用隔离目录和本机模拟模型测试扩展拦截、拒绝写入、允许一次和拒绝重复确认。未找到 Pi 时后者跳过。脚本无需外部模型或用户密钥。
+- [FilmCraft](../scripts/verify.py) 可选，需安装 `filmcraft-cli`。直连 Responses 只声明四个剪辑工具；音频、封面等 CLI 处理器由模拟 Pi 通过内部接口验证。
 - [字幕](../scripts/verify_captions.py) 复用 Studio 的二进制定位逻辑。涵盖字幕、重复渲染与扫描等问题。它是本地附加脚本，先确认工作区文件存在。
 - 当前 CI 的上述原生集成步骤在 Linux 运行。Windows 应先跑 W 与 R，按客户端实际准备情况做 H。不要把 macOS 跑通写成 Windows 已通过。
+
+### Vibe Cut 桌面复验
+
+用独立数据目录启动 `src-tauri/target/debug/cutline-desktop`，检查 1440×910 和 820×590 两种尺寸。Linux 播放依赖见 [README](../README.md#跨平台桌面端tauri-v2)。
+
+1. 新项目应默认显示最近项目和居中输入框。点例句、修改草稿，确认没有发送。用「导入素材」多选视频，检查草稿仍在、右侧出现播放器和时间线；点左侧缩略图播放，点旁边的 `+` 引用整段，确认添加引用不打断当前播放。
+2. 用系统文件管理器拖入中文文件名的 MP4，再混合拖入音频、图片和不支持的文件。检查悬停提示、各导入一次、无效文件报错、首帧和帧数。单独验证 HTML `FileList` 无法覆盖原生拖放。
+3. 播放中切换五个面板，检查画面和播放头连续。试播一条台词和一个有明确结束帧的建议。回看后原草稿仍在，固定建议后引用应按顺序增加。
+4. 引用两段素材与字幕，刷新、切项目后切回，核对草稿、编号和发出的引用；历史版只讨论，切到该版后再改。检查短片段回看、手剪分割和版本比较。
+5. 使用 Pi 时，真实命令或写入前必须出现确认卡。拒绝应无文件变动；刷新页面能恢复同一请求；停止后旧确认不能生效。真实模型的选片和指令遵从、真实 ASR、物理音频输出及其他剪辑软件续剪均单列。
+6. 在导出菜单核对版本号，分别点选 MP4、SRT 和 FCPXML，实际打开文件。比较 MP4 和该版预览的字节，核对中文字幕和 XML。用缺少预览的测试版本确认仅 MP4 停用。
+7. 在隔离的 Linux 下载目录测试同名文件、只读目录，以及恢复写入权限后在同一窗口重试。核对旧文件、实际保存位置和每次提示。macOS 的 Tauri 完成事件可能不含路径，另行核对下载目录。
 
 ### H 与 Q 应保存的证据
 

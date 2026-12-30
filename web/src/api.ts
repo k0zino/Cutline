@@ -1,5 +1,7 @@
 import { adaptPreviewStatus, type PreviewStatus } from "./previewState";
 import { parseApiFailure, type ApiFailure } from "./reviewState";
+import { clipEnd } from "./timing";
+export { clipDuration, clipEnd, stamp } from "./timing";
 export type { PreviewError, PreviewState, PreviewStatus } from "./previewState";
 export type { ApiFailure } from "./reviewState";
 
@@ -223,10 +225,12 @@ export interface Turn {
   model: string | null;
   reply: string;
   selection: Selection | null;
+  additional_selections?: Selection[];
   cover?: Design;
   mix_draft?: { revision_id: string; mix: Mix };
   status: RunStatus;
   steps: { id: string; tool: string; status: RunStatus; summary: string; detail?: string }[];
+  approval?: { id: string; tool: string; input: string; cwd: string };
   revision: string | null;
   notice: string | null;
   usage?: TurnUsage | null;
@@ -424,16 +428,6 @@ export async function fetchPreviewStatus(project: string, version: string, signa
   return adaptPreviewStatus(raw);
 }
 
-export function clipDuration(clip: Clip) {
-  const src = clip.out_frame - clip.in_frame;
-  const speed = clip.speed ?? 1;
-  return Math.abs(speed - 1) < 1e-4 ? src : Math.max(1, Math.round(src / speed));
-}
-
-export function clipEnd(clip: Clip) {
-  return clip.start_frame + clipDuration(clip);
-}
-
 // Match the same occurrence of a source frame across trims, splits, moves and speed changes.
 // For a deleted frame use the closest surviving frame, or the nearest timeline time if the asset is gone.
 export function comparisonFrame(from: Revision, to: Revision, frame: number) {
@@ -457,11 +451,4 @@ export function comparisonFrame(from: Revision, to: Revision, frame: number) {
     }
   }
   return best;
-}
-
-export function stamp(frames: number, rate: Rate, precise = false) {
-  const ms = Math.floor(frames * rate.den * 1000 / rate.num);
-  const seconds = String(Math.floor(ms / 1000) % 60).padStart(2, "0");
-  const minutes = String(Math.floor(ms / 60_000)).padStart(2, "0");
-  return `${minutes}:${seconds}${precise ? `.${String(ms % 1000).padStart(3, "0")}` : ""}`;
 }

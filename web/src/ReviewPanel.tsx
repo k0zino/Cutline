@@ -830,11 +830,11 @@ export function ReviewPanel(props: ReviewPanelProps) {
 
   if (!selectedRevision) {
     return <section className="review-panel" aria-label="接缝审片">
-      <header className="review-header"><div><h2>接缝审片</h2><p className="review-subtitle">固定版本与接缝审片</p></div></header>
+      <header className="review-header"><h2>接缝审片</h2></header>
       <div className="review-empty" role="status">
         <Icon name="preview" size={20} />
         <strong>尚无剪辑版本</strong>
-        <p>当前工程没有版本可审片。导入素材并生成第一版后，这里会显示接缝风险、A/B 试听与人工复核。</p>
+        <p>生成第一版后，可以在这里检查剪点、对比试听和修改字幕。</p>
       </div>
     </section>;
   }
@@ -878,9 +878,8 @@ export function ReviewPanel(props: ReviewPanelProps) {
     <header className="review-header">
       <div className="review-title-group">
         <h2>接缝审片</h2>
-        <p className="review-subtitle">
-          第 {selectedRevision.number} 版 · 固定 UUID <code title={selectedRevision.id}>{selectedRevision.id}</code>
-          {selectedRevision.id === project.current ? " · 当前" : " · 历史版本（只读审片）"}
+        <p className="review-subtitle" title={`版本 ID：${selectedRevision.id}`}>
+          第 {selectedRevision.number} 版{selectedRevision.id === project.current ? " · 当前" : " · 历史版本（只读）"}
         </p>
       </div>
       <div className="review-header-controls">
@@ -944,18 +943,25 @@ export function ReviewPanel(props: ReviewPanelProps) {
         <section className="review-card" aria-label="自动检测摘要">
           <div className="review-card-head">
             <h3>自动检测</h3>
-            <span className="review-muted">只统计服务端风险，不代表人工确认</span>
+            <span className="review-muted">检测结果不代表人工确认</span>
           </div>
-          <p className="review-headline">{report.automatic_detection.summary?.headline ?? "未提供摘要"}</p>
-          <dl className="review-counts">
+          <p className="review-headline">{report.pagination.total_seams === 0
+            ? "这一版没有需要复核的剪点。"
+            : report.automatic_detection.summary?.headline ?? "未提供摘要"}</p>
+          {report.pagination.total_seams > 0 && <dl className="review-counts">
             <div><dt>高风险</dt><dd>{report.automatic_detection.summary?.high_risk ?? 0}</dd></div>
             <div><dt>中风险</dt><dd>{report.automatic_detection.summary?.medium_risk ?? 0}</dd></div>
             <div><dt>偏低</dt><dd>{report.automatic_detection.summary?.low_risk ?? 0}</dd></div>
             <div><dt>未知</dt><dd>{report.automatic_detection.summary?.unknown_risk ?? 0}</dd></div>
             <div><dt>保护/锁定</dt><dd>{report.automatic_detection.summary?.protected_or_locked ?? 0}</dd></div>
             <div><dt>总接缝</dt><dd>{report.pagination.total_seams}</dd></div>
-          </dl>
-          <p className="review-muted">排序：<code>{report.pagination.sort_order ?? "未注明"}</code> · 内容指纹 <code title={report.content_fingerprint}>{report.content_fingerprint.slice(0, 12)}…</code></p>
+          </dl>}
+          <details className="review-metadata">
+            <summary>报告信息</summary>
+            <p>版本 ID：<code>{selectedRevision.id}</code></p>
+            <p>排序：<code>{report.pagination.sort_order ?? "未注明"}</code></p>
+            <p>内容指纹：<code>{report.content_fingerprint}</code></p>
+          </details>
           {report.automatic_detection.top_risks && report.automatic_detection.top_risks.length > 0 && <div className="review-top-risks">
             <h4>最值得复核（默认最多 3 处）</h4>
             <ol>

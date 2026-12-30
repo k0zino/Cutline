@@ -168,7 +168,9 @@ export function SoundLibrary({ project, disabled, mix: draft, onMix, update, pla
   }
 
   return <div className="sound-library">
-    <audio ref={player} onEnded={() => setPlaying(null)} onTimeUpdate={e => {
+    <audio ref={player} onEnded={() => setPlaying(null)} onPause={e => {
+      if (e.currentTarget.paused && !loading) setPlaying(null);
+    }} onTimeUpdate={e => {
       const audio = e.currentTarget;
       if (audio.duration > 0) setProgress(audio.currentTime / audio.duration);
     }} />

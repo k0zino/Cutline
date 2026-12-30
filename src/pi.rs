@@ -3,10 +3,7 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     time::Duration,
 };
 
@@ -28,7 +25,10 @@ use crate::{
 };
 
 const EXTENSION_SRC: &str = include_str!("../extensions/cutline.ts");
-const PROMPT_SRC: &str = include_str!("../extensions/prompt.md");
+const APPROVAL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+const PROMPT_SRC: &str = concat!(
+    include_str!("../extensions/prompt.md"), "\n", include_str!("../extensions/conversation.md"),
+);
 const SKILL_SRC: &str = include_str!("../extensions/SKILL.md");
 
 #[derive(Clone, Debug, Serialize)]
@@ -385,7 +385,7 @@ fn extract_thinking_levels(model: &Value) -> Vec<String> {
 
 async fn probe_pi(bin: &Path) -> anyhow::Result<PiConfig> {
     let mut cmd = Command::new(bin);
-    cmd.args(["--mode", "rpc", "--no-session", "--offline"])
+    cmd.args(["--mode", "rpc", "--no-session", "--offline", "--no-extensions"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -492,7 +492,7 @@ struct PiSession {
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>>,
     event_tx: Arc<Mutex<Option<mpsc::UnboundedSender<Value>>>>,
-    alive: Arc<AtomicBool>,
+    closed: CancellationToken,
     child: Arc<Mutex<Child>>,
     applied: Mutex<AppliedModel>,
     last_fingerprint: Mutex<Option<String>>,
@@ -518,6 +518,8 @@ impl PiSession {
             .arg("--session-dir")
             .arg(&sessions_dir)
             .arg("--continue")
+            // Other extensions could change arguments after our approval hook.
+            .arg("--no-extensions")
             .arg("--extension")
             .arg(&assets.extension)
             .arg("--skill")
@@ -569,7 +571,7 @@ impl PiSession {
 
         let pending: Arc<Mutex<HashMap<String, oneshot::Sender<Value>>>> = Arc::new(Mutex::new(HashMap::new()));
         let event_tx: Arc<Mutex<Option<mpsc::UnboundedSender<Value>>>> = Arc::new(Mutex::new(None));
-        let alive = Arc::new(AtomicBool::new(true));
+        let closed = CancellationToken::new();
 
         // Drain stderr so Pi never blocks on a full pipe buffer.
         tokio::spawn(async move {
@@ -594,8 +596,10 @@ impl PiSession {
         let r_stdin = stdin.clone();
         let r_pending = pending.clone();
         let r_events = event_tx.clone();
-        let r_alive = alive.clone();
+        let r_closed = closed.clone();
+        let (guard_tx, mut guard_rx) = oneshot::channel();
         tokio::spawn(async move {
+            let mut guard_tx = Some(guard_tx);
             let mut reader = BufReader::new(stdout);
             let mut buf = Vec::new();
             loop {
@@ -613,6 +617,18 @@ impl PiSession {
                         match record["type"].as_str() {
                             Some("extension_ui_request") => {
                                 let method = record["method"].as_str().unwrap_or_default();
+                                if method == "setStatus" && record["statusKey"] == "cutline:approval"
+                                    && record["statusText"] == "ready-v1"
+                                    && let Some(tx) = guard_tx.take()
+                                {
+                                    let _ = tx.send(());
+                                }
+                                if method == "confirm" && approval_call(&record).is_some()
+                                    && let Some(tx) = r_events.lock().await.as_ref()
+                                    && tx.send(record.clone()).is_ok()
+                                {
+                                    continue;
+                                }
                                 if matches!(method, "select" | "confirm" | "input" | "editor")
                                     && let Some(id) = record["id"].as_str()
                                 {
@@ -641,7 +657,7 @@ impl PiSession {
                     }
                 }
             }
-            r_alive.store(false, Ordering::SeqCst);
+            r_closed.cancel();
             r_pending.lock().await.clear();
             *r_events.lock().await = None;
         });
@@ -650,7 +666,7 @@ impl PiSession {
             stdin,
             pending,
             event_tx,
-            alive,
+            closed,
             child: Arc::new(Mutex::new(child)),
             applied: Mutex::new(AppliedModel {
                 provider: cfg.provider.clone(),
@@ -664,11 +680,17 @@ impl PiSession {
         let state = session.send_command(json!({"type": "get_state"}), Duration::from_secs(15)).await
             .context("Pi RPC 启动后未能响应 get_state")?;
         anyhow::ensure!(state["success"] == true, "Pi RPC 状态初始化失败");
+        // RPC binds extensions and emits session_start before answering get_state.
+        // Pi may otherwise proceed with the shell even if an extension failed to load.
+        if guard_rx.try_recv().is_err() {
+            session.shutdown().await;
+            anyhow::bail!("Pi 未加载 Cutline 的剪辑工具和操作确认，已停止发送。请检查 Pi 版本与工具配置。");
+        }
         Ok(session)
     }
 
     fn is_alive(&self) -> bool {
-        self.alive.load(Ordering::SeqCst)
+        !self.closed.is_cancelled()
     }
 
     async fn send_command(&self, mut cmd: Value, limit: Duration) -> anyhow::Result<Value> {
@@ -730,6 +752,9 @@ impl PiSession {
         let _ = write_json_line(&self.stdin, &json!({"type": "abort"})).await;
         let settled = tokio::time::timeout(Duration::from_secs(4), async {
             while let Some(event) = rx.recv().await {
+                if event["type"] == "extension_ui_request" {
+                    let _ = self.reply_to_approval(&event, false).await;
+                }
                 if event["type"] == "agent_settled" {
                     return true;
                 }
@@ -741,7 +766,7 @@ impl PiSession {
     }
 
     async fn shutdown(&self) {
-        self.alive.store(false, Ordering::SeqCst);
+        self.closed.cancel();
         // Closing stdin requests orderly disposal in Pi RPC mode.
         let _ = self.stdin.lock().await.take();
         let mut child = self.child.lock().await;
@@ -749,6 +774,14 @@ impl PiSession {
             let _ = child.kill().await;
             let _ = child.wait().await;
         }
+    }
+
+    async fn reply_to_approval(&self, event: &Value, confirmed: bool) -> anyhow::Result<()> {
+        write_json_line(&self.stdin, &json!({
+            "type": "extension_ui_response",
+            "id": event["id"],
+            "confirmed": confirmed,
+        })).await
     }
 
     async fn run_turn(
@@ -805,6 +838,21 @@ impl PiSession {
             };
 
             match event["type"].as_str() {
+                Some("extension_ui_request") => {
+                    let step = approval_call(&event).and_then(|id| active_steps.get(id));
+                    let input = event["message"].as_str().filter(|s| !s.is_empty() && s.len() <= 128 * 1024);
+                    let confirmed = if let (Some(step), Some(input)) = (step, input)
+                        && matches!(step.tool.as_str(), "bash" | "powershell" | "write" | "edit")
+                    {
+                        tokio::select! {
+                            _ = self.closed.cancelled() => anyhow::bail!("Pi 已退出，本次授权已失效"),
+                            allowed = workspace.request_approval(turn_id, &step.tool, input, APPROVAL_TIMEOUT) => allowed,
+                        }
+                    } else {
+                        false
+                    };
+                    self.reply_to_approval(&event, confirmed && !cancel.is_cancelled()).await?;
+                }
                 Some("message_start") => {
                     if event["message"]["role"] == "assistant" {
                         saw_text_in_msg = false;
@@ -914,6 +962,10 @@ impl PiSession {
             }
         }
     }
+}
+
+fn approval_call(event: &Value) -> Option<&str> {
+    event["title"].as_str()?.strip_prefix("cutline:approve:").filter(|id| !id.is_empty())
 }
 
 async fn write_json_line(stdin: &Arc<Mutex<Option<ChildStdin>>>, value: &Value) -> anyhow::Result<()> {

@@ -65,15 +65,16 @@ use crate::{
 
 pub const MAX_VIDEO_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
-const INSTRUCTIONS: &str = "\
+const INSTRUCTIONS: &str = concat!("\
 You are the video editing agent in Cutline. Reply concisely in the user's language.
+", include_str!("../extensions/conversation.md"), "
 Core workflow & token discipline:
 - Use short aliases (`a1`, `c1`, `ov1`, `cap1`, `s1`, `img1`, `v1`, `current`) everywhere instead of copying UUIDs.
 - For speech/talking-head edits, call `transcribe_audio` (compact line format) and prefer `keep_segments`, `cut_segments`, `trim_silences`, `remove_ranges`, and `auto_captions` inside `apply_edit` so deterministic engine code computes frame numbers and subtitles cleanly.
 - For visual pacing or reframing (`16:9`/`9:16`/`1:1`/`3:4`), scan with `view_frames` (default contact-sheet grid) and check specific cut frames via `frames: [...]` only when needed.
 - Multi-track: `clips` is Track 1 (primary magnetic spine); `overlays` / `overlay_ops` place unlimited upper video/graphic tracks (`track: 1, 2, 3...`, with optional `speed`, `scale`, `focus_x/y`, and `gain_db` >= -90 to enable upper-track audio). Cutting Track 1 automatically ripples existing upper tracks, captions, and synced SFX.
 - Prefer incremental `caption_ops`, `overlay_ops`, and `cue_ops` (`add`/`patch`/`remove`) over rewriting unchanged items. Set `proof: \"none\"` on pure text/typo patches when visual re-inspection is unnecessary.
-- Only report an edit complete after `apply_edit` succeeds.";
+- Only report an edit complete after `apply_edit` succeeds.");
 
 const MAX_ROUNDS: usize = 24;
 const MAX_CALLS: usize = 48;
@@ -426,7 +427,10 @@ pub async fn run_turn(
                 }
                 Some(v)
             });
+            // Never dispatch a provider-supplied name to an unadvertised Pi/CLI
+            // handler (e.g. importing arbitrary local media).
             let outcome = match arguments {
+                _ if !tools.iter().any(|tool| tool["name"] == name) => Err(anyhow::anyhow!("此工具无法使用")),
                 Some(arguments) => use_tool(name, arguments, provider, engines, workspace, turn.id).await,
                 None => Err(anyhow::anyhow!("工具参数不是有效的 JSON")),
             };
@@ -483,10 +487,28 @@ fn format_selection_compact(project: &Project, selection: Selection) -> String {
 }
 
 fn user_message_text(project: &Project, turn: &Turn) -> String {
-    let mut context = turn.selection.map_or_else(
-        || turn.user.clone(),
-        |selection| format!("{}\n\n[Attached selection: {}]", turn.user, format_selection_compact(project, selection)),
-    );
+    let selections: Vec<_> = turn.selections().collect();
+    let mut context = match selections.as_slice() {
+        [] => turn.user.clone(),
+        [selection] => format!(
+            "{}\n\n[Attached selection: {}]",
+            turn.user,
+            format_selection_compact(project, *selection)
+        ),
+        selections => {
+            let mut text = format!("{}\n\n[Attached selections:", turn.user);
+            for (index, selection) in selections.iter().enumerate() {
+                let _ = write!(
+                    text,
+                    "\n{}. {}",
+                    index + 1,
+                    format_selection_compact(project, *selection)
+                );
+            }
+            text.push(']');
+            text
+        }
+    };
     if let Some(cover) = &turn.cover {
         context.push_str(&format!("\n\n[Attached cover draft: {}]", json!(cover)));
     }
@@ -705,6 +727,23 @@ enum ImportMediaKind {
     Artwork,
 }
 
+pub(crate) async fn import_dropped_file(
+    engines: &Engines,
+    workspace: &Workspace,
+    path: PathBuf,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(path.is_absolute(), "请从本机文件夹拖入文件");
+    let ext = path.extension().and_then(|ext| ext.to_str()).unwrap_or_default().to_ascii_lowercase();
+    let kind = match ext.as_str() {
+        "mp4" | "mov" | "mkv" | "webm" => ImportMediaKind::Video,
+        "mp3" | "m4a" | "aac" | "wav" | "ogg" | "flac" => ImportMediaKind::Sound,
+        "png" | "jpg" | "jpeg" => ImportMediaKind::Artwork,
+        _ => anyhow::bail!("请选择视频、音频或图片；导入文件夹请使用「工作区」"),
+    };
+    import_media_file(engines, workspace, None, path, kind, None, true).await?;
+    Ok(())
+}
+
 async fn import_local_media(
     engines: &Engines,
     workspace: &Workspace,
@@ -727,14 +766,27 @@ async fn import_local_media(
             in_work
         }
     };
-    let meta = tokio::fs::metadata(&resolved).await.with_context(|| format!("找不到文件：{}", resolved.display()))?;
-    anyhow::ensure!(meta.is_file(), "路径不是普通文件：{}", resolved.display());
+    import_media_file(engines, workspace, Some(turn_id), resolved, req.kind, req.name, req.compact).await
+}
+
+async fn import_media_file(
+    engines: &Engines,
+    workspace: &Workspace,
+    turn_id: Option<Uuid>,
+    resolved: PathBuf,
+    kind: ImportMediaKind,
+    name: Option<String>,
+    compact: bool,
+) -> anyhow::Result<Outcome> {
+    let meta = tokio::fs::metadata(&resolved).await.context("找不到文件或没有读取权限")?;
+    anyhow::ensure!(meta.is_file(), "请选择普通文件");
     let file_name = resolved.file_name().and_then(|n| n.to_str()).unwrap_or("imported");
-    let display_name: String = req.name.as_deref().unwrap_or(file_name)
+    let display_name: String = name.as_deref().unwrap_or(file_name)
         .chars().filter(|c| !c.is_control()).take(120).collect();
     anyhow::ensure!(!display_name.trim().is_empty(), "无效文件名");
-    match req.kind {
+    match kind {
         ImportMediaKind::Video => {
+            anyhow::ensure!(workspace.read(|p| p.assets.len()).await < MAX_ASSETS, "每个项目最多导入 {MAX_ASSETS} 个素材");
             anyhow::ensure!(meta.len() > 0 && meta.len() <= MAX_VIDEO_BYTES, "单个视频素材不能为空或超过 2 GiB");
             let ext = resolved.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
             anyhow::ensure!(matches!(ext.as_str(), "mp4" | "mov" | "mkv" | "webm"), "视频导入支持 MP4、MOV、MKV 或 WebM");
@@ -745,7 +797,7 @@ async fn import_local_media(
             let (updated, asset) = import_video_staged(engines, workspace, incoming, display_name, ext).await?;
             let alias = updated.asset_alias(asset.id);
             let summary = format!("导入视频 {alias} ({}) · {} 帧", asset.name, asset.frames);
-            if req.compact {
+            if compact {
                 Ok(Outcome::plain(summary.clone(), format!("{alias}: \"{}\" ({}f, {}x{}, audio={})", asset.name, asset.frames, asset.width, asset.height, asset.has_audio)))
             } else {
                 let path = workspace.source_path(&asset);
@@ -756,11 +808,11 @@ async fn import_local_media(
             anyhow::ensure!(meta.len() > 0 && meta.len() <= audio::MAX_BYTES as u64, "音频不能为空或超过 64 MiB");
             let bytes = tokio::fs::read(&resolved).await.context("读取音频文件失败")?;
             let input = audio::Input { name: display_name, bytes, credit: None, synth: None, workspace_rel: None };
-            let sound = audio::import(engines, workspace, input, Some(turn_id)).await?;
+            let sound = audio::import(engines, workspace, input, turn_id).await?;
             let updated = workspace.snapshot().await;
             let alias = updated.sound_alias(sound.id);
             let summary = format!("导入声音 {alias} ({}) · {} ms", sound.name, sound.analysis.duration_ms);
-            if req.compact {
+            if compact {
                 Ok(Outcome::plain(
                     summary.clone(),
                     format!(
@@ -784,7 +836,7 @@ async fn import_local_media(
             let updated = workspace.snapshot().await;
             let alias = updated.artwork_alias(item.id);
             let summary = format!("导入图片 {alias} ({}) · {} × {}", item.name, item.width, item.height);
-            if req.compact {
+            if compact {
                 Ok(Outcome::plain(summary.clone(), format!("{alias}: \"{}\" ({}x{})", item.name, item.width, item.height)))
             } else {
                 let path = workspace.dir.join("artwork").join(format!("{}.jpg", item.id));
@@ -1596,6 +1648,13 @@ mod pi_speech {
         cancel: CancellationToken,
     ) -> anyhow::Result<Outcome> {
         if tool_is_speech_request(name, &arguments) {
+            // Speech commits use the application service instead of plan_base.
+            if tool_requires_commit(name, &arguments) {
+                workspace.read(|project| {
+                    let turn = project.turns.last().filter(|turn| turn.id == turn_id).context("对话已切换")?;
+                    turn.check_edit_references(project.current)
+                }).await.map_err(|error| invalid_request_reason(error.to_string(), "edit_reference_conflict"))?;
+            }
             return dispatch_speech(name, arguments, engines, workspace, cancel)
                 .await
                 .map_err(anyhow::Error::new);
@@ -4422,3 +4481,107 @@ fn definitions() -> Vec<Value> {
 
 // Keep OverlayMode used warning-free in tests/imports.
 const _: Option<OverlayMode> = None;
+
+#[cfg(test)]
+mod selection_context_tests {
+    use super::*;
+    use crate::{
+        audio::Mix,
+        cover::Design,
+        project::{selection_fixture::fixture, MixDraft, Selection},
+        store::Store,
+    };
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn speech_commits_check_history_even_when_first_reference_is_a_source() {
+        let f = fixture();
+        let mut turn = Turn::new("缩短停顿".into(), Some(Selection::Source {
+            asset_id: f.asset_id, start_frame: 0, end_frame: 10,
+        }), Some("mock".into()));
+        turn.additional_selections.push(Selection::Timeline {
+            revision_id: f.old_id, start_frame: 10, end_frame: 30, clip_id: None,
+        });
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(&temp.path().join("data")).unwrap();
+        let created = store.create("speech".into()).await.unwrap();
+        let workspace = store.get(created.id).await.unwrap();
+        workspace.update(|stored| {
+            *stored = f.project;
+            stored.id = created.id;
+            stored.turns.push(turn.clone());
+            Ok(())
+        }).await.unwrap();
+        for args in [
+            json!({"schema": speech_ir::SPEECH_EDIT_SCHEMA_V1}),
+            json!({"speech": {"action": "apply_pause_candidate"}}),
+        ] {
+            let result = use_pi_tool("apply_edit", args, &Provider::from_env().unwrap(),
+                &Engines::from_env(), &workspace, turn.id, CancellationToken::new()).await;
+            let error = result.err().expect("historical selection must prevent a speech edit");
+            let failure = error.downcast_ref::<ToolFailure>().unwrap();
+            assert!(failure.message.contains("历史版本"), "{failure:?}");
+        }
+    }
+
+    #[test]
+    fn single_selection_keeps_legacy_model_text_with_cover_and_mix() {
+        let f = fixture();
+        let mut turn = Turn::new("改这句".into(), Some(Selection::Caption {
+            revision_id: f.current_id, start_frame: 20, end_frame: 40, caption_id: f.caption_id,
+        }), None);
+        turn.cover = Some(serde_json::from_value::<Design>(json!({
+            "background": {"kind": "source", "id": f.asset_id, "frame": 0}, "ratio": "16:9", "title": "标题"
+        })).unwrap());
+        turn.mix_draft = Some(MixDraft { revision_id: f.current_id, mix: Mix::default() });
+        let selection_text = "v2 caption cap1 \"字\" at 20..40. Target only this caption via caption_ops unless explicitly asked to cut video.";
+        let expected = format!(
+            "改这句\n\n[Attached selection: {selection_text}]\n\n[Attached cover draft: {}]\n\n[Attached mix draft: {}]",
+            json!(turn.cover.as_ref().unwrap()), json!(turn.mix_draft.as_ref().unwrap())
+        );
+        assert_eq!(user_message_text(&f.project, &turn), expected);
+        assert_eq!(user_input(&f.project, &turn)["content"], json!(expected));
+    }
+
+    #[tokio::test]
+    async fn multiple_selections_are_numbered_in_stable_order_for_responses_and_pi() {
+        let f = fixture();
+        let mut turn = Turn::new("一起看".into(), Some(Selection::Source {
+            asset_id: f.asset_id, start_frame: 0, end_frame: 10,
+        }), None);
+        turn.additional_selections = vec![
+            Selection::Timeline {
+                revision_id: f.current_id, start_frame: 10, end_frame: 50, clip_id: Some(f.current_clip),
+            },
+            Selection::Caption {
+                revision_id: f.current_id, start_frame: 20, end_frame: 40, caption_id: f.caption_id,
+            },
+            Selection::Overlay {
+                revision_id: f.current_id, start_frame: 10, end_frame: 30, overlay_id: f.overlay_id,
+            },
+        ];
+        let text = user_message_text(&f.project, &turn);
+        let lines = [
+            "1. source a1 frames 0..10 (end exclusive)",
+            "2. timeline v2 (clip c1) frames 10..50 (end exclusive)",
+            "3. v2 caption cap1 \"字\" at 20..40. Target only this caption via caption_ops unless explicitly asked to cut video.",
+            "4. v2 overlay ov1 at 10..30. Target only this overlay via overlay_ops unless explicitly asked to cut video.",
+        ];
+        let mut last = text.find("[Attached selections:\n").unwrap();
+        for line in lines {
+            let at = text.find(line).unwrap_or_else(|| panic!("missing {line}: {text}"));
+            assert!(at > last, "selection order must be stable: {text}");
+            last = at;
+        }
+        assert_eq!(user_input(&f.project, &turn)["content"], json!(text));
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(&temp.path().join("data")).unwrap();
+        let created = store.create("pi".into()).await.unwrap();
+        let workspace = store.get(created.id).await.unwrap();
+        let mut project = f.project;
+        project.id = created.id;
+        workspace.update(|stored| { *stored = project.clone(); Ok(()) }).await.unwrap();
+        let (prompt, _) = format_pi_prompt(&workspace, &workspace.snapshot().await, &turn, None);
+        assert!(prompt.contains(&format!("User request:\n{text}")), "{prompt}");
+    }
+}

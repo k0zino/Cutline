@@ -321,6 +321,30 @@ async function callCutline(tool: string, args: Record<string, unknown>, signal?:
 }
 
 export default function (pi: ExtensionAPI) {
+	// The host waits for session_start before forwarding the first user prompt.
+	const editingTools = ["inspect_project", "view_frames", "transcribe_audio", "apply_edit"];
+	const localTools = ["bash", "powershell", "write", "edit"];
+	pi.on("tool_call", async (event, ctx) => {
+		if (["read", "grep", "find", "ls"].includes(event.toolName) || editingTools.includes(event.toolName)) return;
+		if (localTools.includes(event.toolName) && ctx.hasUI) {
+			try {
+				const approved = await ctx.ui.confirm(
+					`cutline:approve:${event.toolCallId}`,
+					JSON.stringify(event.input, null, 2),
+				);
+				if (approved === true) return;
+			} catch {
+				// Closing the host or losing the approval channel never grants permission.
+			}
+		}
+		return { block: true, reason: "Permission not granted. Do not retry or work around the denial. Offer a built-in editing alternative." };
+	});
+	pi.on("session_start", (_event, ctx) => {
+		if (ctx.hasUI && editingTools.every(tool => pi.getActiveTools().includes(tool))) {
+			ctx.ui.setStatus("cutline:approval", "ready-v1");
+		}
+	});
+
 	pi.registerTool({
 		name: "inspect_project",
 		label: "Inspect Project",
