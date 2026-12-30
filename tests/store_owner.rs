@@ -2107,12 +2107,22 @@ fn real_service_sigkill_leaves_staleness_detected_and_restart_reclaims_endpoint(
     assert_eq!(unavailable.code(), "server_unavailable", "{unavailable}");
     assert_eq!(manifest_bytes(&data, project_id), manifest_before);
 
+    // Linux may recycle a just-unlinked inode for the new service socket.
+    #[cfg(target_os = "linux")]
+    let stale_node = rustix::fs::open(
+        &endpoint,
+        rustix::fs::OFlags::PATH | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .expect("pin stale owner socket");
     let mut second = RealServer::start(&data);
     let new_identity = {
         let metadata = fs::symlink_metadata(&endpoint).unwrap();
         (metadata.dev(), metadata.ino())
     };
     assert_ne!(new_identity, old_identity, "restart should replace stale socket inode");
+    #[cfg(target_os = "linux")]
+    assert_eq!(rustix::fs::fstat(stale_node).unwrap().st_nlink, 0);
     let mut client = OwnerClient::connect(&data).expect("connect restarted service");
     let ping = client.ping().expect("restarted ping");
     assert_eq!(ping.service_pid, second.pid());

@@ -2523,8 +2523,10 @@ impl LocalTransport {
             }
         }
 
-        drop(listener);
+        // Keep the socket inode alive through the identity check. Closing first
+        // could let a concurrent rebind reuse its number before cleanup.
         self.cleanup_endpoint();
+        drop(listener);
         // Force-close active sockets (including a slow reader blocked in a
         // synchronous response write) so graceful shutdown does not wait for
         // the per-connection write timeout.

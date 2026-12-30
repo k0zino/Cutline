@@ -671,6 +671,16 @@ fn unix_transport_reclaims_stale_socket_after_crash_and_refuses_unsafe_endpoints
         .expect_err("stale socket has no live server");
     assert_eq!(unavailable.code(), "server_unavailable", "{unavailable}");
 
+    // Keep the old inode allocated while Linux unlinks and rebinds the name.
+    // O_PATH holds the node without connecting to it or opening a listener.
+    #[cfg(target_os = "linux")]
+    let stale_node = rustix::fs::open(
+        &endpoint,
+        rustix::fs::OFlags::PATH | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .expect("pin stale socket");
+
     // Binding again safely identifies the stale socket and replaces it.
     let server = LocalTransport::bind(&run_dir).expect("reclaim stale socket");
     let shutdown = server.shutdown_handle();
@@ -683,6 +693,8 @@ fn unix_transport_reclaims_stale_socket_after_crash_and_refuses_unsafe_endpoints
         old_identity,
         "stale socket should have been replaced by a new socket node"
     );
+    #[cfg(target_os = "linux")]
+    assert_eq!(rustix::fs::fstat(stale_node).unwrap().st_nlink, 0);
     assert_eq!(new_meta.permissions().mode() & 0o777, 0o600);
     let mut client = TransportClient::connect(&run_dir).expect("connect reclaimed server");
     assert_eq!(client.ping().expect("reclaimed ping"), json!({"pong": true}));
@@ -773,6 +785,25 @@ fn unix_transport_reclaims_stale_socket_after_crash_and_refuses_unsafe_endpoints
     println!(
         "[transport-crash] server pid={server_pid} SIGKILL left stale socket; new bind replaced inode and served ping; active bind busy; file/symlink/dir/open-dir/missing-dir refused without modifying existing entries"
     );
+}
+
+#[test]
+fn shutting_down_an_old_listener_preserves_a_rebound_socket() {
+    let temp = tempfile::tempdir().unwrap();
+    let run_dir = temp.path().join("rebind");
+    private_run_dir(&run_dir);
+    let old = LocalTransport::bind(&run_dir).unwrap();
+    let endpoint = old.endpoint().to_owned();
+    std::fs::remove_file(&endpoint).unwrap();
+    let replacement = UnixListener::bind(&endpoint).unwrap();
+
+    let shutdown = old.shutdown_handle();
+    shutdown.shutdown();
+    old.serve_until(helper_handler, shutdown).unwrap();
+
+    let _client = UnixStream::connect(&endpoint).expect("replacement still reachable");
+    replacement.set_nonblocking(true).unwrap();
+    replacement.accept().expect("replacement accepted connection");
 }
 
 #[test]
