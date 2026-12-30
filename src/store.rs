@@ -47,12 +47,22 @@ pub struct ProjectEntry {
 
 pub const STORE_LOCKED_CONTEXT: &str = "此工作区已由另一个 Cutline 进程打开";
 
+struct StoreLock(File);
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        // A concurrently spawned process may briefly inherit the same open
+        // file description until exec. Reopening the store must not wait for it.
+        let _ = self.0.unlock();
+    }
+}
+
 pub struct Store {
     data_dir: PathBuf,
     root: PathBuf,
     projects: Mutex<BTreeMap<Uuid, Arc<Workspace>>>,
     desktop_drop: std::sync::Mutex<Option<DesktopDrop>>,
-    _lock: File,
+    _lock: StoreLock,
 }
 
 struct DesktopDrop {
@@ -104,6 +114,7 @@ impl Store {
         let dir = dir.canonicalize()?;
         let lock = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join(".lock"))?;
         lock.try_lock().context(STORE_LOCKED_CONTEXT)?;
+        let lock = StoreLock(lock);
         let root = dir.join("projects");
         fs::create_dir_all(&root)?;
         let mut projects = BTreeMap::new();
@@ -694,8 +705,22 @@ fn persist(dir: &Path, project: &Project) -> anyhow::Result<()> {
 }
 
 #[cfg(test)]
-mod drop_tests {
+mod store_tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn closing_store_releases_lock_even_with_duplicate_descriptor() {
+        let temp = tempfile::tempdir().unwrap();
+        let store = Store::open(temp.path()).unwrap();
+        let duplicate = store._lock.0.try_clone().unwrap();
+        assert!(Store::open(temp.path()).is_err());
+        drop(store);
+        let reopened = Store::open(temp.path()).unwrap();
+        drop(duplicate);
+        assert!(Store::open(temp.path()).is_err());
+        drop(reopened);
+    }
 
     #[test]
     fn expired_desktop_drop_cannot_be_claimed() {
