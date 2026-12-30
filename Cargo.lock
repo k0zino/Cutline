@@ -204,6 +204,7 @@ dependencies = [
  "base64 0.22.1",
  "image",
  "reqwest",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

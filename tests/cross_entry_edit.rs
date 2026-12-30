@@ -1475,19 +1475,20 @@ fn poll_job_terminal(client: &mut McpClient, job_id: &str, timeout: Duration) ->
     }
 }
 
+fn pid_alive(pid: u32) -> bool {
+    // A signal-zero probe works on macOS as well as Linux, without procfs.
+    let pid = rustix::process::Pid::from_raw(pid.try_into().unwrap()).expect("child pid");
+    match rustix::process::test_kill_process(pid) {
+        Ok(()) => true,
+        Err(rustix::io::Errno::SRCH) => false,
+        Err(err) => panic!("cannot check child {pid:?}: {err}"),
+    }
+}
+
 fn wait_pid_gone(pid: u32, timeout: Duration) {
     let deadline = Instant::now() + timeout;
-    let proc_path = PathBuf::from(format!("/proc/{pid}"));
-    loop {
-        if !proc_path.exists() {
-            return;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "pid {pid} did not exit before timeout; status={:?} cmdline={:?}",
-            fs::read_to_string(format!("/proc/{pid}/status")).ok(),
-            fs::read(format!("/proc/{pid}/cmdline")).ok().map(|b| String::from_utf8_lossy(&b).into_owned())
-        );
+    while pid_alive(pid) {
+        assert!(Instant::now() < deadline, "pid {pid} did not exit before timeout");
         thread::sleep(Duration::from_millis(10));
     }
 }
@@ -1727,8 +1728,8 @@ fn owner_cancel_propagates_to_running_job_protocol_notification_eof_and_queued()
         .expect("second queued cancel must settle immediately");
     assert_eq!(queued_outcome_2, "cancelled");
     // Both blockers are still held, so neither queued edit executed.
-    assert!(PathBuf::from(format!("/proc/{pid_a}")).exists());
-    assert!(PathBuf::from(format!("/proc/{pid_b}")).exists());
+    assert!(pid_alive(pid_a));
+    assert!(pid_alive(pid_b));
     assert_eq!(read_manifest(&data, &project_id)["revisions"].as_array().unwrap().len(), 1);
     // Release blockers: no late execution of cancelled queued requests.
     fs::remove_file(markers.join("block")).expect("remove block");

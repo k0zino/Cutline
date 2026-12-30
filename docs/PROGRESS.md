@@ -323,3 +323,8 @@
 - **验证**　前端测试 73 项通过。根仓库 Rust 串行测试 898 项通过、11 项忽略。Chromium 复验项目搜索、草稿、手剪、字幕、历史版、三种导出和 79 项审片检查。Linux Tauri 在 Xvfb 中使用隔离的 GStreamer 插件，两次重启分别恢复隐藏和展开；混合拖放、同名文件保留、只读报错后重试三种导出通过。示例使用合成素材和本机模拟模型。macOS 图形界面和 Final Cut Pro 导入待真机验证。
 - **导出标记**　`c1b9eb4` 修复 Unix 清理过期标记时文件身份可能复用的问题，补充原地刷新保护。测试用 `File::set_modified` 修改时间，移除对 GNU `touch -d` 的依赖。
 - **MCP 启动权限**　[构建 `41e80e5`](https://github.com/k0zino/Cutline/actions/runs/52759339610) 时，Linux `host_integrations` 发现六个 `cutline-mcp` 脚本在 Git 中缺少执行位。本地 `core.filemode=false`，工作区脚本本身可以执行。已将这六个文件的 Git 模式改为 `100755`，用 `git checkout-index` 在独立目录检出全部七个副本，逐一启动并完成 MCP `initialize`。`host_integrations` 和 `mcp_stdio` 共 36 项通过。
+
+### 2026-12-31 / 跨平台工作区与导出复验
+
+- **工作区**　[构建 `49bd4bb`](https://github.com/k0zino/Cutline/actions/runs/52820326899) 的三平台桌面包均构建成功。macOS 的 11 项 CLI 测试在打开工作区时报告 `workspace_lease_error`。原逻辑将 `/dev/fd/N` 作为目录拼接子路径，现改用 `rustix` 的 `openat`、`statat` 等操作直接访问已打开的目录。新增两项回归：工作区改名后仅清理原目录；启动回滚时即使 `.cutline` 被替换为符号链接，也只恢复原目录中的文件、权限和文件身份。
+- **测试**　取消任务时通过 Unix 信号 0 检查子进程状态，兼容 macOS。Linux 暂存清理测试在模拟发布者结束时显式解锁，避免并发创建的子进程短暂持有文件锁。CI 使用 `cargo test --locked --no-fail-fast`，保留失败状态并跑完其余测试目标。

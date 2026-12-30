@@ -823,7 +823,9 @@ fn recovery_only_removes_unlocked_owned_staging_files() {
     assert_eq!(fs::read(&dotfile).expect("dotfile intact"), b"finder metadata");
     assert!(!report.is_clean());
 
-    // Releasing the active publisher's lock makes the file recoverable.
+    // Another parallel test may fork while the file is open. Release the
+    // shared open-file-description lock even before that child reaches exec.
+    active_file.unlock().expect("release active staging lock");
     drop(active_file);
     let report = ArtifactPublisher::recover(&output).expect("recover after release");
     assert_eq!(report.removed, vec![active_path.clone()]);

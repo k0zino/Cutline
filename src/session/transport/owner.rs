@@ -112,6 +112,9 @@ use crate::session::lease::{
     LEASE_DIR, LEASE_FILE, LEASE_SCHEMA_VERSION, LeaseError, LeaseOwner, OWNER_FILE,
 };
 
+mod entry;
+use entry::{EntryInfo, LeaseEntry};
+
 pub const OWNER_PROTOCOL_VERSION: u32 = 1;
 pub const OWNER_DIR_NAME: &str = "owner";
 pub const OWNER_METHOD_PING: &str = "owner.ping";
@@ -245,11 +248,6 @@ struct WorkspaceIdentity {
     owner: FileIdentity,
 }
 
-#[cfg(all(unix, target_os = "macos"))]
-const OWNER_O_NOFOLLOW: i32 = 0x0100;
-#[cfg(all(unix, target_os = "linux"))]
-const OWNER_O_NOFOLLOW: i32 = 0o400000;
-
 fn lease_io(operation: &'static str, path: &Path, source: std::io::Error) -> LeaseError {
     LeaseError::Io {
         operation,
@@ -266,70 +264,42 @@ fn unsafe_lease_error(operation: &'static str, path: &Path, message: &str) -> Le
     )
 }
 
-fn descriptor_path(handle: &fs::File) -> PathBuf {
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsRawFd;
-        #[cfg(target_os = "linux")]
-        {
-            PathBuf::from(format!("/proc/self/fd/{}", handle.as_raw_fd()))
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            PathBuf::from(format!("/dev/fd/{}", handle.as_raw_fd()))
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = handle;
-        PathBuf::new()
-    }
-}
-
 fn validate_regular_metadata(
-    metadata: &fs::Metadata,
+    metadata: &EntryInfo,
     operation: &'static str,
     path: &Path,
 ) -> Result<(), LeaseError> {
-    if metadata.file_type().is_symlink() || !metadata.file_type().is_file() {
+    if !metadata.is_file {
         return Err(unsafe_lease_error(
             operation,
             path,
             "租约文件必须是普通文件，不能是符号链接或其他类型",
         ));
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if metadata.nlink() > 1 {
-            return Err(unsafe_lease_error(operation, path, "租约文件不能是硬链接"));
-        }
+    if metadata.multiple_links {
+        return Err(unsafe_lease_error(operation, path, "租约文件不能是硬链接"));
     }
     Ok(())
 }
 
 #[cfg(unix)]
 fn tighten_pinned_file(
-    fs_path: &Path,
-    label_path: &Path,
-    metadata: &fs::Metadata,
+    entry: LeaseEntry<'_>,
+    metadata: &EntryInfo,
 ) -> Result<(), LeaseError> {
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
-    let mode = metadata.permissions().mode() & 0o777;
+    use std::os::unix::fs::PermissionsExt;
+    let label_path = entry.label;
+    let mode = metadata.permissions.mode() & 0o777;
     if mode == 0o600 {
         return Ok(());
     }
-    let mut read_options = fs::OpenOptions::new();
-    read_options.read(true);
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
-    read_options.custom_flags(OWNER_O_NOFOLLOW);
-    match read_options.open(fs_path) {
+    match entry.open_read() {
         Ok(file) => {
             let fd_metadata = file
                 .metadata()
                 .map_err(|error| lease_io("检查租约文件", label_path, error))?;
-            validate_regular_metadata(&fd_metadata, "检查已打开的租约文件", label_path)?;
-            if fd_metadata.dev() != metadata.dev() || fd_metadata.ino() != metadata.ino() {
+            validate_regular_metadata(&EntryInfo::from(&fd_metadata), "检查已打开的租约文件", label_path)?;
+            if metadata_identity(&fd_metadata) != metadata.identity {
                 return Err(unsafe_lease_error(
                     "校验工作区租约路径",
                     label_path,
@@ -341,17 +311,17 @@ fn tighten_pinned_file(
             Ok(())
         }
         Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-            let current = fs::symlink_metadata(fs_path)
+            let current = entry.metadata()
                 .map_err(|source| lease_io("检查租约文件", label_path, source))?;
             validate_regular_metadata(&current, "检查租约文件", label_path)?;
-            if current.dev() != metadata.dev() || current.ino() != metadata.ino() {
+            if current.identity != metadata.identity {
                 return Err(unsafe_lease_error(
                     "校验工作区租约路径",
                     label_path,
                     "租约文件在收紧权限前发生变化",
                 ));
             }
-            fs::set_permissions(fs_path, fs::Permissions::from_mode(0o600))
+            entry.set_permissions(fs::Permissions::from_mode(0o600))
                 .map_err(|source| lease_io("收紧租约文件权限", label_path, source))?;
             Ok(())
         }
@@ -368,36 +338,28 @@ struct PinnedFileOpen {
 }
 
 fn open_pinned_file(
-    fs_path: &Path,
-    label_path: &Path,
+    entry: LeaseEntry<'_>,
     allow_create: bool,
 ) -> Result<PinnedFileOpen, LeaseError> {
-    let existing = match fs::symlink_metadata(fs_path) {
+    let label_path = entry.label;
+    let existing = match entry.metadata() {
         Ok(metadata) => Some(metadata),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound && allow_create => None,
         Err(error) => return Err(lease_io("检查租约文件", label_path, error)),
     };
     if let Some(metadata) = existing {
         validate_regular_metadata(&metadata, "检查租约文件", label_path)?;
-        let original_permissions = metadata.permissions();
-        let original_identity = metadata_identity(&metadata);
+        let original_identity = metadata.identity;
         #[cfg(unix)]
-        tighten_pinned_file(fs_path, label_path, &metadata)?;
+        tighten_pinned_file(entry, &metadata)?;
+        let original_permissions = metadata.permissions;
         let result = (|| -> Result<(fs::File, Vec<u8>, FileIdentity), LeaseError> {
-            let mut options = fs::OpenOptions::new();
-            options.read(true).write(true).create(false);
-            #[cfg(all(unix, any(target_os = "macos", target_os = "linux")))]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.custom_flags(OWNER_O_NOFOLLOW);
-            }
-            let mut file = options
-                .open(fs_path)
+            let mut file = entry.open_rw()
                 .map_err(|error| lease_io("打开租约文件", label_path, error))?;
             let file_metadata = file
                 .metadata()
                 .map_err(|error| lease_io("检查已打开的租约文件", label_path, error))?;
-            validate_regular_metadata(&file_metadata, "检查已打开的租约文件", label_path)?;
+            validate_regular_metadata(&EntryInfo::from(&file_metadata), "检查已打开的租约文件", label_path)?;
             #[cfg(unix)]
             if metadata_identity(&file_metadata) != original_identity {
                 return Err(unsafe_lease_error(
@@ -440,40 +402,29 @@ fn open_pinned_file(
                 // Restore permissions tightened before an early failure, but
                 // only if the path entry still names the originally inspected
                 // inode (never follow a replacement/symlink).
-                if let Ok(current) = fs::symlink_metadata(fs_path)
-                    && current.file_type().is_file()
-                    && !current.file_type().is_symlink()
-                    && metadata_identity(&current) == original_identity
+                if let Ok(current) = entry.metadata()
+                    && current.is_file
+                    && current.identity == original_identity
                 {
-                    let _ = fs::set_permissions(fs_path, original_permissions.clone());
+                    let _ = entry.set_permissions(original_permissions);
                 }
                 Err(error)
             }
         }
     } else {
-        let mut options = fs::OpenOptions::new();
-        options.read(true).write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            options.custom_flags(OWNER_O_NOFOLLOW);
-        }
-        let file = options
-            .open(fs_path)
+        let file = entry.create_file()
             .map_err(|error| lease_io("创建租约文件", label_path, error))?;
         let file_metadata = match file.metadata() {
             Ok(metadata) => metadata,
             Err(error) => {
                 drop(file);
-                let _ = fs::remove_file(fs_path);
+                let _ = entry.remove_file();
                 return Err(lease_io("检查已打开的租约文件", label_path, error));
             }
         };
         let identity = metadata_identity(&file_metadata);
         let result = (|| -> Result<(), LeaseError> {
-            validate_regular_metadata(&file_metadata, "检查已打开的租约文件", label_path)?;
+            validate_regular_metadata(&EntryInfo::from(&file_metadata), "检查已打开的租约文件", label_path)?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -491,7 +442,7 @@ fn open_pinned_file(
                 identity,
             }),
             Err(error) => {
-                let _ = unlink_pinned_if_same(fs_path, identity);
+                let _ = unlink_pinned_if_same(entry, identity);
                 Err(error)
             }
         }
@@ -522,25 +473,17 @@ fn restore_pinned_file(file: &mut fs::File, bytes: &[u8], permissions: &fs::Perm
     Ok(())
 }
 
-fn read_pinned_owner(path: &Path) -> Option<LeaseOwner> {
+fn read_pinned_owner(entry: LeaseEntry<'_>) -> Option<LeaseOwner> {
     const MAX_LEASE_RECORD_BYTES: usize = 4096;
-    let metadata = fs::symlink_metadata(path).ok()?;
-    if metadata.file_type().is_symlink()
-        || !metadata.file_type().is_file()
-        || metadata.len() > MAX_LEASE_RECORD_BYTES as u64
-    {
+    let metadata = entry.metadata().ok()?;
+    if !metadata.is_file || metadata.multiple_links || metadata.len > MAX_LEASE_RECORD_BYTES as u64 {
         return None;
     }
-    #[cfg(unix)]
+    let file = entry.open_read().ok()?;
+    let opened = EntryInfo::from(&file.metadata().ok()?);
+    if !opened.is_file || opened.multiple_links || opened.identity != metadata.identity
+        || opened.len > MAX_LEASE_RECORD_BYTES as u64
     {
-        use std::os::unix::fs::MetadataExt;
-        if metadata.nlink() > 1 {
-            return None;
-        }
-    }
-    let file = fs::File::open(path).ok()?;
-    let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_LEASE_RECORD_BYTES as u64 {
         return None;
     }
     let mut bytes = Vec::new();
@@ -574,19 +517,16 @@ fn new_lease_owner() -> LeaseOwner {
     }
 }
 
-fn unlink_pinned_if_same(path: &Path, expected: FileIdentity) -> std::io::Result<bool> {
-    let metadata = match fs::symlink_metadata(path) {
+fn unlink_pinned_if_same(entry: LeaseEntry<'_>, expected: FileIdentity) -> std::io::Result<bool> {
+    let metadata = match entry.metadata() {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(error) => return Err(error),
     };
-    if metadata.file_type().is_symlink()
-        || !metadata.file_type().is_file()
-        || metadata_identity(&metadata) != expected
-    {
+    if !metadata.is_file || metadata.identity != expected {
         return Ok(false);
     }
-    fs::remove_file(path)?;
+    entry.remove_file()?;
     Ok(true)
 }
 
@@ -601,43 +541,32 @@ struct LeaseTransaction {
     owner_original_permissions: Option<fs::Permissions>,
 }
 
-/// Service-owned workspace lease pinned by open handles rather than current
-/// pathnames. The `.cutline` directory, lease file and owner sidecar are all
-/// held as open file descriptors; normal release truncates/unlocks only those
-/// exact inodes (never resolving `.cutline` again), so renaming `.cutline`,
-/// replacing it with a symlink, or swapping in another service's `.cutline`
-/// can never truncate a victim file or clear a new owner record. Failed
-/// acquisition rollback restores pre-existing lease/owner bytes and inodes and
-/// removes only files/directory this acquisition actually created.
-
-fn cleanup_created_cutline_path(cutline_fs_path: &Path, cutline_identity: FileIdentity) {
-    if let Ok(metadata) = fs::symlink_metadata(cutline_fs_path)
-        && metadata.file_type().is_dir()
-        && !metadata.file_type().is_symlink()
-        && metadata_identity(&metadata) == cutline_identity
+fn cleanup_created_cutline_path(entry: LeaseEntry<'_>, cutline_identity: FileIdentity) {
+    if let Ok(metadata) = entry.metadata()
+        && metadata.is_dir
+        && metadata.identity == cutline_identity
     {
-        let _ = fs::remove_dir(cutline_fs_path);
+        let _ = entry.remove_dir();
     }
 }
 
 fn restore_early_cutline_failure(
     cutline_dir: &Option<fs::File>,
-    cutline_fs_path: &Path,
+    entry: LeaseEntry<'_>,
     cutline_identity: FileIdentity,
     cutline_created: bool,
     original_permissions: Option<&fs::Permissions>,
 ) {
     if cutline_created {
-        cleanup_created_cutline_path(cutline_fs_path, cutline_identity);
+        cleanup_created_cutline_path(entry, cutline_identity);
     } else if let Some(permissions) = original_permissions {
         if let Some(directory) = cutline_dir {
             let _ = directory.set_permissions(permissions.clone());
-        } else if let Ok(metadata) = fs::symlink_metadata(cutline_fs_path)
-            && metadata.file_type().is_dir()
-            && !metadata.file_type().is_symlink()
-            && metadata_identity(&metadata) == cutline_identity
+        } else if let Ok(metadata) = entry.metadata()
+            && metadata.is_dir
+            && metadata.identity == cutline_identity
         {
-            let _ = fs::set_permissions(cutline_fs_path, permissions.clone());
+            let _ = entry.set_permissions(permissions.clone());
         }
     }
 }
@@ -649,6 +578,9 @@ struct StartupOwnerBackup {
     original_permissions: Option<fs::Permissions>,
 }
 
+/// On Unix, the workspace and `.cutline` handles pin the parent directories
+/// for creation, publication and rollback. Normal release only truncates and
+/// unlocks the exact files opened at acquisition.
 pub(crate) struct PinnedWorkspaceLease {
     lease_file: fs::File,
     owner_file: fs::File,
@@ -673,20 +605,15 @@ impl PinnedWorkspaceLease {
         root_handle: Option<fs::File>,
         root_identity: FileIdentity,
     ) -> Result<Self, LeaseError> {
-        let root_base = root_handle
-            .as_ref()
-            .map(descriptor_path)
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| workspace_path.to_path_buf());
-        let cutline_fs_path = root_base.join(LEASE_DIR);
         let cutline_label = workspace_path.join(LEASE_DIR);
+        let cutline_entry = LeaseEntry::new(&root_handle, &cutline_label);
         let mut cutline_created = false;
         let mut cutline_original_permissions = None;
         let mut cutline_dir_identity: Option<FileIdentity> = None;
         for attempt in 0..3 {
-            match fs::symlink_metadata(&cutline_fs_path) {
+            match cutline_entry.metadata() {
                 Ok(metadata) => {
-                    if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {
+                    if !metadata.is_dir {
                         return Err(unsafe_lease_error(
                             "校验工作区租约路径",
                             &cutline_label,
@@ -694,7 +621,7 @@ impl PinnedWorkspaceLease {
                         ));
                     }
                     if let Some(previous) = cutline_dir_identity
-                        && metadata_identity(&metadata) != previous
+                        && metadata.identity != previous
                     {
                         return Err(unsafe_lease_error(
                             "校验工作区租约路径",
@@ -703,9 +630,9 @@ impl PinnedWorkspaceLease {
                         ));
                     }
                     if cutline_original_permissions.is_none() {
-                        cutline_original_permissions = Some(metadata.permissions());
+                        cutline_original_permissions = Some(metadata.permissions);
                     }
-                    cutline_dir_identity = Some(metadata_identity(&metadata));
+                    cutline_dir_identity = Some(metadata.identity);
                     cutline_created = false;
                     break;
                 }
@@ -713,19 +640,13 @@ impl PinnedWorkspaceLease {
                     if attempt > 0 {
                         return Err(lease_io("创建租约目录", &cutline_label, error));
                     }
-                    let mut builder = fs::DirBuilder::new();
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::DirBuilderExt;
-                        builder.mode(0o700);
-                    }
-                    match builder.create(&cutline_fs_path) {
+                    match cutline_entry.create_dir() {
                         Ok(()) => {
                             cutline_created = true;
                             cutline_original_permissions = None;
-                            let created_metadata = fs::symlink_metadata(&cutline_fs_path)
+                            let created_metadata = cutline_entry.metadata()
                                 .map_err(|error| lease_io("检查租约目录", &cutline_label, error))?;
-                            cutline_dir_identity = Some(metadata_identity(&created_metadata));
+                            cutline_dir_identity = Some(created_metadata.identity);
                             break;
                         }
                         Err(create_error)
@@ -747,12 +668,10 @@ impl PinnedWorkspaceLease {
         let cutline_dir = {
             #[cfg(unix)]
             {
-                let file = fs::OpenOptions::new()
-                    .read(true)
-                    .open(&cutline_fs_path)
+                let file = cutline_entry.open_dir()
                     .map_err(|error| {
                         if cutline_created {
-                            cleanup_created_cutline_path(&cutline_fs_path, cutline_dir_identity);
+                            cleanup_created_cutline_path(cutline_entry, cutline_dir_identity);
                         }
                         lease_io("打开租约目录", &cutline_label, error)
                     })?;
@@ -760,9 +679,6 @@ impl PinnedWorkspaceLease {
                     .metadata()
                     .map_err(|error| lease_io("检查租约目录", &cutline_label, error))?;
                 if !metadata.is_dir() || metadata_identity(&metadata) != cutline_dir_identity {
-                    if let Some(permissions) = &cutline_original_permissions {
-                        let _ = file.set_permissions(permissions.clone());
-                    }
                     return Err(unsafe_lease_error(
                         "校验工作区租约路径",
                         &cutline_label,
@@ -793,15 +709,12 @@ impl PinnedWorkspaceLease {
                         return Err(lease_io("收紧租约目录权限", &cutline_label, error));
                     }
                 }
-                let checked = fs::symlink_metadata(&cutline_fs_path)
+                let checked = cutline_entry.metadata()
                     .map_err(|error| lease_io("检查租约目录", &cutline_label, error))?;
-                if checked.file_type().is_symlink()
-                    || !checked.file_type().is_dir()
-                    || metadata_identity(&checked) != cutline_dir_identity
-                {
+                if !checked.is_dir || checked.identity != cutline_dir_identity {
                     restore_early_cutline_failure(
                         &cutline_dir,
-                        &cutline_fs_path,
+                        cutline_entry,
                         cutline_dir_identity,
                         cutline_created,
                         cutline_original_permissions.as_ref(),
@@ -817,12 +730,11 @@ impl PinnedWorkspaceLease {
             {
                 let _ = &cutline_dir;
                 if let Some(permissions) = &cutline_original_permissions
-                    && let Err(error) =
-                        fs::set_permissions(&cutline_fs_path, permissions.clone())
+                    && let Err(error) = cutline_entry.set_permissions(permissions.clone())
                 {
                     restore_early_cutline_failure(
                         &cutline_dir,
-                        &cutline_fs_path,
+                        cutline_entry,
                         cutline_dir_identity,
                         cutline_created,
                         cutline_original_permissions.as_ref(),
@@ -831,21 +743,16 @@ impl PinnedWorkspaceLease {
                 }
             }
         }
-        let cutline_path = cutline_dir
-            .as_ref()
-            .map(descriptor_path)
-            .filter(|path| !path.as_os_str().is_empty())
-            .unwrap_or_else(|| cutline_fs_path.clone());
-        let label_lease = workspace_path.join(LEASE_DIR).join(LEASE_FILE);
-        let label_owner = workspace_path.join(LEASE_DIR).join(OWNER_FILE);
-        let fs_lease = cutline_path.join(LEASE_FILE);
-        let fs_owner = cutline_path.join(OWNER_FILE);
-        let mut lease_open = match open_pinned_file(&fs_lease, &label_lease, true) {
+        let label_lease = cutline_label.join(LEASE_FILE);
+        let label_owner = cutline_label.join(OWNER_FILE);
+        let fs_lease = LeaseEntry::new(&cutline_dir, &label_lease);
+        let fs_owner = LeaseEntry::new(&cutline_dir, &label_owner);
+        let mut lease_open = match open_pinned_file(fs_lease, true) {
             Ok(opened) => opened,
             Err(error) => {
                 restore_early_cutline_failure(
                     &cutline_dir,
-                    &cutline_fs_path,
+                    cutline_entry,
                     cutline_dir_identity,
                     cutline_created,
                     cutline_original_permissions.as_ref(),
@@ -856,19 +763,19 @@ impl PinnedWorkspaceLease {
         if let Err(lock_error) = lease_open.file.try_lock() {
             match lock_error {
                 fs::TryLockError::WouldBlock => {
-                    let holder = read_pinned_owner(&fs_owner)
-                        .or_else(|| read_pinned_owner(&fs_lease));
+                    let holder = read_pinned_owner(fs_owner)
+                        .or_else(|| read_pinned_owner(fs_lease));
                     if !lease_open.created
                         && let Some(permissions) = &lease_open.original_permissions
                     {
                         let _ = lease_open.file.set_permissions(permissions.clone());
                     }
                     if lease_open.created {
-                        let _ = unlink_pinned_if_same(&fs_lease, lease_open.identity);
+                        let _ = unlink_pinned_if_same(fs_lease, lease_open.identity);
                     }
                     restore_early_cutline_failure(
                         &cutline_dir,
-                        &cutline_fs_path,
+                        cutline_entry,
                         cutline_dir_identity,
                         cutline_created,
                         cutline_original_permissions.as_ref(),
@@ -885,11 +792,11 @@ impl PinnedWorkspaceLease {
                         let _ = lease_open.file.set_permissions(permissions.clone());
                     }
                     if lease_open.created {
-                        let _ = unlink_pinned_if_same(&fs_lease, lease_open.identity);
+                        let _ = unlink_pinned_if_same(fs_lease, lease_open.identity);
                     }
                     restore_early_cutline_failure(
                         &cutline_dir,
-                        &cutline_fs_path,
+                        cutline_entry,
                         cutline_dir_identity,
                         cutline_created,
                         cutline_original_permissions.as_ref(),
@@ -898,7 +805,7 @@ impl PinnedWorkspaceLease {
                 }
             }
         }
-        let owner_open = match open_pinned_file(&fs_owner, &label_owner, true) {
+        let owner_open = match open_pinned_file(fs_owner, true) {
             Ok(opened) => opened,
             Err(error) => {
                 if !lease_open.created
@@ -907,12 +814,12 @@ impl PinnedWorkspaceLease {
                     let _ = lease_open.file.set_permissions(permissions.clone());
                 }
                 if lease_open.created {
-                    let _ = unlink_pinned_if_same(&fs_lease, lease_open.identity);
+                    let _ = unlink_pinned_if_same(fs_lease, lease_open.identity);
                 }
                 let _ = lease_open.file.unlock();
                 restore_early_cutline_failure(
                     &cutline_dir,
-                    &cutline_fs_path,
+                    cutline_entry,
                     cutline_dir_identity,
                     cutline_created,
                     cutline_original_permissions.as_ref(),
@@ -925,19 +832,19 @@ impl PinnedWorkspaceLease {
             Ok(record) => record,
             Err(error) => {
                 if lease_open.created {
-                    let _ = unlink_pinned_if_same(&fs_lease, lease_open.identity);
+                    let _ = unlink_pinned_if_same(fs_lease, lease_open.identity);
                 } else if let Some(permissions) = &lease_open.original_permissions {
                     let _ = lease_open.file.set_permissions(permissions.clone());
                 }
                 if owner_open.created {
-                    let _ = unlink_pinned_if_same(&fs_owner, owner_open.identity);
+                    let _ = unlink_pinned_if_same(fs_owner, owner_open.identity);
                 } else if let Some(permissions) = &owner_open.original_permissions {
                     let _ = owner_open.file.set_permissions(permissions.clone());
                 }
                 let _ = lease_open.file.unlock();
                 restore_early_cutline_failure(
                     &cutline_dir,
-                    &cutline_fs_path,
+                    cutline_entry,
                     cutline_dir_identity,
                     cutline_created,
                     cutline_original_permissions.as_ref(),
@@ -965,7 +872,7 @@ impl PinnedWorkspaceLease {
             owner_file: owner_open.file,
             root_handle,
             cutline_dir,
-            cutline_path,
+            cutline_path: cutline_label,
             workspace_path: workspace_path.to_path_buf(),
             root_identity,
             cutline_identity: cutline_dir_identity,
@@ -1104,29 +1011,29 @@ impl PinnedWorkspaceLease {
             // path. Remove only our newly published owner entry, then restore
             // the original inode/bytes/permissions without overwriting a
             // path that was replaced by someone else.
-            let _ = unlink_pinned_if_same(&backup.owner_fs_path, self.owner_identity);
+            let owner_entry = LeaseEntry::new(&self.cutline_dir, &backup.owner_fs_path);
+            let backup_entry = LeaseEntry::new(&self.cutline_dir, &backup.backup_path);
+            let _ = unlink_pinned_if_same(owner_entry, self.owner_identity);
             let destination_absent = matches!(
-                fs::symlink_metadata(&backup.owner_fs_path),
+                owner_entry.metadata(),
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound
             );
             if destination_absent
-                && let Ok(metadata) = fs::symlink_metadata(&backup.backup_path)
-                && metadata.file_type().is_file()
-                && !metadata.file_type().is_symlink()
-                && metadata_identity(&metadata) == backup.original_identity
+                && let Ok(metadata) = backup_entry.metadata()
+                && metadata.is_file
+                && metadata.identity == backup.original_identity
             {
-                if let Err(error) = fs::rename(&backup.backup_path, &backup.owner_fs_path) {
+                if let Err(error) = backup_entry.rename_to(owner_entry) {
                     eprintln!(
                         "Cutline: 无法恢复原租约持有者记录 {}：{error}",
                         backup.owner_fs_path.display()
                     );
                 } else if let Some(permissions) = &backup.original_permissions
-                    && let Ok(metadata) = fs::symlink_metadata(&backup.owner_fs_path)
-                    && metadata.file_type().is_file()
-                    && !metadata.file_type().is_symlink()
-                    && metadata_identity(&metadata) == backup.original_identity
+                    && let Ok(metadata) = owner_entry.metadata()
+                    && metadata.is_file
+                    && metadata.identity == backup.original_identity
                 {
-                    let _ = fs::set_permissions(&backup.owner_fs_path, permissions.clone());
+                    let _ = owner_entry.set_permissions(permissions.clone());
                 }
             } else if !destination_absent {
                 eprintln!(
@@ -1150,49 +1057,26 @@ impl PinnedWorkspaceLease {
             }
             if self.transaction.owner_created {
                 let _ = unlink_pinned_if_same(
-                    &self.cutline_path.join(OWNER_FILE),
+                    LeaseEntry::new(&self.cutline_dir, &self.cutline_path.join(OWNER_FILE)),
                     self.owner_identity,
                 );
             }
         }
         if self.transaction.lease_created {
             let _ = unlink_pinned_if_same(
-                &self.cutline_path.join(LEASE_FILE),
+                LeaseEntry::new(&self.cutline_dir, &self.cutline_path.join(LEASE_FILE)),
                 self.lease_identity,
             );
         }
-        if let Some(permissions) = &self.transaction.dir_original_permissions {
-            if let Some(directory) = &self.cutline_dir {
-                let _ = directory.set_permissions(permissions.clone());
-            } else {
-                let path = self.workspace_path.join(LEASE_DIR);
-                if let Ok(metadata) = fs::symlink_metadata(&path)
-                    && metadata.file_type().is_dir()
-                    && !metadata.file_type().is_symlink()
-                    && metadata_identity(&metadata) == self.cutline_identity
-                {
-                    let _ = fs::set_permissions(&path, permissions.clone());
-                }
-            }
-        }
+        restore_early_cutline_failure(
+            &self.cutline_dir,
+            LeaseEntry::new(&self.root_handle, &self.cutline_path),
+            self.cutline_identity,
+            self.transaction.dir_created,
+            self.transaction.dir_original_permissions.as_ref(),
+        );
         let _ = self.lease_file.unlock();
         self.active = false;
-        if self.transaction.dir_created {
-            let root_base = self
-                .root_handle
-                .as_ref()
-                .map(descriptor_path)
-                .filter(|path| !path.as_os_str().is_empty())
-                .unwrap_or_else(|| self.workspace_path.clone());
-            let entry = root_base.join(LEASE_DIR);
-            if let Ok(metadata) = fs::symlink_metadata(&entry)
-                && metadata.file_type().is_dir()
-                && !metadata.file_type().is_symlink()
-                && metadata_identity(&metadata) == self.cutline_identity
-            {
-                let _ = fs::remove_dir(&entry);
-            }
-        }
     }
 
     pub(crate) fn rollback(mut self) {
@@ -1226,8 +1110,8 @@ impl PinnedWorkspaceLease {
         if self.committed {
             return Ok(());
         }
-        let label_lease = self.workspace_path.join(LEASE_DIR).join(LEASE_FILE);
-        let label_owner = self.workspace_path.join(LEASE_DIR).join(OWNER_FILE);
+        let label_lease = self.cutline_path.join(LEASE_FILE);
+        let label_owner = self.cutline_path.join(OWNER_FILE);
         #[cfg(unix)]
         if let Err(error) = write_pinned_file(&mut self.lease_file, &self.record, &label_lease) {
             self.rollback_in_place();
@@ -1237,19 +1121,11 @@ impl PinnedWorkspaceLease {
             self.rollback_in_place();
             return Err(self.stale_identity_error());
         }
-        let owner_fs_path = self.cutline_path.join(OWNER_FILE);
+        let owner_entry = LeaseEntry::new(&self.cutline_dir, &label_owner);
         let temp_name = format!(".owner-{}.tmp", Uuid::new_v4().simple());
         let temp_path = self.cutline_path.join(&temp_name);
-        let mut options = fs::OpenOptions::new();
-        options.read(true).write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-            #[cfg(any(target_os = "macos", target_os = "linux"))]
-            options.custom_flags(OWNER_O_NOFOLLOW);
-        }
-        let mut temp_file = match options.open(&temp_path) {
+        let temp_entry = LeaseEntry::new(&self.cutline_dir, &temp_path);
+        let mut temp_file = match temp_entry.create_file() {
             Ok(file) => file,
             Err(source) => {
                 self.rollback_in_place();
@@ -1260,14 +1136,14 @@ impl PinnedWorkspaceLease {
             &match temp_file.metadata() {
                 Ok(metadata) => metadata,
                 Err(source) => {
-                    let _ = fs::remove_file(&temp_path);
+                    let _ = temp_entry.remove_file();
                     self.rollback_in_place();
                     return Err(lease_io("检查租约持有者记录临时文件", &label_owner, source));
                 }
             },
         );
         if let Err(error) = write_pinned_file(&mut temp_file, &self.record, &label_owner) {
-            let _ = unlink_pinned_if_same(&temp_path, temp_identity);
+            let _ = unlink_pinned_if_same(temp_entry, temp_identity);
             self.rollback_in_place();
             return Err(error);
         }
@@ -1276,7 +1152,7 @@ impl PinnedWorkspaceLease {
             use std::os::unix::fs::PermissionsExt;
             if temp_file.metadata().ok().is_none_or(|metadata| metadata.permissions().mode() & 0o777 != 0o600) {
                 if let Err(source) = temp_file.set_permissions(fs::Permissions::from_mode(0o600)) {
-                    let _ = unlink_pinned_if_same(&temp_path, temp_identity);
+                    let _ = unlink_pinned_if_same(temp_entry, temp_identity);
                     self.rollback_in_place();
                     return Err(lease_io("收紧租约持有者记录权限", &label_owner, source));
                 }
@@ -1284,7 +1160,7 @@ impl PinnedWorkspaceLease {
         }
         let _ = temp_file.sync_all();
         if !self.matches_current_workspace() {
-            let _ = unlink_pinned_if_same(&temp_path, temp_identity);
+            let _ = unlink_pinned_if_same(temp_entry, temp_identity);
             self.rollback_in_place();
             return Err(self.stale_identity_error());
         }
@@ -1292,25 +1168,26 @@ impl PinnedWorkspaceLease {
             let backup_path = self
                 .cutline_path
                 .join(format!(".owner-startup-{}.bak", Uuid::new_v4().simple()));
-            if let Err(source) = fs::rename(&owner_fs_path, &backup_path) {
-                let _ = unlink_pinned_if_same(&temp_path, temp_identity);
+            let backup_entry = LeaseEntry::new(&self.cutline_dir, &backup_path);
+            if let Err(source) = owner_entry.rename_to(backup_entry) {
+                let _ = unlink_pinned_if_same(temp_entry, temp_identity);
                 self.rollback_in_place();
                 return Err(lease_io("备份原租约持有者记录", &label_owner, source));
             }
-            if let Err(source) = fs::rename(&temp_path, &owner_fs_path) {
-                let _ = fs::rename(&backup_path, &owner_fs_path);
-                let _ = unlink_pinned_if_same(&temp_path, temp_identity);
+            if let Err(source) = temp_entry.rename_to(owner_entry) {
+                let _ = backup_entry.rename_to(owner_entry);
+                let _ = unlink_pinned_if_same(temp_entry, temp_identity);
                 self.rollback_in_place();
                 return Err(lease_io("发布租约持有者记录", &label_owner, source));
             }
             self.startup_owner_backup = Some(StartupOwnerBackup {
-                owner_fs_path,
+                owner_fs_path: label_owner,
                 backup_path,
                 original_identity: self.owner_identity,
                 original_permissions: self.transaction.owner_original_permissions.clone(),
             });
-        } else if let Err(source) = fs::rename(&temp_path, &owner_fs_path) {
-            let _ = unlink_pinned_if_same(&temp_path, temp_identity);
+        } else if let Err(source) = temp_entry.rename_to(owner_entry) {
+            let _ = unlink_pinned_if_same(temp_entry, temp_identity);
             self.rollback_in_place();
             return Err(lease_io("发布租约持有者记录", &label_owner, source));
         }
@@ -1328,13 +1205,12 @@ impl PinnedWorkspaceLease {
         let Some(backup) = self.startup_owner_backup.take() else {
             return;
         };
-        match fs::symlink_metadata(&backup.backup_path) {
+        let backup_entry = LeaseEntry::new(&self.cutline_dir, &backup.backup_path);
+        match backup_entry.metadata() {
             Ok(metadata)
-                if metadata.file_type().is_file()
-                    && !metadata.file_type().is_symlink()
-                    && metadata_identity(&metadata) == backup.original_identity =>
+                if metadata.is_file && metadata.identity == backup.original_identity =>
             {
-                if let Err(error) = fs::remove_file(&backup.backup_path) {
+                if let Err(error) = backup_entry.remove_file() {
                     eprintln!(
                         "Cutline: 无法清理启动租约旧记录备份 {}：{error}",
                         backup.backup_path.display()
@@ -5338,6 +5214,59 @@ mod tests {
         media::{EngineStatus, Engines},
         store::Store,
     };
+
+    #[cfg(unix)]
+    #[test]
+    fn lease_rollback_cleans_only_the_original_workspace_after_a_move() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        let moved = temp.path().join("moved");
+        fs::create_dir(&workspace).unwrap();
+        let lease = PinnedWorkspaceLease::acquire_for_path(&workspace).unwrap();
+        fs::rename(&workspace, &moved).unwrap();
+        let replacement = workspace.join(LEASE_DIR);
+        fs::create_dir_all(&replacement).unwrap();
+        fs::write(replacement.join(LEASE_FILE), b"replacement").unwrap();
+
+        lease.rollback();
+        assert!(!moved.join(LEASE_DIR).exists());
+        assert_eq!(fs::read(replacement.join(LEASE_FILE)).unwrap(), b"replacement");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn startup_rollback_restores_the_original_owner_in_a_renamed_directory() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("project");
+        let directory = workspace.join(LEASE_DIR);
+        let moved = workspace.join("old");
+        let replacement = temp.path().join("replacement");
+        fs::create_dir_all(&directory).unwrap();
+        fs::write(directory.join(LEASE_FILE), b"old lease").unwrap();
+        let owner = directory.join(OWNER_FILE);
+        fs::write(&owner, b"old owner").unwrap();
+        fs::set_permissions(&owner, fs::Permissions::from_mode(0o400)).unwrap();
+        let original = metadata_identity(&fs::metadata(&owner).unwrap());
+        let mut lease = PinnedWorkspaceLease::acquire_for_path(&workspace).unwrap();
+        lease.commit_startup().unwrap();
+        assert_ne!(metadata_identity(&fs::metadata(&owner).unwrap()), original);
+
+        fs::rename(&directory, &moved).unwrap();
+        fs::create_dir(&replacement).unwrap();
+        fs::write(replacement.join(OWNER_FILE), b"other owner").unwrap();
+        symlink(&replacement, &directory).unwrap();
+        lease.rollback_startup();
+
+        let restored = fs::metadata(moved.join(OWNER_FILE)).unwrap();
+        assert_eq!(metadata_identity(&restored), original);
+        assert_eq!(restored.permissions().mode() & 0o777, 0o400);
+        assert_eq!(fs::read(moved.join(OWNER_FILE)).unwrap(), b"old owner");
+        assert_eq!(fs::read(moved.join(LEASE_FILE)).unwrap(), b"old lease");
+        assert_eq!(fs::read_dir(moved).unwrap().count(), 2);
+        assert_eq!(fs::read(&owner).unwrap(), b"other owner");
+    }
 
     #[test]
     fn worker_panic_is_isolated_and_pool_keeps_serving() {
