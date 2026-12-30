@@ -322,3 +322,4 @@
 - **导航**　`Ctrl/⌘ + K` 可按项目名、工作区文件夹名搜索，`Ctrl/⌘ + B` 可完全隐藏或展开侧栏。默认预览时自动收起。窗口宽度小于 820 像素，或预览开启且宽度小于 1220 像素时，改用临时抽屉。`/api/appearance` 保存主题和侧栏模式，兼容桌面服务每次启动更换端口。
 - **验证**　前端测试 73 项通过。根仓库 Rust 串行测试 898 项通过、11 项忽略。Chromium 复验项目搜索、草稿、手剪、字幕、历史版、三种导出和 79 项审片检查。Linux Tauri 在 Xvfb 中使用隔离的 GStreamer 插件，两次重启分别恢复隐藏和展开；混合拖放、同名文件保留、只读报错后重试三种导出通过。示例使用合成素材和本机模拟模型。macOS 图形界面和 Final Cut Pro 导入待真机验证。
 - **导出标记**　`c1b9eb4` 修复 Unix 清理过期标记时文件身份可能复用的问题，补充原地刷新保护。测试用 `File::set_modified` 修改时间，移除对 GNU `touch -d` 的依赖。
+- **MCP 启动权限**　[构建 `41e80e5`](https://github.com/k0zino/Cutline/actions/runs/52759339610) 时，Linux `host_integrations` 发现六个 `cutline-mcp` 脚本在 Git 中缺少执行位。本地 `core.filemode=false`，工作区脚本本身可以执行。已将这六个文件的 Git 模式改为 `100755`，用 `git checkout-index` 在独立目录检出全部七个副本，逐一启动并完成 MCP `initialize`。`host_integrations` 和 `mcp_stdio` 共 36 项通过。
