@@ -17,10 +17,11 @@
 //! ours. Each publisher holds an exclusive OS file lock on its staging file
 //! from creation until rename/cleanup; on Unix staging creation and recovery
 //! also coordinate through a shared/exclusive OS lock on the parent directory,
-//! so recovery cannot observe a half-created publisher. On Windows (not
-//! exercised on macOS) the same coordination uses a hidden
+//! so recovery cannot observe a half-created publisher. On Windows
+//! the same coordination uses a hidden
 //! `.cutline-publish.lock` file in the target directory (shared for staging,
-//! exclusive for recovery); it is left in place and ignored by recovery.
+//! exclusive for recovery and final replacement); it is left in place and
+//! ignored by recovery.
 //! Every staging allocation is wrapped in a drop guard, so errors and reader
 //! panics unwind through cleanup that removes the staging file (best effort;
 //! a read-only directory can still prevent removal).
@@ -40,8 +41,8 @@
 //! automatic pass; an explicit `recover(dir)` treats such a file as owned
 //! staging per the naming convention.
 //!
-//! `overwrite = false` is checked before staging and again before rename, but
-//! the final rename is not an atomic no-replace operation (no portable
+//! `overwrite = false` is checked before staging and again before rename. On
+//! Unix the final rename is not an atomic no-replace operation (no portable
 //! `RENAME_NOREPLACE`); a concurrent creator between the second check and the
 //! rename can be replaced. This documented TOCTOU only affects the
 //! non-overwrite policy; the replacement itself remains atomic.
@@ -433,7 +434,7 @@ impl ArtifactPublisher {
 
     fn publish_validated<R: Read>(
         target: &Path,
-        mut reader: R,
+        reader: R,
         options: ValidatedOptions,
         source_hint: Option<&Path>,
     ) -> Result<PublishedArtifact, PublishError> {
@@ -480,7 +481,7 @@ impl ArtifactPublisher {
             &parent,
             &stage_path,
             stage_file,
-            &mut reader,
+            reader,
             target,
             &options,
             source_hint,
@@ -523,6 +524,16 @@ impl Drop for StagingGuard {
 /// be resolved does the exact parent/name comparison apply.
 fn path_is_excluded_target(exclude: &Path, candidate: &Path, directory: &Path) -> bool {
     if exclude == candidate {
+        return true;
+    }
+    // Windows may preserve the caller's spelling in canonical paths. Both
+    // names come from the same directory, and staging names are ASCII. Keep
+    // ambiguous entries unless the differently cased target is absent.
+    #[cfg(windows)]
+    if let (Some(left), Some(right)) = (exclude.file_name(), candidate.file_name())
+        && left.eq_ignore_ascii_case(right)
+        && !matches!(exclude.try_exists(), Ok(false))
+    {
         return true;
     }
     #[cfg(unix)]
@@ -1057,18 +1068,21 @@ fn run_publish<R: Read>(
     parent: &Path,
     stage_path: &Path,
     mut file: File,
-    reader: &mut R,
+    mut reader: R,
     target: &Path,
     options: &ValidatedOptions,
     source_hint: Option<&Path>,
 ) -> Result<PublishedArtifact, PublishError> {
     let (bytes_written, sha256) = write_stage(
         &mut file,
-        reader,
+        &mut reader,
         stage_path,
         options.expected_sha256.as_deref(),
         source_hint,
     )?;
+    // A file can be published onto itself. Windows needs the source handle
+    // closed before replacing that same directory entry.
+    drop(reader);
 
     #[cfg(unix)]
     {
@@ -1081,6 +1095,10 @@ fn run_publish<R: Read>(
             })?;
     }
 
+    // Keep automatic recovery out of the gap between closing the staging
+    // handle and moving the file, including any Windows sharing retries.
+    #[cfg(windows)]
+    let _directory_lock = lock_directory(parent, true);
     let state = inspect_target(target)?;
     match state {
         TargetState::Directory => {
@@ -1118,11 +1136,13 @@ fn run_publish<R: Read>(
         drop(file);
         result
     };
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     let rename_result = {
         drop(file);
-        replace_file(stage_path, target)
+        replace_file(stage_path, target, options.overwrite)
     };
+    #[cfg(not(any(unix, windows)))]
+    let rename_result = replace_file(stage_path, target);
     rename_result?;
     sync_parent_directory(parent);
 
@@ -1278,7 +1298,7 @@ unsafe extern "system" {
 }
 
 #[cfg(windows)]
-fn replace_file(stage: &Path, target: &Path) -> Result<(), PublishError> {
+fn replace_file(stage: &Path, target: &Path, overwrite: bool) -> Result<(), PublishError> {
     const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
     const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
 
@@ -1292,17 +1312,22 @@ fn replace_file(stage: &Path, target: &Path) -> Result<(), PublishError> {
 
     let from = wide(stage);
     let to = wide(target);
-    let ok = unsafe {
-        MoveFileExW(
-            from.as_ptr(),
-            to.as_ptr(),
-            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-        )
+    let flags = MOVEFILE_WRITE_THROUGH | if overwrite { MOVEFILE_REPLACE_EXISTING } else { 0 };
+    // A short-lived reader (e.g. a preview or indexer) can prevent an atomic
+    // replacement. Only retry sharing/access failures, never remove the target.
+    let mut attempts = 0;
+    let code = loop {
+        let ok = unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), flags) };
+        if ok != 0 {
+            return Ok(());
+        }
+        let code = unsafe { GetLastError() };
+        if !matches!(code, 5 | 32 | 33) || attempts >= 30 {
+            break code;
+        }
+        attempts += 1;
+        std::thread::sleep(std::time::Duration::from_millis(5));
     };
-    if ok != 0 {
-        return Ok(());
-    }
-    let code = unsafe { GetLastError() };
     match code {
         // Access denied / sharing violation / lock violation
         5 | 32 | 33 => Err(PublishError::TargetBusy {

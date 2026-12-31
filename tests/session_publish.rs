@@ -929,6 +929,10 @@ fn concurrent_process_publishers_always_expose_one_complete_version() {
                 sha256_hex(&observed)
             );
         }
+        // MoveFileExW can only replace a closed destination. Leave an
+        // interval between reads instead of starving both writers on Windows.
+        #[cfg(windows)]
+        thread::sleep(Duration::from_millis(1));
     }
     assert!(done_a && done_b, "publisher children did not finish in time");
     finish_child(child_a, "publisher A");
