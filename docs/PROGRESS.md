@@ -6,7 +6,7 @@
 
 **2026-12-31 · [Vibe Cut 第一阶段](VIBE_CUT.md)**　Linux 桌面已能在同一窗口看素材、聊多个选区、回看建议和手剪建版。新版[首页](images/new-project.png)和[工作台](images/vibe-cut-dark.png)使用蓝紫和薄荷青两组强调色。下一步按[桌面复验](VERIFY.md#vibe-cut-桌面复验)试一段真实中文口播与一段录屏，再决定第二阶段的优先级。真实模型遵从性、Mac 图形界面、FCP 和 CuteCube 联调尚待验证。
 
-**跨平台复验**　[311a7cf 的构建记录](https://github.com/k0zino/Cutline/actions/runs/52884642200)中，macOS、Linux 各 905 项核心测试通过、11 项忽略。Windows 的测试编译错误被同一步最后的成功构建掩盖，后续 CI 已把检查、测试、发布构建拆开，核对结果时看各平台的 `Test Rust core`。旧 Linux AppImage 缺少可用的播放插件；启用 `bundleMediaFramework` 后，本机用包内 GStreamer 插件在 WebKit 中播放合成样片，核对 MP4、中文字幕和 FCPXML 下载。Windows 和 macOS 的窗口交互仍需实机复验。
+**跨平台复验**　CI 已把检查、测试、发布构建拆开，核对结果时看各平台的 `Test Rust core`。[b8e4989 的 Linux 打包任务](https://github.com/k0zino/Cutline/actions/runs/52889667342/job/163738332422)通过了包内 GStreamer 插件的 H.264 解码检查。本机也用新版 AppImage 在 WebKit 中播放合成样片，核对 MP4、中文字幕和 FCPXML 下载。Windows 已补充盘符 URI、硬链接去重与覆盖保护、命名管道、文件锁和 Git 换行符测试，按[验证说明](VERIFY.md)在原生系统复验。Windows 和 macOS 的窗口交互仍需实机检查。
 
 ### 历史任务交接
 

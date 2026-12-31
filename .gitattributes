@@ -1,0 +1,3 @@
+# Host packages compare skill contents byte-for-byte and execute POSIX wrappers.
+integrations/**/SKILL.md text eol=lf
+integrations/**/bin/cutline-mcp text eol=lf

@@ -27,6 +27,8 @@ cargo build --manifest-path src-tauri/Cargo.toml --locked
 
 前端测试命令使用支持直接运行 TypeScript 的 Node.js 版本（如 Node 24）。在 Node 22.12 上需加 `--experimental-strip-types`。Rust 目标测试可先用 `cargo test --locked -- --list` 查真实名称，选中后运行并确认执行数量大于零。只改 Rust 且静态资源已齐全、前端无变化时可复用已有构建。不要为了通过测试生成假的前端空文件。
 
+**Windows 原生复验**：在 NTFS 工作区准备 Python 3（命令 `python`）、FFmpeg、FFprobe 和中文字体，完成前端构建后运行 `cargo test --locked --no-fail-fast`。检查并发导出时旧文件是否完整、工作区锁是否独占、工程搬移后带中文和空格的 `file:///C:/…` 引用能否重连。`LockFileEx` 会阻止其他句柄读取锁定区域，持有者信息从 `.cutline/workspace.lease.owner` 读取。导出目录内空的 `.cutline-publish.lock` 用于进程间协调，保留该文件。Git 检出时，`integrations/` 下的 `SKILL.md` 和 `bin/cutline-mcp` 应保留 LF 换行，可用 `git ls-files --eol` 核对。
+
 ### S 的可用入口
 
 下面是 macOS 或 Linux 在已安装 FFmpeg、FFprobe 等依赖时的示例。先看相应脚本的环境要求。Rust 测试成功并不保证磁盘上的服务程序已经更新。
