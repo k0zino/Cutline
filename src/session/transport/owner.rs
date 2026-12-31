@@ -339,12 +339,12 @@ struct PinnedFileOpen {
 
 fn open_pinned_file(
     entry: LeaseEntry<'_>,
-    allow_create: bool,
+    snapshot_contents: bool,
 ) -> Result<PinnedFileOpen, LeaseError> {
     let label_path = entry.label;
     let existing = match entry.metadata() {
         Ok(metadata) => Some(metadata),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound && allow_create => None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
         Err(error) => return Err(lease_io("检查租约文件", label_path, error)),
     };
     if let Some(metadata) = existing {
@@ -377,12 +377,12 @@ fn open_pinned_file(
                 }
             }
             let mut bytes = Vec::new();
-            file.seek(SeekFrom::Start(0))
-                .map_err(|error| lease_io("读取租约文件", label_path, error))?;
-            file.read_to_end(&mut bytes)
-                .map_err(|error| lease_io("读取租约文件", label_path, error))?;
-            file.seek(SeekFrom::Start(0))
-                .map_err(|error| lease_io("定位租约文件", label_path, error))?;
+            if snapshot_contents {
+                file.read_to_end(&mut bytes)
+                    .map_err(|error| lease_io("读取租约文件", label_path, error))?;
+                file.seek(SeekFrom::Start(0))
+                    .map_err(|error| lease_io("定位租约文件", label_path, error))?;
+            }
             let identity = metadata_identity(
                 &file
                     .metadata()
@@ -394,7 +394,7 @@ fn open_pinned_file(
             Ok((file, bytes, identity)) => Ok(PinnedFileOpen {
                 file,
                 created: false,
-                original_bytes: Some(bytes),
+                original_bytes: snapshot_contents.then_some(bytes),
                 original_permissions: Some(original_permissions),
                 identity,
             }),
@@ -583,7 +583,7 @@ struct StartupOwnerBackup {
 /// unlocks the exact files opened at acquisition.
 pub(crate) struct PinnedWorkspaceLease {
     lease_file: fs::File,
-    owner_file: fs::File,
+    owner_file: Option<fs::File>,
     root_handle: Option<fs::File>,
     cutline_dir: Option<fs::File>,
     cutline_path: PathBuf,
@@ -747,7 +747,9 @@ impl PinnedWorkspaceLease {
         let label_owner = cutline_label.join(OWNER_FILE);
         let fs_lease = LeaseEntry::new(&cutline_dir, &label_lease);
         let fs_owner = LeaseEntry::new(&cutline_dir, &label_owner);
-        let mut lease_open = match open_pinned_file(fs_lease, true) {
+        // Only Unix mirrors the owner in the lock file. Reading it before
+        // try_lock on Windows can turn contention into ERROR_LOCK_VIOLATION.
+        let mut lease_open = match open_pinned_file(fs_lease, cfg!(unix)) {
             Ok(opened) => opened,
             Err(error) => {
                 restore_early_cutline_failure(
@@ -869,7 +871,7 @@ impl PinnedWorkspaceLease {
         };
         Ok(Self {
             lease_file: lease_open.file,
-            owner_file: owner_open.file,
+            owner_file: Some(owner_open.file),
             root_handle,
             cutline_dir,
             cutline_path: cutline_label,
@@ -1013,6 +1015,8 @@ impl PinnedWorkspaceLease {
             // path that was replaced by someone else.
             let owner_entry = LeaseEntry::new(&self.cutline_dir, &backup.owner_fs_path);
             let backup_entry = LeaseEntry::new(&self.cutline_dir, &backup.backup_path);
+            #[cfg(windows)]
+            drop(self.owner_file.take());
             let _ = unlink_pinned_if_same(owner_entry, self.owner_identity);
             let destination_absent = matches!(
                 owner_entry.metadata(),
@@ -1048,12 +1052,13 @@ impl PinnedWorkspaceLease {
             }
         } else {
             if !self.transaction.owner_created
+                && let Some(owner_file) = &mut self.owner_file
                 && let (Some(bytes), Some(permissions)) = (
                     &self.transaction.owner_original_bytes,
                     &self.transaction.owner_original_permissions,
                 )
             {
-                let _ = restore_pinned_file(&mut self.owner_file, bytes, permissions);
+                let _ = restore_pinned_file(owner_file, bytes, permissions);
             }
             if self.transaction.owner_created {
                 let _ = unlink_pinned_if_same(
@@ -1164,6 +1169,12 @@ impl PinnedWorkspaceLease {
             self.rollback_in_place();
             return Err(self.stale_identity_error());
         }
+        // Windows can reject replacement while the destination is open.
+        // Only release the old diagnostic record. The separate lease file
+        // stays locked throughout, and failed publication leaves the original
+        // bytes untouched. Keep the new handle for cleanup after the rename.
+        #[cfg(windows)]
+        drop(self.owner_file.take());
         if preserve_owner_inode && !self.transaction.owner_created {
             let backup_path = self
                 .cutline_path
@@ -1191,7 +1202,7 @@ impl PinnedWorkspaceLease {
             self.rollback_in_place();
             return Err(lease_io("发布租约持有者记录", &label_owner, source));
         }
-        self.owner_file = temp_file;
+        self.owner_file = Some(temp_file);
         self.owner_identity = temp_identity;
         self.committed = true;
         Ok(())
@@ -1244,8 +1255,10 @@ impl Drop for PinnedWorkspaceLease {
         }
         // Only operate on the exact open inodes captured at acquisition; no
         // path resolution through `.cutline` or workspace directories.
-        let _ = self.owner_file.set_len(0);
-        let _ = self.owner_file.sync_all();
+        if let Some(owner_file) = &self.owner_file {
+            let _ = owner_file.set_len(0);
+            let _ = owner_file.sync_all();
+        }
         #[cfg(unix)]
         {
             let _ = self.lease_file.set_len(0);
@@ -5229,6 +5242,29 @@ mod tests {
         media::{EngineStatus, Engines},
         store::Store,
     };
+
+    #[test]
+    fn pinned_lease_publishes_a_readable_owner_and_reopens() {
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().canonicalize().unwrap();
+        let directory = workspace.join(LEASE_DIR);
+        let owner_path = directory.join(OWNER_FILE);
+        for _ in 0..2 {
+            let mut lease = PinnedWorkspaceLease::acquire_for_path(&workspace).unwrap();
+            lease.commit().expect("publish owner record");
+            let owner: LeaseOwner = serde_json::from_slice(&fs::read(&owner_path).unwrap()).unwrap();
+            assert_eq!(owner.pid(), std::process::id());
+            let Err(LeaseError::Busy { holder, .. }) =
+                PinnedWorkspaceLease::acquire_for_path(&workspace)
+            else {
+                panic!("the committed lease must stay exclusive");
+            };
+            assert_eq!(holder.as_ref(), Some(&owner));
+            drop(lease);
+            assert!(fs::read(&owner_path).unwrap().is_empty());
+            assert_eq!(fs::read_dir(&directory).unwrap().count(), 2);
+        }
+    }
 
     #[cfg(unix)]
     #[test]
