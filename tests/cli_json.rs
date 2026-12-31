@@ -346,6 +346,32 @@ async fn open_empty_directory_is_idempotent_canonical_and_locatable() {
     assert_eq!(listed[0].created, None);
 }
 
+#[cfg(windows)]
+#[test]
+fn legacy_drive_path_reopens_the_same_project_without_rewriting_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("旧工作区");
+    let data = temp.path().join("data");
+    fs::create_dir(&folder).unwrap();
+    let opened = assert_success(&run_project("open", &folder, Some(&data)));
+    let id = opened["project"]["id"].as_str().unwrap();
+    let manifest = data.join("projects").join(id).join("project.json");
+    let mut saved: Value = serde_json::from_slice(&fs::read(&manifest).unwrap()).unwrap();
+    let canonical = folder.canonicalize().unwrap();
+    let legacy = canonical.to_str().unwrap().strip_prefix(r"\\?\").unwrap();
+    saved["workspace_dir"] = json!(legacy);
+    let original = serde_json::to_vec(&saved).unwrap();
+    fs::write(&manifest, &original).unwrap();
+
+    for command in ["locate", "open"] {
+        let result = assert_success(&run_project(command, &folder, Some(&data)));
+        assert_eq!(result["project"]["id"], id);
+        assert_eq!(result["project"]["workspace_dir"], json!(canonical));
+        assert_eq!(fs::read(&manifest).unwrap(), original);
+    }
+    assert_eq!(project_dir_count(&data), 1);
+}
+
 #[tokio::test]
 async fn open_indexes_workspace_docs_without_ffmpeg_or_duplicate_writes() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -1013,8 +1039,12 @@ async fn whitespace_only_cutline_data_is_rejected_without_creating_blank_dirs() 
             assert!(entries.is_empty(), "whitespace CUTLINE_DATA must not create any directory: {entries:?}");
         }
     }
-    assert!(!temp.path().join("   ").exists());
-    assert!(!temp.path().join("\t\n").exists());
+    // Win32 trims trailing spaces, so probing a blank child path can report
+    // the parent itself. Check actual directory entries on all platforms.
+    for entry in fs::read_dir(temp.path()).unwrap() {
+        let name = entry.unwrap().file_name();
+        assert!(!name.to_string_lossy().trim().is_empty(), "{name:?}");
+    }
 
     // --data still takes precedence over an invalid whitespace CUTLINE_DATA.
     let chosen = temp.path().join("chosen-data");

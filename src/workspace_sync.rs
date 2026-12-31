@@ -69,16 +69,9 @@ pub struct SyncSummary {
 }
 
 pub fn clean_canonical_path(path: &Path) -> anyhow::Result<PathBuf> {
-    let canon = fs::canonicalize(path).with_context(|| format!("找不到目录：{}", path.display()))?;
-    #[cfg(windows)]
-    {
-        if let Some(s) = canon.to_str()
-            && let Some(stripped) = s.strip_prefix(r"\\?\")
-        {
-            return Ok(PathBuf::from(stripped));
-        }
-    }
-    Ok(canon)
+    // Use the same representation as Store, leases and canonicalized imports.
+    // Stripping the Windows prefix also turns UNC paths into relative paths.
+    fs::canonicalize(path).with_context(|| format!("找不到目录：{}", path.display()))
 }
 
 pub fn expand_user_path(raw: &str) -> PathBuf {

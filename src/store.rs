@@ -153,6 +153,19 @@ impl Store {
                 }
                 continue;
             }
+            // Older Windows builds persisted canonical drive paths without
+            // their verbatim prefix. Restore only that prefix in memory; never
+            // follow a redirected folder or rewrite a manifest on open.
+            #[cfg(windows)]
+            if let Some(path) = &mut project.workspace_dir
+                && path.is_absolute()
+                && let Some(std::path::Component::Prefix(prefix)) = path.components().next()
+                && matches!(prefix.kind(), std::path::Prefix::Disk(_))
+            {
+                let mut verbatim = std::ffi::OsString::from(r"\\?\");
+                verbatim.push(path.as_os_str());
+                *path = PathBuf::from(verbatim);
+            }
             if let Some(turn) = project.turns.last_mut().filter(|turn| turn.status == Status::Running) {
                 turn.finish(Status::Stopped, Some("上次运行已中断，可以继续发送消息。".into()));
                 persist(&dir, &project)?;
