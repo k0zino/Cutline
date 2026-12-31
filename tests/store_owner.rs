@@ -702,6 +702,26 @@ fn owner_channel_socket(data: &Path) -> PathBuf {
     owner_channel_dir(data).expect("channel dir").join(SOCKET_FILE)
 }
 
+// These tests install fake sockets, files and symlinks. Keep them inside the
+// fixture even when TMPDIR is long enough to route a socket to the shared
+// /tmp/cutline-owner-<uid> fallback. Darwin allows 103 bytes before the NUL.
+fn local_channel_tempdir() -> tempfile::TempDir {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let longest = temp
+        .path()
+        .canonicalize()
+        .unwrap()
+        .join("data-socket-link/owner")
+        .join(SOCKET_FILE);
+    if longest.as_os_str().len() <= 103 {
+        return temp;
+    }
+    tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in("/tmp")
+        .expect("short private socket fixture")
+}
+
 #[cfg(target_os = "linux")]
 fn listening_tcp_for_pid(pid: u32) -> Vec<(String, u16)> {
     let mut inodes = HashSet::new();
@@ -982,7 +1002,7 @@ fn locked_store_without_owner_preserves_store_locked_and_lock_file() {
 #[test]
 fn unsafe_occupied_and_spoofed_owner_endpoints_fail_structurally_without_touching_files() {
     let _serial = serial();
-    let temp = tempfile::tempdir().expect("tempdir");
+    let temp = local_channel_tempdir();
 
     // (a) symlink occupying the channel directory
     {
@@ -1130,10 +1150,8 @@ fn unsafe_occupied_and_spoofed_owner_endpoints_fail_structurally_without_touchin
 #[test]
 fn server_start_releases_store_lock_and_preserves_occupants_when_owner_endpoint_unavailable() {
     let _serial = serial();
-    let temp = tempfile::tempdir().expect("tempdir");
+    let temp = local_channel_tempdir();
 
-    // Keep these names short so the default macOS temporary directory fits
-    // the local socket path. The long-path fallback has its own tests.
     // Channel directory occupied by a regular file.
     {
         let data = temp.path().join("file");
@@ -1456,7 +1474,7 @@ fn owner_request_timeout_and_queue_bounds_are_structured_and_clean_up() {
 #[test]
 fn owner_client_timeout_and_response_limit_are_structured() {
     let _serial = serial();
-    let temp = tempfile::tempdir().expect("tempdir");
+    let temp = local_channel_tempdir();
 
     // Client timeout against a valid-permission fake owner endpoint that stalls.
     {
@@ -1568,7 +1586,7 @@ fn owner_client_timeout_and_response_limit_are_structured() {
 #[test]
 fn owner_client_deadline_bounds_slow_drip_and_full_backlog() {
     let _serial = serial();
-    let temp = tempfile::tempdir().expect("tempdir");
+    let temp = local_channel_tempdir();
 
     // Slow drip: every 40 ms one space byte and no newline. A per-read timeout
     // never fires; the absolute request/discovery deadline must.
@@ -1708,7 +1726,7 @@ fn owner_client_deadline_bounds_slow_drip_and_full_backlog() {
 #[test]
 fn owner_gateway_error_codes_are_preserved_through_cli_mapping() {
     let _serial = serial();
-    let temp = tempfile::tempdir().expect("tempdir");
+    let temp = local_channel_tempdir();
     for (index, code) in [
         ERR_OWNER_BUSY,
         ERR_OWNER_SHUTDOWN,
