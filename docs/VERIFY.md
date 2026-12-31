@@ -50,7 +50,12 @@ CUTLINE_BIN=target/release/cutline python3 scripts/verify_captions.py
 
 前端资源会嵌入 Rust 程序。改动界面后先执行 `npm --prefix web run build`，再执行 `cargo build --manifest-path src-tauri/Cargo.toml --locked`。用独立数据目录启动 `src-tauri/target/debug/cutline-desktop`，检查 1440×910 和 820×590 两种尺寸。Linux 播放依赖见 [README](../README.md#跨平台桌面端tauri-v2)。
 
-**Linux AppImage**：用 `npx --yes @tauri-apps/cli@^2 build --bundles appimage` 打包。按照 [CI 的 MP4 播放检查](../.github/workflows/ci.yml)在空目录解包，设置 `APPDIR` 为 `squashfs-root` 的绝对路径，加载包内 `apprun-hooks/linuxdeploy-plugin-gstreamer.sh`，用全新的 `GST_REGISTRY` 和 `gst-launch-1.0` 解码 H.264 测试片。需安装 `gstreamer1.0-tools`。再直接启动 AppImage，按下方步骤在 WebKit 中复验播放和导出；若手动运行解包后的 `AppRun`，也要先导出 `APPDIR`。`fakesink` 只能检查解码，听感需在有扬声器的设备上单独验证。
+**Linux AppImage**：用 `npx --yes @tauri-apps/cli@^2 build --bundles appimage` 打包。按照 [CI 的 MP4 检查](../.github/workflows/ci.yml)在空目录解包，设置 `APPDIR` 为 `squashfs-root` 的绝对路径，分两步验证：
+
+1. 在子 Shell 中加载包内 `apprun-hooks/linuxdeploy-plugin-gstreamer.sh`，用全新的 `GST_REGISTRY` 和 `gst-launch-1.0` 解码 H.264 测试片。需安装 `gstreamer1.0-tools`。`fakesink` 只能检查解码，听感需在有扬声器的设备上单独验证。
+2. 启动解包后的 `AppRun project open`，再用 `AppRun inspect --detail json` 核对新导入素材的帧数。系统 FFmpeg 和 Python 子进程应使用本机的库。即使工作区绑定成功、已有预览能播放，仍需检查新素材确实被读取。
+
+最后直接启动 AppImage，按下方步骤在 WebKit 中从新项目开始验证导入、剪辑、播放和导出。尽量在系统库版本与构建机不同的发行版上复验一次。
 
 **项目与外观**（Mac 用 `⌘` 代替 `Ctrl`）：
 

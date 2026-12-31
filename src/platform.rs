@@ -200,13 +200,88 @@ pub fn augmented_path() -> Option<OsString> {
     env::join_paths(dirs).ok()
 }
 
-/// Prevent console window flashing when spawning background subprocesses on Windows.
+/// Keep the AppImage runtime for WebKit, but let host tools load their own
+/// libraries. AppRun also sets PYTHONHOME even when it bundles no Python.
+#[cfg(target_os = "linux")]
+fn configure_appimage_child(command: &mut std::process::Command) {
+    let Some(appdir) = env::var_os("APPDIR").map(PathBuf::from) else {
+        return;
+    };
+    if !appdir.is_absolute()
+        || appdir.parent().is_none()
+        || Path::new(command.get_program()).starts_with(&appdir)
+    {
+        return;
+    }
+    // Only adjust search paths injected by AppRun and its GTK/GStreamer
+    // hooks. In particular, leave Pi's explicitly constructed PATH intact.
+    for key in [
+        "LD_LIBRARY_PATH",
+        "PYTHONHOME",
+        "PYTHONPATH",
+        "PERLLIB",
+        "XDG_DATA_DIRS",
+        "QT_PLUGIN_PATH",
+        "GSETTINGS_SCHEMA_DIR",
+        "GI_TYPELIB_PATH",
+        "GIO_MODULE_DIR",
+        "GTK_DATA_PREFIX",
+        "GTK_EXE_PREFIX",
+        "GTK_PATH",
+        "GTK_IM_MODULE_FILE",
+        "GDK_PIXBUF_MODULE_FILE",
+        "GST_PLUGIN_SYSTEM_PATH",
+        "GST_PLUGIN_SYSTEM_PATH_1_0",
+        "GST_PLUGIN_PATH_1_0",
+        "GST_PLUGIN_SCANNER_1_0",
+        "GST_PTP_HELPER_1_0",
+    ] {
+        if let Some(value) = env::var_os(key) {
+            filter_appimage_paths(command, &appdir, key, &value);
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn filter_appimage_paths(
+    command: &mut std::process::Command,
+    appdir: &Path,
+    key: &str,
+    value: &std::ffi::OsStr,
+) {
+    if !env::split_paths(value).any(|path| path.starts_with(appdir)) {
+        return;
+    }
+    // AppRun appends ':' for an absent host variable. An empty library
+    // search entry would make the loader look in the working directory.
+    let host = env::split_paths(value)
+        .filter(|path| !path.as_os_str().is_empty() && !path.starts_with(appdir));
+    if let Ok(paths) = env::join_paths(host) {
+        if paths.is_empty() {
+            command.env_remove(key);
+        } else {
+            command.env(key, paths);
+        }
+    }
+}
+
+pub(crate) fn host_command(program: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(program);
+    command.env_remove("OPENAI_API_KEY");
+    #[cfg(target_os = "linux")]
+    configure_appimage_child(&mut command);
+    command
+}
+
+/// Isolate host tools from AppImage libraries and hide Windows console windows.
 pub fn configure_background_command(command: &mut tokio::process::Command) {
+    #[cfg(target_os = "linux")]
+    configure_appimage_child(command.as_std_mut());
     #[cfg(windows)]
     {
         command.creation_flags(0x0800_0000);
     }
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = command;
     }
@@ -224,12 +299,43 @@ pub fn open_browser(url: &str) {
     #[cfg(windows)]
     let _ = std::process::Command::new("cmd").args(["/C", "start", "", url]).spawn();
     #[cfg(all(unix, not(target_os = "macos")))]
-    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    let _ = host_command("xdg-open").arg(url).spawn();
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn appimage_child_uses_host_libraries_without_changing_other_paths() {
+        use std::ffi::OsStr;
+
+        let mut command = std::process::Command::new("ffprobe");
+        let appdir = Path::new("/tmp/Cutline App");
+        let mut filter = |key: &str, value: &str| {
+            filter_appimage_paths(&mut command, appdir, key, OsStr::new(value))
+        };
+        filter(
+            "LD_LIBRARY_PATH",
+            "/tmp/Cutline App/usr/lib/:/opt/lib:/tmp/Cutline App-dev/lib",
+        );
+        filter("PYTHONHOME", "/tmp/Cutline App/usr/");
+        filter(
+            "GST_PLUGIN_SYSTEM_PATH_1_0",
+            "/tmp/Cutline App//usr/lib/gstreamer-1.0:",
+        );
+        filter("PYTHONPATH", "/home/user/python");
+
+        let changes: std::collections::HashMap<_, _> = command.get_envs().collect();
+        assert_eq!(
+            changes[OsStr::new("LD_LIBRARY_PATH")],
+            Some(OsStr::new("/opt/lib:/tmp/Cutline App-dev/lib"))
+        );
+        assert_eq!(changes[OsStr::new("PYTHONHOME")], None);
+        assert_eq!(changes[OsStr::new("GST_PLUGIN_SYSTEM_PATH_1_0")], None);
+        assert!(!changes.contains_key(OsStr::new("PYTHONPATH")));
+    }
 
     #[test]
     fn ffmpeg_pattern_normalizes_backslashes_and_percent() {

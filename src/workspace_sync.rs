@@ -310,9 +310,11 @@ if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {
             ("zenity", &["--file-selection", "--directory", "--title=选择 Cutline 素材工作区目录"][..]),
             ("kdialog", &["--getexistingdirectory", "."][..]),
         ] {
+            let mut cmd = tokio::process::Command::new(prog);
+            platform::configure_background_command(&mut cmd);
             if let Ok(Ok(out)) = tokio::time::timeout(
                 Duration::from_secs(120),
-                tokio::process::Command::new(prog).args(args).output(),
+                cmd.args(args).output(),
             )
             .await
             {

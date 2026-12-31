@@ -1,4 +1,4 @@
-use std::{env, fs, path::Path, process::Command, sync::OnceLock};
+use std::{env, fs, path::Path, sync::OnceLock};
 #[cfg(any(target_os = "macos", windows))]
 use std::path::PathBuf;
 
@@ -150,9 +150,8 @@ fn resolve_font(slot: FontSlot) -> Option<FontVec> {
 }
 
 fn load_via_fontconfig(family: &str) -> Option<FontVec> {
-    let output = Command::new("fc-match")
+    let output = crate::platform::host_command("fc-match")
         .args(["-f", "%{file}\n%{index}", family])
-        .env_remove("OPENAI_API_KEY")
         .output()
         .ok()?;
     if !output.status.success() {
