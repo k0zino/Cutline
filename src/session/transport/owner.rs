@@ -4365,11 +4365,13 @@ fn worker_loop(
                 }
             }
         };
-        let _ = job.reply.try_send(result);
+        // The caller can observe the reply immediately, even on the panic path.
+        // Finish accounting before waking it so this job is no longer active.
         if let Some(metrics) = &metrics {
             metrics.active_jobs.fetch_sub(1, Ordering::SeqCst);
             metrics.completed_jobs.fetch_add(1, Ordering::SeqCst);
         }
+        let _ = job.reply.try_send(result);
         if shutdown.is_shutdown() || runtime.is_none() {
             break;
         }
@@ -5343,6 +5345,15 @@ mod tests {
         let temp = tempfile::tempdir().expect("tempdir");
         let data = temp.path().join("data");
         let store = Store::open(&data).expect("open store");
+        let folder = temp.path().join("project");
+        fs::create_dir(&folder).expect("create workspace");
+        let folder = folder.to_str().unwrap();
+        let opened = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(locate::open_project_with_store(&store, folder))
+            .expect("bind empty workspace");
         let provider = Provider::from_env().expect("provider");
         let app = Arc::new(api::App {
             store,
@@ -5358,38 +5369,33 @@ mod tests {
             ..OwnerConfig::default()
         };
         let server = OwnerServer::start_with_config(app.clone(), config).expect("start owner");
-        let channel_dir = server.channel_dir().to_path_buf();
-        let canonical_data = fs::canonicalize(&data).expect("canonical data");
-        let mut raw = TransportClient::connect(&channel_dir).expect("connect raw owner");
-        let panicked = raw
-            .request(
+        let mut client = OwnerClient::connect(&data).expect("connect owner");
+        let panicked = client
+            .request_owner(
                 TEST_WORKER_PANIC_METHOD,
                 serde_json::json!({
                     "protocol_version": OWNER_PROTOCOL_VERSION,
-                    "data_dir": canonical_data,
+                    "data_dir": client.data_dir(),
                 }),
             )
-            .expect("panic becomes structured response");
-        assert_eq!(
-            panicked.error().map(|error| error.code.as_str()),
-            Some("internal")
-        );
-        let alive = raw
-            .request(
-                OWNER_METHOD_PING,
-                serde_json::json!({
-                    "protocol_version": OWNER_PROTOCOL_VERSION,
-                    "data_dir": canonical_data,
-                }),
-            )
-            .expect("worker pool still serves after panic");
-        assert!(alive.is_ok(), "{alive:?}");
+            .expect_err("panic becomes structured response");
+        assert!(matches!(panicked, OwnerError::Remote(error) if error.code == "internal"));
         assert_eq!(server.metrics().active_jobs, 0);
-        assert!(server.metrics().completed_jobs >= 2);
+        assert_eq!(server.metrics().completed_jobs, 1);
+
+        // Ping runs in the gateway. Only a queued request exercises the
+        // replacement runtime on the sole business worker.
+        client.ping().expect("gateway still serves after panic");
+        let inspected = client
+            .inspect_project(folder, &InspectOptions::default())
+            .expect("worker still serves after panic");
+        assert_eq!(inspected.project.id, opened.project.id);
+        assert_eq!(server.metrics().active_jobs, 0);
+        assert_eq!(server.metrics().completed_jobs, 3);
         let endpoint = server.endpoint().to_path_buf();
         server.shutdown_and_join().expect("shutdown owner after panic");
         assert!(!endpoint.exists());
-        drop(raw);
+        drop(client);
         drop(app);
     }
 
