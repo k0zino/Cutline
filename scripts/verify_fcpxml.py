@@ -3627,7 +3627,7 @@ def run_self_test():
         encoded_uri = media.as_uri()  # percent-encodes non-ASCII, space, %, #
         good = inspect_file_uri(encoded_uri)
         check("uri: encoded Chinese/space/percent/hash resolves", good["ok"] and good["exists"] and good["is_file"] and not good["has_warnings"], encoded_uri)
-        raw_uri = "file://" + str(media)
+        raw_uri = unquote(encoded_uri)
         bad = inspect_file_uri(raw_uri)
         bad_codes = {issue["code"] for issue in bad["issues"]}
         bad_severity = {issue["code"]: issue["severity"] for issue in bad["issues"]}
@@ -3650,7 +3650,7 @@ def run_self_test():
         plain_name = "中文 空格.mov"
         plain_media = root / plain_name
         plain_media.write_bytes(b"selftest")
-        raw_plain = inspect_file_uri("file://" + str(plain_media))
+        raw_plain = inspect_file_uri(unquote(plain_media.as_uri()))
         plain_codes = {issue["code"] for issue in raw_plain["issues"]}
         check(
             "uri: unencoded non-ASCII/space is hard error even if local file exists",

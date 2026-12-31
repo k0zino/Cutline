@@ -22,7 +22,6 @@ use cutline::{
             extract_fcpxml_media_refs, relink_delivery_package_fcpxml,
             validate_delivery_package_references,
         },
-        delivery::decode_delivery_file_uri,
         package::{
             DELIVERY_FCPXML_RELATIVE_PATH, DELIVERY_MANIFEST_FILENAME,
             DELIVERY_PUBLISH_REPORT_JSON, DELIVERY_SRT_RELATIVE_PATH,
@@ -38,6 +37,12 @@ use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
+#[path = "support/media_uri.rs"]
+mod media_uri;
+#[path = "support/tool_logger.rs"]
+mod tool_logger;
+use tool_logger::logging_tool;
+
 const WAIT_DEADLINE: Duration = Duration::from_secs(120);
 
 fn repo() -> PathBuf {
@@ -51,59 +56,8 @@ fn cutline_binary() -> PathBuf {
     }
 }
 
-fn real_tool(name: &str) -> PathBuf {
-    let output = Command::new("sh")
-        .args(["-c", &format!("command -v {name}")])
-        .output()
-        .unwrap_or_else(|error| panic!("resolve {name}: {error}"));
-    assert!(output.status.success(), "missing tool {name}");
-    PathBuf::from(String::from_utf8(output.stdout).expect("utf8 path").trim())
-}
-
-fn write_executable(path: &Path, content: &str) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt as _;
-        fs::write(path, content).unwrap_or_else(|error| panic!("write {}: {error}", path.display()));
-        let mut permissions = fs::metadata(path).unwrap().permissions();
-        permissions.set_mode(0o755);
-        fs::set_permissions(path, permissions).unwrap();
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (path, content);
-    }
-}
-
-fn preview_failing_ffmpeg(dir: &Path) -> PathBuf {
-    let real = real_tool("ffmpeg");
-    let wrapper = dir.join("ffmpeg-fail-preview.sh");
-    write_executable(
-        &wrapper,
-        &format!(
-            "#!/bin/sh\nfor arg in \"$@\"; do\n  case \"$arg\" in\n    *preview.mp4*) echo 'simulated preview failure' >&2; exit 1;;\n  esac\ndone\nexec '{}' \"$@\"\n",
-            real.display()
-        ),
-    );
-    wrapper
-}
-
-fn logging_tool(dir: &Path, name: &str, log: &Path) -> PathBuf {
-    let wrapper = dir.join(format!("{name}-logger.sh"));
-    write_executable(
-        &wrapper,
-        &format!(
-            "#!/bin/sh\nprintf '%s %s\\n' '{}' \"$*\" >> '{}'\nexit 42\n",
-            name,
-            log.display()
-        ),
-    );
-    wrapper
-}
-
 fn make_av(path: &Path, duration_seconds: u32) {
-    let ffmpeg = real_tool("ffmpeg");
-    let status = Command::new(ffmpeg)
+    let status = Command::new("ffmpeg")
         .args([
             "-hide_banner",
             "-loglevel",
@@ -138,8 +92,7 @@ fn make_av(path: &Path, duration_seconds: u32) {
 }
 
 fn make_wav(path: &Path, duration_seconds: u32) {
-    let ffmpeg = real_tool("ffmpeg");
-    let status = Command::new(ffmpeg)
+    let status = Command::new("ffmpeg")
         .args([
             "-hide_banner",
             "-loglevel",
@@ -170,6 +123,17 @@ struct McpClient {
 }
 
 impl McpClient {
+    /// Import with real tools, then make only the edit's preview fail. No
+    /// shell wrapper needs to forward media paths or filter arguments.
+    fn restart_without_encoder(self, data: &Path) -> Self {
+        let (status, _, stderr) = self.finish();
+        assert!(status.success() && stderr.is_empty(), "import server: {stderr}");
+        let missing = data.join("missing-ffmpeg.exe");
+        let mut client = Self::spawn(data, &[("FFMPEG", missing.to_string_lossy().into_owned())]);
+        client.initialize();
+        client
+    }
+
     fn spawn(data: &Path, env: &[(&str, String)]) -> Self {
         let mut command = Command::new(cutline_binary());
         for key in [
@@ -441,7 +405,7 @@ struct SmallFixture {
 }
 
 fn create_small_v1(
-    env: &[(&str, String)],
+    fail_preview: bool,
     caption: &str,
 ) -> SmallFixture {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -450,7 +414,7 @@ fn create_small_v1(
     fs::create_dir_all(&workspace).expect("workspace");
     let source = temp.path().join("source.mp4");
     make_av(&source, 2);
-    let mut client = McpClient::spawn(&data, env);
+    let mut client = McpClient::spawn(&data, &[]);
     client.initialize();
     let folder = folder_arg(&workspace);
     let opened = expect_ok(client.project_task(&folder, "open", None, false), "open");
@@ -470,6 +434,9 @@ fn create_small_v1(
         .as_str()
         .expect("asset id")
         .to_string();
+    if fail_preview {
+        client = client.restart_without_encoder(&data);
+    }
     let created = client.project_task(
         &folder,
         "apply_edit",
@@ -513,8 +480,8 @@ fn run_verify_fcpxml(fcpxml: &Path, expected: bool, report_path: &Path) -> (i32,
     let root = repo();
     let script = root.join("scripts/verify_fcpxml.py");
     let expected_path = root.join("tests/fixtures/handoff/v1/expected.json");
-    let mut command = Command::new("python3");
-    command.arg(&script).arg(fcpxml);
+    let mut command = Command::new(if cfg!(windows) { "python" } else { "python3" });
+    command.env("PYTHONUTF8", "1").arg(&script).arg(fcpxml);
     if expected {
         command.arg("--expected").arg(&expected_path);
     } else {
@@ -603,9 +570,7 @@ fn t01_like_stdio_timeline_package_delivery_xml_srt_relocation_and_protection() 
     let m_source = source_dir.join("M.wav");
     make_wav(&m_source, 60);
 
-    let ffmpeg_wrapper = preview_failing_ffmpeg(temp.path());
-    let env = vec![("FFMPEG", ffmpeg_wrapper.to_string_lossy().to_string())];
-    let mut client = McpClient::spawn(&data, &env);
+    let mut client = McpClient::spawn(&data, &[]);
     let init = client.initialize();
     assert!(init["result"]["instructions"].as_str().unwrap().contains("export format=package"));
     let folder = folder_arg(&workspace);
@@ -646,6 +611,7 @@ fn t01_like_stdio_timeline_package_delivery_xml_srt_relocation_and_protection() 
         "import M",
     );
     assert_eq!(imported_m["result"]["alias"], json!("s1"));
+    client = client.restart_without_encoder(&data);
 
     // Build the T01-equivalent multi-track timeline through the real MCP edit
     // transaction (no copied T01-C project data).
@@ -833,7 +799,8 @@ fn t01_like_stdio_timeline_package_delivery_xml_srt_relocation_and_protection() 
         .iter()
         .filter_map(Value::as_str)
         .collect::<Vec<_>>()
-        .join("\n");
+        .join("\n")
+        .replace('\\', "/");
     assert!(steps_text.contains("Final Cut Pro"));
     assert!(steps_text.contains("exports/handoff.fcpxml"));
     assert!(steps_text.contains("exports/handoff.srt"));
@@ -1081,8 +1048,7 @@ fn t01_like_stdio_timeline_package_delivery_xml_srt_relocation_and_protection() 
     assert_eq!(old_refs.len(), 3);
     let mut old_paths = BTreeSet::new();
     for reference in &old_refs {
-        let decoded = decode_delivery_file_uri(&reference.src).expect("decode old ref");
-        let path = fs::canonicalize(PathBuf::from(decoded.path)).expect("old ref exists before move");
+        let path = fs::canonicalize(media_uri::local_path(&reference.src)).expect("old ref exists before move");
         assert!(path.starts_with(&original_root_canon));
         old_paths.insert(path);
     }
@@ -1119,8 +1085,7 @@ fn t01_like_stdio_timeline_package_delivery_xml_srt_relocation_and_protection() 
     let new_refs = extract_fcpxml_media_refs(&moved_xml_after);
     assert_eq!(new_refs.len(), 3);
     for reference in &new_refs {
-        let decoded = decode_delivery_file_uri(&reference.src).expect("decode new ref");
-        let path = fs::canonicalize(PathBuf::from(decoded.path)).expect("new ref exists");
+        let path = fs::canonicalize(media_uri::local_path(&reference.src)).expect("new ref exists");
         assert!(
             path.starts_with(&moved_root_canon),
             "new ref {} must point into moved package",
@@ -1172,7 +1137,7 @@ fn t01_like_stdio_timeline_package_delivery_xml_srt_relocation_and_protection() 
 
 #[test]
 fn package_missing_media_failure_preserves_old_delivery_and_cleans_dirs() {
-    let fx = create_small_v1(&[], "第一版字幕");
+    let fx = create_small_v1(false, "第一版字幕");
     let mut client = McpClient::spawn(&fx.data, &[]);
     client.initialize();
 
@@ -1314,11 +1279,7 @@ fn package_missing_media_failure_preserves_old_delivery_and_cleans_dirs() {
 #[test]
 fn package_pure_project_without_preview_never_calls_ffmpeg_or_worker() {
     let temp = tempfile::tempdir().expect("tempdir");
-    let wrapper = preview_failing_ffmpeg(temp.path());
-    let fx = create_small_v1(
-        &[("FFMPEG", wrapper.to_string_lossy().to_string())],
-        "无预览纯工程字幕",
-    );
+    let fx = create_small_v1(true, "无预览纯工程字幕");
     let preview_path = fx
         .data
         .join("projects")
@@ -1433,7 +1394,7 @@ fn package_pure_project_without_preview_never_calls_ffmpeg_or_worker() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn async_package_export_pins_current_revision_at_enqueue() {
     tokio::time::timeout(WAIT_DEADLINE, async {
-        let fx = create_small_v1(&[], "固定版本字幕");
+        let fx = create_small_v1(false, "固定版本字幕");
         let handler = ApplicationHandler::new(fx.data.clone());
         let prepared = handler
             .prepare_job(
@@ -1664,7 +1625,7 @@ async fn start_in_process(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn package_cancel_before_publish_is_truthful_and_after_publish_is_authoritative() {
     tokio::time::timeout(WAIT_DEADLINE, async {
-        let fx = create_small_v1(&[], "取消测试字幕");
+        let fx = create_small_v1(false, "取消测试字幕");
 
         // 1) Cancel while handler is gated BEFORE publish: cancelled, no dirs,
         // no version/package/ledger changes.
@@ -1910,7 +1871,7 @@ mod owner_package_route {
 
     #[test]
     fn owner_routes_package_export_writes_export_marker_and_resend_reuses_package() {
-        let fx = create_small_v1(&[], "owner 成包字幕");
+        let fx = create_small_v1(false, "owner 成包字幕");
         let service = DesktopService::start(&fx.data);
         let canonical_data = fs::canonicalize(&fx.data).unwrap();
         let data_text = canonical_data.to_str().unwrap().to_string();

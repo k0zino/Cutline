@@ -31,6 +31,16 @@ use cutline::{
 };
 use uuid::Uuid;
 
+#[path = "support/media_uri.rs"]
+mod media_uri;
+
+fn assert_media_uri(uri: &str, resolved: &Path) {
+    let path = media_uri::local_path(uri);
+    #[cfg(windows)]
+    let path = path.canonicalize().expect("resolve drive path with verbatim prefix");
+    assert_eq!(path, resolved);
+}
+
 fn video_asset(
     id: Uuid,
     name: &str,
@@ -451,8 +461,7 @@ async fn collects_repeated_references_once_and_manifest_roundtrips() {
         assert_eq!(*resolved, package_canonical.join(&entry.relative_path));
         assert!(resolved.is_file());
         let uri = entry.resolved_uri.as_ref().expect("resolved uri");
-        let decoded = decode_delivery_file_uri(uri).expect("decode uri");
-        assert_eq!(decoded.path, resolved.to_string_lossy());
+        assert_media_uri(uri, resolved);
         assert_eq!(entry.actual_sha256.as_deref(), Some(entry.expected_sha256.as_str()));
     }
     let text = report.to_text();
@@ -561,10 +570,7 @@ async fn same_basename_different_content_never_merges_and_reconnect_detects_swap
     assert!(uri_one.contains("%23"), "{uri_one}");
     assert!(uri_one.contains("%25"), "{uri_one}");
     assert!(uri_one.contains("%20"), "{uri_one}");
-    assert_eq!(
-        decode_delivery_file_uri(uri_one).unwrap().path,
-        resolved_one_path.to_string_lossy()
-    );
+    assert_media_uri(uri_one, &resolved_one_path);
 
     // Replace one file's content with the same-length content of the other
     // same-basename file: must be HashMismatch, never auto-matched by name.
@@ -792,13 +798,7 @@ async fn special_characters_long_names_and_moved_roots_encode_uris_unambiguously
         assert!(uri.contains("%23"), "{uri}");
         assert!(uri.contains("%25"), "{uri}");
         assert!(uri.contains("%20"), "{uri}");
-        assert_eq!(
-            decode_delivery_file_uri(uri).unwrap(),
-            DecodedFileUri {
-                host: None,
-                path: resolved.to_string_lossy().into_owned(),
-            }
-        );
+        assert_media_uri(uri, resolved);
     }
     let json = serde_json::to_string(&manifest).unwrap();
     assert!(!json.contains(&tempdir.path().to_string_lossy().into_owned()));
@@ -937,13 +937,7 @@ async fn deep_multi_component_long_path_collects_moves_and_reconnects() {
     assert!(uri.contains("%23"), "{uri}");
     assert!(uri.contains("%25"), "{uri}");
     assert!(uri.contains("%20"), "{uri}");
-    assert_eq!(
-        decode_delivery_file_uri(uri).unwrap(),
-        DecodedFileUri {
-            host: None,
-            path: resolved.to_string_lossy().into_owned(),
-        }
-    );
+    assert_media_uri(uri, resolved);
 }
 
 #[tokio::test]
@@ -1052,13 +1046,7 @@ async fn overlong_logical_names_encode_and_truncate_without_creating_overlong_fi
         assert!(uri.contains("%23"), "{uri}");
         assert!(uri.contains("%25"), "{uri}");
         assert!(uri.contains("%20"), "{uri}");
-        assert_eq!(
-            decode_delivery_file_uri(uri).unwrap(),
-            DecodedFileUri {
-                host: None,
-                path: resolved.to_string_lossy().into_owned(),
-            }
-        );
+        assert_media_uri(uri, resolved);
     }
 }
 
@@ -1155,13 +1143,7 @@ async fn overlong_single_component_original_scenario_runs_when_filesystem_suppor
     assert!(uri.contains("%23"), "{uri}");
     assert!(uri.contains("%25"), "{uri}");
     assert!(uri.contains("%20"), "{uri}");
-    assert_eq!(
-        decode_delivery_file_uri(uri).unwrap(),
-        DecodedFileUri {
-            host: None,
-            path: resolved.to_string_lossy().into_owned(),
-        }
-    );
+    assert_media_uri(uri, resolved);
 }
 
 #[tokio::test]
@@ -2093,7 +2075,7 @@ async fn reconnect_duplicate_detection_uses_physical_identity_for_case_and_nfc_n
     }
 
     // Hardlink aliases are one physical file even with different relative paths.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         let package_hard = tempdir.path().join("package-hard");
         fs::create_dir_all(package_hard.join("media")).unwrap();

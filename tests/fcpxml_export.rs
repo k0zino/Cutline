@@ -24,7 +24,14 @@ use serde_json::json;
 use uuid::Uuid;
 
 const PROJECT_NAME: &str = "项目 & <标题> \"引号\" '单引号' 100%# 中文\n第二行\t制表\r回车";
+#[cfg(not(windows))]
+const MEDIA_DIR: &str = "素材 目录 100% #1 & 'q' \"dq\" ?";
+#[cfg(windows)]
+const MEDIA_DIR: &str = "素材 目录 100% #1 & 'q' (dq)";
+#[cfg(not(windows))]
 const FILE_A_NAME: &str = "主讲 A 50% #2 & \"x\" 'y' ?.mov";
+#[cfg(windows)]
+const FILE_A_NAME: &str = "主讲 A 50% #2 & (x) 'y'.mov";
 #[cfg(unix)]
 const FILE_B_NAME: &str = "补充 B 25% #3 & 中文\\反斜杠 路径.mov";
 #[cfg(not(unix))]
@@ -254,7 +261,15 @@ fn decode_file_uri(src: &str) -> PathBuf {
         assert!(!src.contains(raw), "raw {raw:?} must be percent-encoded/escaped in URI: {src}");
     }
     assert!(!src.contains("&amp;"), "URI must be encoded before XML escaping: {src}");
-    PathBuf::from(percent_decode_uri(&src["file://".len()..]))
+    let decoded = percent_decode_uri(&src["file://".len()..]);
+    #[cfg(windows)]
+    {
+        let drive_path = decoded.strip_prefix('/').unwrap();
+        assert!(drive_path.as_bytes()[0].is_ascii_alphabetic() && drive_path[1..].starts_with(":/"));
+        Path::new(drive_path).canonicalize().expect("resolve Windows media URI")
+    }
+    #[cfg(not(windows))]
+    PathBuf::from(decoded)
 }
 
 fn clip(asset_id: Uuid, start_frame: i64, in_frame: i64, out_frame: i64) -> Clip {
@@ -571,11 +586,11 @@ async fn build_special_fixture(base: &Path) -> (Store, Arc<Workspace>, Project, 
     let mut project = workspace.snapshot().await;
     project.name = PROJECT_NAME.to_string();
 
-    let media_dir = base.join("素材 目录 100% #1 & 'q' \"dq\" ?");
+    let media_dir = base.join(MEDIA_DIR);
     fs::create_dir_all(&media_dir).expect("create media dir");
     let path_a = media_dir.join(FILE_A_NAME);
     let path_b = media_dir.join(FILE_B_NAME);
-    let path_unused = media_dir.join("未使用 & <隐藏> #99.mov");
+    let path_unused = media_dir.join("未使用 & 隐藏 #99.mov");
     fs::write(&path_a, b"fixture a").expect("write A");
     fs::write(&path_b, b"fixture b").expect("write B");
     fs::write(&path_unused, b"fixture unused").expect("write unused");
@@ -779,11 +794,13 @@ async fn exports_special_names_encoded_uris_and_separate_source_formats() {
     assert!(xml.contains("%25"));
     assert!(xml.contains("%23"));
     assert!(xml.contains("%26"));
-    assert!(xml.contains("%3F"));
     assert!(xml.contains("%27"));
-    assert!(xml.contains("%22"));
     #[cfg(unix)]
-    assert!(xml.contains("%5C"), "POSIX backslash must be encoded as %5C: {xml}");
+    {
+        assert!(xml.contains("%3F"));
+        assert!(xml.contains("%22"));
+        assert!(xml.contains("%5C"), "POSIX backslash must be encoded as %5C: {xml}");
+    }
 
     let root = parse_xml(&xml);
     assert_eq!(root.tag, "fcpxml");
@@ -942,7 +959,9 @@ async fn exports_special_names_encoded_uris_and_separate_source_formats() {
     }
     let art_path = workspace.dir.join("artwork").join(format!("{}.jpg", project.artwork[0].id));
     let sound_path = workspace.sound_path(project.sounds[0].id);
-    let media_dir = temp.path().join("素材 目录 100% #1 & 'q' \"dq\" ?");
+    let media_dir = temp.path().join(MEDIA_DIR);
+    #[cfg(windows)]
+    let media_dir = media_dir.canonicalize().unwrap();
     let expected_paths: HashSet<PathBuf> = HashSet::from([
         media_dir.join(FILE_A_NAME),
         media_dir.join(FILE_B_NAME),
@@ -1067,6 +1086,8 @@ async fn deduplicates_shared_media_and_emits_no_unused_effect_or_resources() {
 
     let media_reps = descendants(&root, "media-rep");
     assert_eq!(media_reps.len(), 1);
+    #[cfg(windows)]
+    let shared_path = shared_path.canonicalize().unwrap();
     assert_eq!(decode_file_uri(media_reps[0].attr("src").expect("src")), shared_path);
     assert!(render::export_srt(&revision).is_empty());
 }

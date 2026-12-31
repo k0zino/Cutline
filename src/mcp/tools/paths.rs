@@ -66,6 +66,46 @@ fn action_failed(message: impl Into<String>) -> ToolError {
     ToolError::new(ERR_ACTION_FAILED, message)
 }
 
+/// Single-file exports and package directories must use the same path rules.
+pub(super) fn export_components(raw: &str) -> Result<Vec<OsString>, ToolError> {
+    if raw.trim().is_empty() {
+        return Err(ToolError::new(ERR_INVALID_ARGUMENTS, "export.path 不能为空"));
+    }
+    if raw.contains('\0') {
+        return Err(unauthorized("导出路径包含非法字符"));
+    }
+    #[cfg(not(windows))]
+    if raw.contains('\\') {
+        return Err(unauthorized(
+            "导出路径在 Unix 平台上不能包含反斜杠；反斜杠是普通文件名字符，不能当作分隔符归一化",
+        ));
+    }
+    let relative = Path::new(raw);
+    if relative.is_absolute() {
+        return Err(unauthorized("导出路径必须是工作区内的相对路径"));
+    }
+    let mut components = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(name) => {
+                #[cfg(windows)]
+                {
+                    let text = name.to_string_lossy();
+                    if text.ends_with([' ', '.']) || text.contains(':') {
+                        return Err(unauthorized("Windows 导出路径不能包含冒号或以空格、点结尾的文件名"));
+                    }
+                }
+                components.push(name.to_os_string());
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(unauthorized("路径不能包含父目录或根前缀"));
+            }
+        }
+    }
+    Ok(components)
+}
+
 const EXPORT_LEDGER_FILE: &str = "export_ledger.json";
 const EXPORT_LEDGER_VERSION: u32 = 2;
 const MAX_EXPORT_LEDGER_BYTES: u64 = 4 * 1024 * 1024;
@@ -657,17 +697,6 @@ fn same_file_identity(_left: &fs::Metadata, _right: &fs::Metadata) -> bool {
     false
 }
 
-#[cfg(unix)]
-fn has_extra_hard_links(metadata: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt as _;
-    metadata.nlink() > 1
-}
-
-#[cfg(not(unix))]
-fn has_extra_hard_links(_metadata: &fs::Metadata) -> bool {
-    false
-}
-
 fn validate_overwrite_target(
     target: &Path,
     target_metadata: &fs::Metadata,
@@ -682,7 +711,14 @@ fn validate_overwrite_target(
     if target_metadata.permissions().readonly() {
         return Err(action_failed("导出目标文件只读，拒绝覆盖"));
     }
-    if has_extra_hard_links(target_metadata) {
+    #[cfg(unix)]
+    let links = std::os::unix::fs::MetadataExt::nlink(target_metadata);
+    #[cfg(windows)]
+    let links = crate::platform::windows_file_info(target)
+        .map_err(|_| unauthorized("无法核对导出目标的硬链接数"))?
+        .nNumberOfLinks;
+    #[cfg(any(unix, windows))]
+    if links > 1 {
         return Err(unauthorized("导出目标存在硬链接别名，拒绝覆盖"));
     }
     for protected in protected_source_paths(workspace, snapshot, workspace_root) {
@@ -738,33 +774,7 @@ impl ExportPlan {
         format_extension: &str,
         overwrite: bool,
     ) -> Result<Self, ToolError> {
-        let raw = raw_path.unwrap_or(default_relative);
-        if raw.trim().is_empty() {
-            return Err(ToolError::new(ERR_INVALID_ARGUMENTS, "export.path 不能为空"));
-        }
-        if raw.contains('\0') {
-            return Err(unauthorized("导出路径包含非法字符"));
-        }
-        #[cfg(not(windows))]
-        if raw.contains('\\') {
-            return Err(unauthorized(
-                "导出路径在 Unix 平台上不能包含反斜杠；反斜杠是普通文件名字符，不能当作分隔符归一化",
-            ));
-        }
-        let relative = Path::new(raw);
-        if relative.is_absolute() {
-            return Err(unauthorized("导出路径必须是工作区内的相对路径"));
-        }
-        let mut components: Vec<OsString> = Vec::new();
-        for component in relative.components() {
-            match component {
-                Component::Normal(name) => components.push(name.to_os_string()),
-                Component::CurDir => {}
-                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                    return Err(unauthorized("路径不能包含父目录或根前缀"));
-                }
-            }
-        }
+        let components = export_components(raw_path.unwrap_or(default_relative))?;
         let Some(_leaf) = components.last() else {
             return Err(ToolError::new(
                 ERR_INVALID_ARGUMENTS,

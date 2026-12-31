@@ -53,6 +53,7 @@ use super::{
     },
 };
 use crate::{
+    platform::file_identity_key,
     project::Project,
     session::publish::sha256_hex,
     store::Workspace,
@@ -791,17 +792,6 @@ fn resolve_target_path_for_guard(target: &Path) -> Result<PathBuf, String> {
     Ok(resolved)
 }
 
-#[cfg(unix)]
-fn file_identity_key(metadata: &fs::Metadata) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    Some((metadata.dev(), metadata.ino()))
-}
-
-#[cfg(not(unix))]
-fn file_identity_key(_metadata: &fs::Metadata) -> Option<(u64, u64)> {
-    None
-}
-
 struct ProtectedTargets {
     /// Project data roots: reject target equal, inside, or ancestor of these.
     data_roots: Vec<PathBuf>,
@@ -861,14 +851,14 @@ impl ProtectedTargets {
                 if let Ok(metadata) = fs::metadata(&canonical) {
                     if metadata.is_dir() {
                         push_root(&mut data_roots, &canonical);
-                    } else if let Some(identity) = file_identity_key(&metadata) {
+                    } else if let Some(identity) = file_identity_key(&canonical, &metadata) {
                         file_identities.insert(identity);
                     }
                 }
             } else if let Ok(metadata) = fs::metadata(&lexical) {
                 if metadata.is_dir() {
                     push_root(&mut data_roots, &lexical);
-                } else if let Some(identity) = file_identity_key(&metadata) {
+                } else if let Some(identity) = file_identity_key(&lexical, &metadata) {
                     file_identities.insert(identity);
                 }
             }
@@ -962,9 +952,9 @@ impl ProtectedTargets {
                 if metadata.file_type().is_dir() {
                     stack.push(path);
                 } else if metadata.file_type().is_file() {
-                    if let Some(identity) = file_identity_key(&metadata) {
+                    if let Some(identity) = file_identity_key(&path, &metadata) {
                         if self.file_identities.contains(&identity) {
-                            return Err("既有目标目录包含绑定源素材的硬链接/同一 inode 别名，拒绝覆盖".to_string());
+                            return Err("既有目标目录包含绑定源素材的硬链接或同一文件的别名，拒绝覆盖".to_string());
                         }
                     }
                 } else {

@@ -25,8 +25,8 @@
 //! Rules:
 //! - One physical source file referenced by multiple clips/overlays/audio cues
 //!   is collected once per category. Physical identity is (device, inode) on
-//!   Unix (covering hard links and symlink aliases via canonicalization), and
-//!   canonical path on other platforms. Different files that merely share a
+//!   Unix and (volume serial, file index) on Windows, with a canonical path
+//!   fallback if unavailable. Different files that merely share a
 //!   basename or identical bytes are never merged. The same physical file seen
 //!   through different categories keeps one entry per category.
 //! - Collected target relative paths are strictly ASCII and always carry the
@@ -705,14 +705,10 @@ fn collect_referrers(snapshot: &ExportSnapshot, material: &SnapshotMaterial) -> 
     referrers
 }
 
-#[cfg(unix)]
-fn file_identity(metadata: &fs::Metadata, _canonical: &Path) -> String {
-    use std::os::unix::fs::MetadataExt;
-    format!("unix:{}:{}", metadata.dev(), metadata.ino())
-}
-
-#[cfg(not(unix))]
-fn file_identity(_metadata: &fs::Metadata, canonical: &Path) -> String {
+fn file_identity(metadata: &fs::Metadata, canonical: &Path) -> String {
+    if let Some((volume, index)) = crate::platform::file_identity_key(canonical, metadata) {
+        return format!("file:{volume}:{index}");
+    }
     let text = canonical.to_string_lossy().replace('\\', "/");
     if cfg!(windows) {
         format!("path:{}", text.to_lowercase())
@@ -1307,8 +1303,8 @@ pub fn reconnect_delivery_manifest(
     // path strings refer to the same physical file on the current volume.
     // The validation stage above rejects exact duplicate id/path keys; alias
     // keys that differ only by case or Unicode normalization are resolved
-    // through the filesystem and compared by physical identity (dev+inode on
-    // Unix) instead of being rejected by name alone. On a case-sensitive or
+    // through the filesystem and compared by physical identity (dev/inode
+    // or volume/file index). On a case-sensitive or
     // normalization-sensitive filesystem two distinct files `A.mov`/`a.mov`
     // or NFC/NFD names remain valid separate entries; on an insensitive volume
     // they resolve to one identity and become DuplicateEntry/unsupported.

@@ -1974,7 +1974,13 @@ mod fcpxml_uri_tests {
         let raw = "/tmp/素材 100% #1 & 'q' \"dq\" ?.mov";
         let expected = "file:///tmp/%E7%B4%A0%E6%9D%90%20100%25%20%231%20%26%20%27q%27%20%22dq%22%20%3F.mov";
         assert_eq!(posix_uri(raw, None), expected);
+        #[cfg(not(windows))]
         assert_eq!(file_uri(Path::new(raw)), expected);
+        #[cfg(windows)]
+        assert_eq!(
+            file_uri(Path::new(&format!("C:{raw}"))),
+            expected.replacen("file:///", "file:///C:/", 1)
+        );
         let uri = posix_uri(raw, None);
         assert_eq!(xml_escape(&uri), uri);
         assert_eq!(

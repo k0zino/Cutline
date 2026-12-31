@@ -2624,36 +2624,7 @@ impl PackageTargetPlan {
         raw_path: Option<&str>,
         default_relative: &str,
     ) -> Result<Self, ToolError> {
-        let raw = raw_path.unwrap_or(default_relative);
-        if raw.trim().is_empty() {
-            return Err(ToolError::new(
-                locate::ERR_INVALID_ARGUMENTS,
-                "export.path 不能为空",
-            ));
-        }
-        if raw.contains('\0') {
-            return Err(unauthorized_path("导出路径包含非法字符"));
-        }
-        #[cfg(not(windows))]
-        if raw.contains('\\') {
-            return Err(unauthorized_path(
-                "导出路径在 Unix 平台上不能包含反斜杠；反斜杠是普通文件名字符，不能当作分隔符归一化",
-            ));
-        }
-        let relative = Path::new(raw);
-        if relative.is_absolute() {
-            return Err(unauthorized_path("导出路径必须是工作区内的相对路径"));
-        }
-        let mut components: Vec<OsString> = Vec::new();
-        for component in relative.components() {
-            match component {
-                Component::Normal(name) => components.push(name.to_os_string()),
-                Component::CurDir => {}
-                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                    return Err(unauthorized_path("路径不能包含父目录或根前缀"));
-                }
-            }
-        }
+        let components = paths::export_components(raw_path.unwrap_or(default_relative))?;
         if components.is_empty() {
             return Err(ToolError::new(
                 locate::ERR_INVALID_ARGUMENTS,

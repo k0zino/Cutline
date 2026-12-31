@@ -24,7 +24,7 @@ use cutline::{
             extract_fcpxml_media_refs, publish_fixed_delivery_package,
             relink_delivery_package_fcpxml, validate_delivery_package_references,
         },
-        delivery::{DeliveryManifest, decode_delivery_file_uri},
+        delivery::DeliveryManifest,
         package::{
             DELIVERY_FCPXML_RELATIVE_PATH, DELIVERY_MANIFEST_FILENAME,
             DELIVERY_PUBLISH_REPORT_JSON, DELIVERY_PUBLISH_REPORT_TEXT,
@@ -52,6 +52,11 @@ use cutline::{
 use serde_json::Value;
 use tempfile::TempDir;
 use uuid::Uuid;
+
+#[path = "support/media_uri.rs"]
+mod media_uri;
+#[path = "support/tool_logger.rs"]
+mod tool_logger;
 
 // ---------------------------------------------------------------------------
 // Shared fixtures / helpers
@@ -535,10 +540,7 @@ fn verify_package_media_refs(root: &Path) -> Vec<(String, String)> {
     let root_canon = fs::canonicalize(root).expect("canonical package root");
     let mut resolved = Vec::new();
     for media_ref in &refs {
-        let decoded = decode_delivery_file_uri(&media_ref.src)
-            .unwrap_or_else(|| panic!("invalid file URI in FCPXML: {}", media_ref.src));
-        assert!(decoded.host.is_none(), "local file URI expected: {}", media_ref.src);
-        let path = PathBuf::from(&decoded.path);
+        let path = media_uri::local_path(&media_ref.src);
         assert!(path.is_file(), "FCPXML ref must exist: {}", media_ref.src);
         let canonical = fs::canonicalize(&path).expect("canonical media ref");
         assert!(
@@ -578,8 +580,8 @@ fn run_verify_fcpxml(
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let script = root.join("scripts/verify_fcpxml.py");
     let expected_path = root.join("tests/fixtures/handoff/v1/expected.json");
-    let mut command = Command::new("python3");
-    command.arg(&script).arg(fcpxml);
+    let mut command = Command::new(if cfg!(windows) { "python" } else { "python3" });
+    command.env("PYTHONUTF8", "1").arg(&script).arg(fcpxml);
     if expected {
         command.arg("--expected").arg(&expected_path);
     } else {
@@ -1227,21 +1229,8 @@ async fn pure_project_export_does_not_trigger_preview_worker_ffmpeg_or_new_revis
     let wrap_dir = fx._temp.path().join("ffmpeg-wrapper");
     fs::create_dir_all(&wrap_dir).unwrap();
     let ffmpeg_log = fx._temp.path().join("ffmpeg-was-called.log");
-    let script_body = format!(
-        "#!/bin/sh\necho \"$0 $*\" >> '{}'\nexit 1\n",
-        ffmpeg_log.display()
-    );
-    let mut script_paths = Vec::new();
-    for name in ["ffmpeg", "ffprobe", "filmcraft-cli"] {
-        let path = wrap_dir.join(name);
-        fs::write(&path, &script_body).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        script_paths.push(path);
-    }
+    let script_paths = ["ffmpeg", "ffprobe", "filmcraft-cli"]
+        .map(|name| tool_logger::logging_tool(&wrap_dir, name, &ffmpeg_log));
     let _guard = EnvVarGuard::set(&[
         ("FFMPEG", script_paths[0].to_str().unwrap()),
         ("FFPROBE", script_paths[1].to_str().unwrap()),
@@ -1367,8 +1356,7 @@ async fn moved_package_reports_stale_xml_refs_then_relink_restores_portable_vali
     assert!(validate_fcpxml_export_text(&moved_fcpxml).is_ok());
     let moved_root_canon = fs::canonicalize(&moved).unwrap();
     for media_ref in extract_fcpxml_media_refs(&moved_fcpxml) {
-        let decoded = decode_delivery_file_uri(&media_ref.src).expect("decoded relinked URI");
-        let path = PathBuf::from(decoded.path);
+        let path = media_uri::local_path(&media_ref.src);
         let canonical = fs::canonicalize(&path).expect("relinked file exists");
         assert!(canonical.starts_with(&moved_root_canon));
     }
@@ -2630,7 +2618,8 @@ async fn relink_rejects_unregistered_extra_files_and_tampered_layout_without_mut
 fn verify_fcpxml_self_test_passes() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let script = root.join("scripts/verify_fcpxml.py");
-    let output = Command::new("python3")
+    let output = Command::new(if cfg!(windows) { "python" } else { "python3" })
+        .env("PYTHONUTF8", "1")
         .arg(&script)
         .arg("--self-test")
         .current_dir(&root)

@@ -20,7 +20,7 @@ use std::{
 
 use cutline::{
     export::package::{validate_fcpxml_export_text, validate_srt_export_text},
-    session::publish::sha256_hex,
+    session::publish::{DIRECTORY_LOCK_FILE, sha256_hex},
 };
 use serde_json::{Map, Value, json};
 
@@ -465,12 +465,19 @@ fn assert_no_temp_entries(root: &Path, context: &str) {
     let tree = snapshot_tree(root);
     for key in tree.entries.keys() {
         let name = key.rsplit('/').next().unwrap_or(key);
+        // The Windows publisher keeps its directory coordination file so
+        // simultaneous writers always lock the same file.
+        if cfg!(windows) && name == DIRECTORY_LOCK_FILE {
+            let meta = fs::symlink_metadata(root.join(key)).unwrap();
+            assert!(meta.is_file() && meta.len() == 0, "unexpected lock: {key}");
+            continue;
+        }
         assert!(
             !name.starts_with(".staging-")
                 && !name.starts_with(".tmp")
                 && !name.contains(".tmp")
                 && !name.starts_with(".incoming-")
-                && name != ".cutline-publish.lock",
+                && name != DIRECTORY_LOCK_FILE,
             "{context}: unexpected transient entry {key}"
         );
     }
@@ -2165,6 +2172,24 @@ fn export_ledger_strict_whitelist_tracks_digest_and_rejects_modified_or_unbound_
     );
     assert_eq!(fs::read(&ledger_path).unwrap(), ledger_after_first);
 
+    // An authorized export that later acquires a hard-link alias must
+    // remain untouched even if its bytes still match the ledger.
+    let alias = workspace.join("字幕硬链接.srt");
+    fs::hard_link(&recorded_target, &alias).unwrap();
+    expect_export_error(
+        &mut client,
+        &workspace,
+        "srt",
+        Some("v1"),
+        Some(recorded_first),
+        Some(true),
+        "unauthorized_path",
+    );
+    assert_eq!(fs::read(&alias).unwrap(), first_bytes);
+    assert_eq!(fs::read(&recorded_target).unwrap(), first_bytes);
+    assert_eq!(fs::read(&ledger_path).unwrap(), ledger_after_first);
+    fs::remove_file(alias).unwrap();
+
     // Re-export same fixed content via explicit overwrite succeeds.
     let overwritten_same = expect_export_ok(
         &mut client,
@@ -2789,7 +2814,7 @@ fn preview_errors_redact_recursive_absolute_paths_secrets_and_success_paths_stay
 // ---------------------------------------------------------------------------
 
 #[test]
-fn unix_backslash_paths_rejected_and_adjacent_or_variant_paths_keep_distinct_ledger_keys() {
+fn platform_separators_and_adjacent_or_variant_paths_keep_distinct_ledger_keys() {
     let temp = tempfile::tempdir().expect("tempdir");
     let seeded = seed_v1(temp.path(), "工作区 K 路径键 #1 100%", "data K-paths");
     let SeededV1 {
@@ -2803,44 +2828,52 @@ fn unix_backslash_paths_rejected_and_adjacent_or_variant_paths_keep_distinct_led
     let ledger_path = export_ledger_path(&data, &project_id);
     let before_backslash = snapshot_tree(&workspace);
 
-    let backslash_variants = [
+    #[cfg(not(windows))]
+    let rejected_paths = [
         "反斜杠\\字幕.srt",
         "反斜杠\\子目录\\字幕.srt",
         "反斜杠\\\\连续\\字幕.srt",
         "末尾反斜杠\\",
         "混合\\汉字 文件\\字幕.srt",
     ];
-    for variant in backslash_variants {
-        expect_export_error(
-            &mut client,
-            &workspace,
-            "srt",
-            Some("v1"),
-            Some(variant),
-            None,
-            "unauthorized_path",
-        );
-        assert!(
-            !workspace.join(variant).exists(),
-            "rejected backslash path must not be created: {variant}"
-        );
+    #[cfg(windows)]
+    let rejected_paths = [
+        r"..\outside.srt",
+        r"C:\outside.srt",
+        r"反斜杠\字幕.srt:stream",
+        "尾随 空格 文件.srt ",
+        "尾随 点 文件.srt.",
+    ];
+    for variant in rejected_paths {
+        for format in ["srt", "package"] {
+            expect_export_error(
+                &mut client,
+                &workspace,
+                format,
+                Some("v1"),
+                Some(variant),
+                None,
+                "unauthorized_path",
+            );
+        }
+        #[cfg(not(windows))]
+        assert!(!workspace.join(variant).exists(), "unexpected file: {variant}");
     }
     assert_tree_unchanged(
         &before_backslash,
         &snapshot_tree(&workspace),
-        "rejected backslash paths",
+        "rejected export paths",
     );
-    assert!(!ledger_path.exists(), "rejected backslash paths must not record ledger");
+    assert!(!ledger_path.exists(), "rejected paths must not record ledger");
 
-    // A forward-slash path is a different, valid path and must report exactly
-    // the path where the file is actually written and recorded.
+    // Both platforms report and record the actual path with forward slashes.
     let forward_relative = "反斜杠/字幕.srt";
     let exported = expect_export_ok(
         &mut client,
         &workspace,
         "srt",
         Some("v1"),
-        Some(forward_relative),
+        Some(if cfg!(windows) { r"反斜杠\字幕.srt" } else { forward_relative }),
         None,
     );
     assert_eq!(exported["result"]["relative_path"], forward_relative);
@@ -2966,11 +2999,10 @@ fn unix_backslash_paths_rejected_and_adjacent_or_variant_paths_keep_distinct_led
 
     // Trailing space/dot names remain exact distinct keys; the same exact
     // recorded path can be overwritten but a trimmed adjacent path cannot.
-    let trailing_space = "尾随 空格 文件.srt ";
-    let trailing_dot = "尾随 点 文件.srt.";
+    #[cfg(not(windows))]
     for (trailing, trimmed) in [
-        (trailing_space, "尾随 空格 文件.srt"),
-        (trailing_dot, "尾随 点 文件.srt"),
+        ("尾随 空格 文件.srt ", "尾随 空格 文件.srt"),
+        ("尾随 点 文件.srt.", "尾随 点 文件.srt"),
     ] {
         let exported = expect_export_ok(
             &mut client,
