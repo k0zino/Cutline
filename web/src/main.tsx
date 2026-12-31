@@ -71,7 +71,7 @@ function App() {
   const [writing, setWriting] = useState(false);
   const [syncNotice, setSyncNotice] = useState<WorkspaceSyncResponse["summary"]>(null);
   const [importing, setImporting] = useState(false);
-  const [dragging, setDragging] = useState(false);
+  const [dragSource, setDragSource] = useState<"native" | "browser" | null>(null);
   const [error, setError] = useState("");
   const [draft, setDraft] = useState("");
   const [selection, setSelection] = useState<Selection | null>(null);
@@ -561,7 +561,8 @@ function App() {
 
   function drop(event: DragEvent<HTMLElement>) {
     event.preventDefault();
-    setDragging(false);
+    if (dragSource === "native") return; // Tauri delivers the batch with a one-use token.
+    setDragSource(null);
     void importFiles(Array.from(event.dataTransfer.files));
   }
 
@@ -835,8 +836,9 @@ function App() {
   useLayoutEffect(() => {
     function nativeDrop(event: Event) {
       const detail: unknown = (event as CustomEvent).detail;
-      setDragging(detail === "enter" && canImport);
-      if (typeof detail !== "string" || detail === "enter" || detail === "leave") return;
+      if (typeof detail !== "string") return;
+      setDragSource(detail === "enter" ? "native" : null);
+      if (detail === "enter" || detail === "leave") return;
       if (canImport) void importFiles({ token: detail });
       else setError("请等当前操作完成后再拖入素材。");
     }
@@ -924,10 +926,13 @@ function App() {
       onDragOver={(event) => {
         if (!event.dataTransfer.types.includes("Files")) return;
         event.preventDefault();
-        if (canImport) setDragging(true);
+        setDragSource(source => source ?? "browser");
       }}
       onDragLeave={(event) => {
-        if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setDragging(false);
+        // WebKitGTK can send a null relatedTarget between children. Only
+        // Tauri's window-level leave or drop ends a native file drag.
+        if (dragSource !== "browser") return;
+        if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setDragSource(null);
       }}
       onDrop={drop}>
       {sidebarOpen && <Navigation entries={entries} current={id} busy={busy} disabled={disabled}
@@ -1098,7 +1103,7 @@ function App() {
         onWorkspaceUpdated={handleWorkspaceUpdated}
         onClose={() => setPanel(null)} />}
       <DownloadNotice />
-      {dragging && <div className="upload-overlay"><Icon name="upload" size={24} /><span>松开以导入素材</span></div>}
+      {canImport && dragSource && <div className="upload-overlay"><Icon name="upload" size={24} /><span>松开以导入素材</span></div>}
     </main>
   </Tooltip.Provider>;
 }
