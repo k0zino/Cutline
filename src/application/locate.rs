@@ -652,13 +652,21 @@ async fn open_read_access(data_dir: &Path) -> Result<ReadAccess, ApplicationErro
         if !owner_error_retryable(&owner_error) {
             return Err(map_owner_error(&owner_error));
         }
-        last_owner_error = Some(owner_error);
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining <= READ_REDISCOVERY_POLL {
-            let last = last_owner_error.as_ref().expect("owner error recorded");
-            return Err(owner_discovery_failure(last));
+            // A final ping can exhaust the shared deadline. Preserve the
+            // owner's explicit busy/shutdown/unavailable reply in that case.
+            if matches!(
+                owner_error,
+                OwnerError::Transport(TransportError::Timeout { .. })
+            ) && let Some(previous @ OwnerError::Remote(_)) = &last_owner_error
+            {
+                return Err(map_owner_error(previous));
+            }
+            return Err(owner_discovery_failure(&owner_error));
         }
-        tokio::time::sleep(remaining.min(READ_REDISCOVERY_POLL)).await;
+        last_owner_error = Some(owner_error);
+        tokio::time::sleep(READ_REDISCOVERY_POLL).await;
     }
 }
 

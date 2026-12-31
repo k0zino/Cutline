@@ -1799,6 +1799,48 @@ fn owner_gateway_error_codes_are_preserved_through_cli_mapping() {
 }
 
 #[test]
+fn owner_shutdown_reply_survives_a_timed_out_discovery_retry() {
+    let _serial = serial();
+    let temp = local_channel_tempdir();
+    let workspace = temp.path().join("ws");
+    let data = temp.path().join("data");
+    fs::create_dir(&workspace).unwrap();
+    let _store = Store::open(&data).expect("hold the store throughout discovery");
+    let channel = owner_channel_dir(&data).unwrap();
+    fs::create_dir_all(&channel).unwrap();
+    fs::set_permissions(&channel, fs::Permissions::from_mode(0o700)).unwrap();
+    let socket = channel.join(SOCKET_FILE);
+    let listener = UnixListener::bind(&socket).unwrap();
+    fs::set_permissions(&socket, fs::Permissions::from_mode(0o600)).unwrap();
+
+    let fake = thread::spawn(move || {
+        let accept_ping = || {
+            let mut stream = accept_with_timeout(&listener, Duration::from_secs(3)).unwrap();
+            let request = read_request_json(&mut stream).expect("owner ping");
+            assert_eq!(request["method"], OWNER_METHOD_PING);
+            (stream, request)
+        };
+        let (mut first, request) = accept_ping();
+        let response = json!({
+            "id": request["id"], "ok": false,
+            "error": {"code": ERR_OWNER_SHUTDOWN, "message": "owner stopping"}
+        });
+        writeln!(first, "{response}").unwrap();
+        drop(first);
+
+        // The owner stops responding. Hold the retry open until the client
+        // exhausts its discovery deadline and closes the connection.
+        let (mut retry, _) = accept_ping();
+        assert_eq!(retry.read(&mut [0]).unwrap(), 0);
+    });
+    let error = block_on(locate::locate_project(workspace.to_str().unwrap(), &data))
+        .expect_err("the owner never became available");
+    fake.join().expect("join fake owner");
+    assert_eq!(error.code, ERR_OWNER_SHUTDOWN);
+    assert_eq!(error.message, "owner stopping");
+}
+
+#[test]
 fn owner_long_data_path_uses_bounded_fallback_channel_and_cleans_up() {
     let _serial = serial();
     let temp = tempfile::tempdir().expect("tempdir");
