@@ -2,6 +2,8 @@
 
 与[新对话入口](START_HERE.md)配合使用。以下命令均从仓库根目录运行。仓库依据为 [CI](../.github/workflows/ci.yml)、[前端脚本](../web/package.json)、[Rust 包配置](../Cargo.toml)。这是验证指南，本页没有声称当前工作区已经通过这些检查。
 
+功能扩展阶段在 Linux 上验证。推送、PR 和默认手动运行只生成 Ubuntu 核心、DEB 和 AppImage。下方 macOS、Windows 步骤留作发布前的检查；手动工作流勾选 `all_platforms` 才会恢复三平台构建。
+
 ## 选择最小验证集
 
 | 标记 | 何时使用 | 要做的检查 |
@@ -37,10 +39,12 @@ cargo build --manifest-path src-tauri/Cargo.toml --locked
 cargo build --release --locked
 CUTLINE_BIN=target/release/cutline python3 scripts/verify_studio.py
 CUTLINE_BIN=target/release/cutline python3 scripts/verify_pi.py
+CUTLINE_BIN=target/release/cutline python3 scripts/verify_accounts.py  # Linux
 CUTLINE_BIN=target/release/cutline python3 scripts/verify_captions.py
 ```
 
 - [Studio](../scripts/verify_studio.py) 涵盖工作室与多轨、规范化、转写缓存、部分 XML 结构。使用模拟的本地 Whisper 进程，实际识别质量与 Final Cut Pro 导入需分别实测。
+- [账号](../scripts/verify_accounts.py) 在临时 HOME 下测试登录互斥与取消、密钥处理、模型选择恢复、退出、ChatGPT 登录切换为 API 密钥后阻止自动发送，以及模拟 Codex 的隔离检查、工具限制、停止、看帧和剪辑。找到 Pi 时另用临时假密钥验证真实本机目录与退出。浏览器授权由账号持有人完成；测试日志不要保留授权链接、账号、密钥或回调。验证本机 Codex 时还需看模型是否能完成一轮请求，目录可见仅证明发现成功。
 - [Pi](../scripts/verify_pi.py) 的模拟 RPC 覆盖确认、拒绝、停止、进程断开、握手缺失、SSE、剪辑和重放。发现 Pi（可设 `CUTLINE_PI` 为绝对路径）时，还会启动实际 Pi，用隔离目录和本机模拟模型测试扩展拦截、拒绝写入、允许一次和拒绝重复确认。未找到 Pi 时后者跳过。脚本无需外部模型或用户密钥。
 - [FilmCraft](../scripts/verify.py) 可选，需安装 `filmcraft-cli`。直连 Responses 只声明四个剪辑工具；音频、封面等 CLI 处理器由模拟 Pi 通过内部接口验证。
 - [字幕](../scripts/verify_captions.py) 复用 Studio 的二进制定位逻辑。涵盖字幕、重复渲染与扫描等问题。它是本地附加脚本，先确认工作区文件存在。

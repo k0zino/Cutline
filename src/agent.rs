@@ -63,6 +63,8 @@ use crate::{
     transcribe::{self, LocalBackendConfig, TranscribePolicy, Transcript},
 };
 
+pub(crate) mod codex;
+
 pub const MAX_VIDEO_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 const INSTRUCTIONS: &str = concat!("\
@@ -80,12 +82,22 @@ const MAX_ROUNDS: usize = 24;
 const MAX_CALLS: usize = 48;
 
 #[derive(Clone)]
+pub(crate) enum ChatMode {
+    Standard,
+    Codex(codex::Selection),
+    // A saved connection disappeared or changed billing method. Don't send
+    // project data to the next available provider without a new selection.
+    Reselect,
+}
+
+#[derive(Clone)]
 pub struct Provider {
     client: Client,
     endpoint: Url,
     key: Option<String>,
     pub model: String,
     pub image_model: String,
+    pub(crate) chat: ChatMode,
 }
 
 impl Provider {
@@ -110,7 +122,7 @@ impl Provider {
         let key = env::var("OPENAI_API_KEY").ok().filter(|key| !key.trim().is_empty());
         let image_model = env::var("CUTLINE_IMAGE_MODEL").ok().filter(|model| !model.trim().is_empty())
             .unwrap_or_else(|| "gpt-image-2.5-flare".into());
-        Ok(Self { client, endpoint, key, model, image_model })
+        Ok(Self { client, endpoint, key, model, image_model, chat: ChatMode::Standard })
     }
 
     pub fn ready(&self) -> bool {
@@ -395,6 +407,9 @@ pub async fn run_turn(
     input.push(json!({"role": "developer", "content": compact_project_digest(workspace, &project)}));
     input.push(user_input(&project, turn));
     let tools = definitions();
+    if let ChatMode::Codex(choice) = &provider.chat {
+        return codex::run(choice, &input, &tools, provider, engines, workspace, turn.id).await;
+    }
     let mut calls = HashSet::new();
     for round in 0..MAX_ROUNDS {
         let output = provider.round(&input, &tools, workspace, turn.id).await?;
@@ -416,41 +431,45 @@ pub async fn run_turn(
                 .context("模型工具调用缺少有效 ID")?;
             anyhow::ensure!(calls.insert(call_id.to_owned()), "模型重复了同一个工具调用");
             let name = call["name"].as_str().unwrap_or("unknown");
-            let step_id = Uuid::new_v4();
-            workspace.start_step(turn.id, ToolStep {
-                id: step_id, tool: name.into(), status: Status::Running, summary: String::new(), detail: None,
-            }).await.context("无法保存工具记录")?;
-            let arguments = call["arguments"].as_str().and_then(|arguments| {
-                let mut v: Value = serde_json::from_str(arguments).ok()?;
-                if let Some(obj) = v.as_object_mut() {
-                    obj.entry("compact").or_insert(json!(true));
-                }
-                Some(v)
-            });
-            // Never dispatch a provider-supplied name to an unadvertised Pi/CLI
-            // handler (e.g. importing arbitrary local media).
-            let outcome = match arguments {
-                _ if !tools.iter().any(|tool| tool["name"] == name) => Err(anyhow::anyhow!("此工具无法使用")),
-                Some(arguments) => use_tool(name, arguments, provider, engines, workspace, turn.id).await,
-                None => Err(anyhow::anyhow!("工具参数不是有效的 JSON")),
-            };
-            let (status, summary, content) = match outcome {
-                Ok(outcome) => {
-                    let (summary, content) = outcome.into_responses();
-                    (Status::Done, summary, content)
-                }
-                Err(error) => {
-                    let message = error.to_string();
-                    (Status::Failed, message.clone(), vec![responses_text(json!({"ok": false, "error": message}))])
-                }
-            };
-            workspace.finish_step(turn.id, step_id, status, summary, None).await.context("无法保存工具结果")?;
+            let arguments = call["arguments"].as_str().and_then(|raw| serde_json::from_str(raw).ok());
+            let (_, content) = run_editor_tool(name, arguments, &tools, provider, engines, workspace, turn.id).await?;
             results.push(json!({"type": "function_call_output", "call_id": call_id, "output": content}));
         }
         input.extend(output);
         input.extend(results);
     }
     unreachable!("last round cannot schedule tools")
+}
+
+// Both direct runtimes are limited to the same four tools. Never dispatch a
+// model-supplied name to an unadvertised Pi/CLI handler (e.g. media import).
+async fn run_editor_tool(
+    name: &str, mut arguments: Option<Value>, tools: &[Value], provider: &Provider,
+    engines: &Engines, workspace: &Workspace, turn_id: Uuid,
+) -> anyhow::Result<(bool, Vec<Value>)> {
+    let step_id = Uuid::new_v4();
+    workspace.start_step(turn_id, ToolStep {
+        id: step_id, tool: name.into(), status: Status::Running, summary: String::new(), detail: None,
+    }).await.context("无法保存工具记录")?;
+    if let Some(Value::Object(obj)) = &mut arguments {
+        obj.entry("compact").or_insert(json!(true));
+    }
+    let outcome = match arguments {
+        _ if !tools.iter().any(|tool| tool["name"] == name) => Err(anyhow::anyhow!("此工具无法使用")),
+        Some(args) => use_tool(name, args, provider, engines, workspace, turn_id).await,
+        None => Err(anyhow::anyhow!("工具参数不是有效的 JSON")),
+    };
+    let success = outcome.is_ok();
+    let (summary, content) = match outcome {
+        Ok(outcome) => outcome.into_responses(),
+        Err(error) => {
+            let message = error.to_string();
+            (message.clone(), vec![responses_text(json!({"ok": false, "error": message}))])
+        }
+    };
+    let status = if success { Status::Done } else { Status::Failed };
+    workspace.finish_step(turn_id, step_id, status, summary, None).await.context("无法保存工具结果")?;
+    Ok((success, content))
 }
 
 fn format_selection_compact(project: &Project, selection: Selection) -> String {

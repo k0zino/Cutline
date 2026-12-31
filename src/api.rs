@@ -27,7 +27,7 @@ use tower_http::services::ServeFile;
 use uuid::Uuid;
 
 use crate::{
-    agent::{self, Provider},
+    agent::{self, ChatMode, Provider},
     application::speech::{
         SpeechApplicationError, SpeechApplicationErrorCode, SpeechIndexRegistrationOutcome,
         SpeechRevisionRecord, SpeechSubmitOutcome, load_revision_speech_records,
@@ -62,6 +62,7 @@ use crate::{
 };
 
 mod appearance;
+pub(crate) mod accounts;
 
 const MAX_UPLOAD: usize = 2 * 1024 * 1024 * 1024;
 
@@ -210,6 +211,8 @@ pub fn routes(app: Arc<App>, port: u16) -> Router {
         .route("/api/status", get(status))
         .route("/api/appearance", get(appearance::load).post(appearance::save))
         .route("/api/models", get(models))
+        .route("/api/accounts", post(accounts::update).layer(DefaultBodyLimit::max(8192)))
+        .route("/api/codex/models", post(accounts::codex_models))
         .route("/api/model", post(configure))
         .route("/api/fs/list", post(list_fs))
         .route("/api/fs/pick", post(pick_fs))
@@ -381,6 +384,19 @@ struct Health {
 
 async fn status(State(app): State<Arc<App>>) -> Json<Health> {
     let provider = app.provider.read().await;
+    if let ChatMode::Codex(choice) = &provider.chat {
+        return Json(Health {
+            runtime: "codex",
+            model: choice.model.clone(),
+            pi_provider: Some(agent::codex::ID.into()),
+            thinking_level: choice.thinking_level.clone(),
+            image_model: provider.image_model.clone(),
+            model_ready: true,
+            model_origin: "ChatGPT · 本机 Codex".into(),
+            engines: app.health.clone(),
+            max_captions: project::MAX_CAPTIONS,
+        });
+    }
     if let Some(pi) = &app.pi {
         let st = pi.status().await;
         return Json(Health {
@@ -389,10 +405,10 @@ async fn status(State(app): State<Arc<App>>) -> Json<Health> {
             pi_provider: st.provider,
             thinking_level: st.thinking_level,
             image_model: provider.image_model.clone(),
-            model_ready: st.ready,
+            model_ready: st.ready && !matches!(provider.chat, ChatMode::Reselect),
             model_origin: st.origin,
             engines: app.health.clone(),
-        max_captions: project::MAX_CAPTIONS,
+            max_captions: project::MAX_CAPTIONS,
         });
     }
     Json(Health {
@@ -400,7 +416,7 @@ async fn status(State(app): State<Arc<App>>) -> Json<Health> {
         model: provider.model.clone(),
         pi_provider: None,
         thinking_level: None,
-        model_ready: provider.ready(),
+        model_ready: provider.ready() && !matches!(provider.chat, ChatMode::Reselect),
         image_model: provider.image_model.clone(),
         model_origin: provider.origin(),
         engines: app.health.clone(),
@@ -420,12 +436,15 @@ async fn models(State(app): State<Arc<App>>) -> Json<PiModelsSnapshot> {
         thinking_level: None,
         thinking_levels: Vec::new(),
         models: Vec::new(),
+        accounts: crate::pi::auth::Options::new(false),
+        openai_auth: None,
     })
 }
 
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum ModelSettings {
+    Codex { model: String, thinking_level: Option<String> },
     Set {
         model: String,
         #[serde(default)]
@@ -441,35 +460,49 @@ async fn configure(State(app): State<Arc<App>>, Json(settings): Json<ModelSettin
     // The server address is pinned at startup. Never return a credential or send
     // an existing credential to an address supplied by a web client.
     match settings {
+        ModelSettings::Codex { model, thinking_level } => {
+            let models = agent::codex::models().await.map_err(ApiError::bad)?;
+            if !models.iter().any(|m| m.id == model && thinking_level.as_ref().is_none_or(|t| m.thinking_levels.contains(t))) {
+                return Err(ApiError::bad("请选择本机 ChatGPT 可用的模型和思考强度"));
+            }
+            let mut p = app.provider.write().await;
+            accounts::save(&app, agent::codex::ID, &model, thinking_level.as_deref(), None)?;
+            p.chat = ChatMode::Codex(agent::codex::Selection { model, thinking_level });
+        }
         ModelSettings::Set { model, key, image_model, provider, thinking_level } => {
+            let mut p = app.provider.write().await;
+            let mut next = p.clone();
             if let Some(pi) = &app.pi {
-                pi.configure_model(provider.as_deref(), &model, thinking_level.as_deref())
-                    .await
-                    .map_err(ApiError::bad)?;
                 if !key.trim().is_empty() || image_model.as_deref().is_some_and(|s| !s.trim().is_empty()) {
-                    let mut p = app.provider.write().await;
-                    let fallback_model = p.model.clone();
+                    let fallback_model = next.model.clone();
                     if !key.trim().is_empty() {
-                        p.configure(&fallback_model, image_model.as_deref(), &key).map_err(ApiError::bad)?;
+                        next.configure(&fallback_model, image_model.as_deref(), &key).map_err(ApiError::bad)?;
                     } else if let Some(img) = image_model.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                         if (1..=128).contains(&img.len()) && img.bytes().all(|c| c.is_ascii_graphic()) {
-                            p.image_model = img.to_owned();
+                            next.image_model = img.to_owned();
                         } else {
                             return Err(ApiError::bad("请填写有效的封面生图模型 ID"));
                         }
                     }
                 }
+                pi.configure_model(provider.as_deref(), &model, thinking_level.as_deref())
+                    .await.map_err(ApiError::bad)?;
+                let st = pi.status().await;
+                accounts::save(&app, st.provider.as_deref().unwrap_or_default(), &st.model, st.thinking_level.as_deref(), st.openai_auth)?;
             } else {
-                app.provider.write().await
-                    .configure(&model, image_model.as_deref(), &key)
-                    .map_err(ApiError::bad)?;
+                next.configure(&model, image_model.as_deref(), &key).map_err(ApiError::bad)?;
+                accounts::clear(&app)?;
             }
+            next.chat = ChatMode::Standard;
+            *p = next;
         }
         ModelSettings::Reset => {
+            let mut p = app.provider.write().await;
+            accounts::clear(&app)?;
             if let Some(pi) = &app.pi {
                 pi.reset_model().await;
             }
-            *app.provider.write().await = Provider::from_env().map_err(ApiError::internal)?;
+            *p = Provider::from_env().map_err(ApiError::internal)?;
         }
     }
     Ok(status(State(app)).await)
@@ -1451,14 +1484,18 @@ async fn prompt(State(app): State<Arc<App>>, Path(id): Path<Uuid>, Json(body): J
             Ok(())
         }).await.map_err(ApiError::internal)?;
     }
-    let model_name = if let Some(pi) = &app.pi {
+    let provider = app.provider.read().await.clone();
+    let model_name = if matches!(provider.chat, ChatMode::Reselect) {
+        return Err(ApiError::unavailable("原模型或登录方式已变化，请重新选择模型"));
+    } else if let ChatMode::Codex(choice) = &provider.chat {
+        choice.model.clone()
+    } else if let Some(pi) = &app.pi {
         let st = pi.status().await;
         if !st.ready {
-            return Err(ApiError::unavailable("请先在模型设置里选择可用模型，或在终端运行 pi 完成登录配置"));
+            return Err(ApiError::unavailable("请先在模型设置里登录并选择可用模型"));
         }
         st.model
     } else {
-        let provider = app.provider.read().await;
         if !provider.ready() {
             return Err(ApiError::unavailable("请先在模型设置里填写 API 密钥"));
         }
@@ -1491,14 +1528,13 @@ async fn prompt(State(app): State<Arc<App>>, Path(id): Path<Uuid>, Json(body): J
         return Err(ApiError::conflict("当前项目正在处理素材或执行剪辑"));
     }
     let project = workspace.begin(turn.clone(), cancel.clone()).await.map_err(ApiError::internal)?;
-    if let Some(pi) = app.pi.clone() {
+    if matches!(provider.chat, ChatMode::Standard) && let Some(pi) = app.pi.clone() {
         let cleanup = install_turn_writer(turn.id, write);
         tokio::spawn(async move {
             let _cleanup = cleanup;
             pi.run_turn_managed(workspace, turn, cancel).await;
         });
     } else {
-        let provider = app.provider.read().await.clone();
         let cleanup = install_turn_writer(turn.id, write);
         tokio::spawn(async move {
             let _cleanup = cleanup;

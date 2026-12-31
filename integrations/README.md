@@ -5,9 +5,11 @@
 | 宿主 | 目录 | 形态 | 启动/安装入口 |
 | --- | --- | --- | --- |
 | Codex | `codex/` | 本地 marketplace + 插件 + Skill | `codex plugin marketplace add ./integrations/codex` |
+| [ChatGPT 桌面版](chatgpt/) | `codex/` | 复用本机插件 | 支持本地工具的会话中选择 Cutline |
 | DeepSeek Harness (DSH) | `dsh/` | Profile YAML patch + Skill | 复制 `dsh/cordis.patch.yml` 到 `$DSH_HOME/profiles/<profile>/cordis.patch.yml` |
 | Claude Code (cc) | `claude-code/` | 本地 marketplace + 插件 + Skill | `claude plugin marketplace add ./integrations/claude-code` |
 | Qoder IDE / CLI | `qoder/` | IDE 插件包 + CLI MCP 配置 + Skill | `qoder mcp add cutline -- /abs/path/cutline mcp serve` 或打包 ZIP 导入 IDE |
+| Google Antigravity / agy | `agy/` | 共享 wrapper + 共享 Skill（无独立副本） | `agy mcp add ... cutline -- integrations/shared/bin/cutline-mcp mcp serve` 并链接 `shared/skills/cutline` 到 `~/.gemini/config/skills/cutline` |
 | WorkBuddy | `workbuddy/` | Connector（MCP + Skill）+ 独立 Skill | 本地目录调试 `workbuddy/connector`；配置示例见 README |
 | OpenCode | `opencode/` | 配置模板 + Skill + wrapper | `opencode mcp add cutline --global -- /abs/path/cutline mcp serve` |
 | 共享资源 | `shared/` | 唯一规范 Skill 与 wrapper | 各宿主适配副本通过测试保持同步 |
@@ -16,11 +18,12 @@
 
 | 宿主 | 包装/清单 | 本地协议与包装验证 | 真实客户端/模型任务 | 有意保留差异 |
 | --- | --- | --- | --- | --- |
-| Codex | `codex/` marketplace + `.codex-plugin/plugin.json` + `.mcp.json` + `bin/cutline-mcp` | Skill/wrapper 与共享源逐字节一致；wrapper 可执行；清单 JSON 与 7 工具/Wrapper 握手测试 | **未测**：没有真实 Codex 客户端安装或真实模型任务；仅单测配置解析/包装（清单/包装/握手/安装态路径，非真实客户端） | 插件 `capabilities` 含 `Read`/`Write`；README 含隔离 `CODEX_HOME` 命令 |
+| Codex / ChatGPT 桌面版 | `codex/` marketplace + `.codex-plugin/plugin.json` + `.mcp.json` + `bin/cutline-mcp` | Skill/wrapper 与共享源逐字节一致；Codex CLI 及桌面内置引擎可安装、发现 7 个工具并通过 app-server 建版和导出 | **未测**：桌面窗口中的自然语言任务、真实模型推理和网页连接 | 插件 `capabilities` 含 `Read`/`Write`；README 含隔离 `CODEX_HOME` 命令 |
 | Claude Code | `claude-code/` marketplace + `.claude-plugin/plugin.json` + `.mcp.json` + `bin/cutline-mcp` | 同上；`userConfig` 可选 `cutline_bin`/`cutline_data` 环境映射断言 | **未测**：无真实 Claude Code 会话或模型任务 | 使用 `${CLAUDE_PLUGIN_ROOT}` 与可选 userConfig |
 | Qoder IDE/CLI | `qoder/` marketplace + `.qoder-plugin/plugin.json` + `.mcp.json` + `bin/cutline-mcp` | 同上；`${QODER_PLUGIN_ROOT}` 与插件元数据断言 | **未测**：无真实 Qoder IDE/CLI 安装或模型任务 | IDE 与 CLI 分开验证的说明 |
 | DSH | `dsh/cordis.patch.yml` + `bin/cutline-mcp` + Skill | Skill/wrapper 一致且可执行；YAML patch 含 stdio MCP 与 `--data` 断言 | **未测**：无真实 DSH profile 启动或模型任务 | DSH 会清理 `KEY/PASSWORD/SECRET/TOKEN` 与 `DSH_*` 环境变量，离线编辑/导出不需要密钥 |
 | OpenCode | `opencode.jsonc` 模板 + `bin/cutline-mcp` + Skill | Skill/wrapper 一致且可执行；配置模板 JSONC/环境字段断言 | **未测**：无真实 OpenCode MCP 加载或模型任务 | 配置模板中命令为数组，Skill 目录名即 Skill ID |
+| Google Antigravity / agy | 1.6.4，复用 `shared/bin/cutline-mcp` + `shared/skills/cutline/SKILL.md` | 隔离 HOME/XDG 实测 `agy mcp add/list/remove`、共享 wrapper 7 工具握手、ACP 本地启动缓存 7 工具 schema、合成样片 MCP 剪辑/导出；共享 Skill 约 46 KB 仅正文前 24000 字节加载（validate warning） | **未测**：无真实登录账号/模型会话或真实剪辑/目录授权；ACP `session/new` 返回 `Authentication required`，未发模型请求 | 无独立插件或重复 Skill，直接复用共享 wrapper 与 Skill；`mcp_config.json` 位于 `~/.gemini/config/` |
 | WorkBuddy | `workbuddy/connector/` + `workbuddy/skill-marketplace/cutline/` | Connector Skill/wrapper 与共享源一致且可执行；商店独立 Skill 保留 `display_name`/`description_zh`/`description_en`/`version`/`author` 等专属 frontmatter 与新协议关键词，未与共享源混同 | **未测**：真实 WorkBuddy 客户端安装、目录授权与模型任务；商店提交缺已发布 npm launcher，未提交商店 | 商店版独立 Skill 使用扩展 frontmatter 与独立措辞；Connector 只用本地 wrapper 路径 |
 
 上述“协议与包装验证”只证明清单/JSON 解析、wrapper 定位与 stdio JSON-RPC 握手/工具契约；**不等于真实宿主客户端加载、真实模型任务或 Final Cut Pro 真机验收**。
@@ -38,6 +41,6 @@
 - **导出边界**：SRT/FCPXML 为纯工程文本，不触发预览 worker，即使目标版本预览失败也可导出；**FCPXML 1.10 尚未在 Final Cut Pro 真机导入验证**，只是文件层工程导出，不是 Premiere 原生工程（不生成 `.prproj`/XMEML）。`export format="mp4"` **只复制固定目标版本已有的可播普通预览**（同样需要 `Playable` + 可信普通非符号链接文件与私有暂存），不重新渲染、不重新编码、不重剪，失败/缺失/不可信时不写目标文件；建议显式传固定 `version`/UUID。`format="package"` 交付固定版本工程包（schema `cutline.export.package.v1`）：输入 `{format:"package", version?, project_id?, path?, overwrite?}`，默认目录 `cutline-exports/cutline-v{N}-package`，写出 `exports/handoff.fcpxml`、`exports/handoff.srt`、`manifest.json`、`media/`/`sounds/` 与 `compatibility/version.json`、`compatibility/compatibility-report.json`、`compatibility/reconnect-report.json`、`compatibility/publish-report.json` 报告，并返回实际路径/格式/版本/媒体/警告/目标软件步骤；同版本同路径重发复用未修改包（`reused_existing=true`）不新建/不覆盖，修改/精修或任意目录冲突 `output_conflict`；不同版本仅显式 `overwrite=true` 且为同项目完整旧包时按 D01 备份交换替换，失败保留旧交付；纯工程不调用预览 worker/FFmpeg、不增版，无预览也可交付；FCPXML 仅文件层未真机，不是 Premiere 原生工程，Pr 仅可手动导入 SRT；MP4 单文件只复制固定版本已有可播预览，不重新渲染/不重新编码；搬目录后按包内报告先校验/relink，未重连不得标为便携成功。完整 schema、字段说明与可送入解析器的示例见共享 Skill“成包交付”章节。单文件导出覆盖语义：默认拒绝覆盖已有目标并返回 `output_exists`（旧目标与字节保持不变）；`overwrite=true` 仅允许替换此前由本应用成功导出并记账、文件身份与内容摘要均未变的已知导出；不得把 `overwrite=true` 当作通用覆盖开关去替换任意同扩展名的普通文件、用户原始素材、未绑定新文件、符号链接/硬链接别名、项目数据、只读目标或越界路径；用户替换或修改后的旧导出也不能被静默覆盖，拒绝或失败不留下额外目录、暂存文件或半成品。路径必须在授权工作区内相对路径且不得写入数据目录。
 - **异步任务与取消口径**：`job=true` 仅支持 `import`/`transcribe`/`apply_edit`/`export`，入队即固定所选/默认 `current` 版本或素材 UUID，排队期间新建版本不改变目标；未知 `job_id` 返回结构化 `job_not_found`。排队或未提交准备阶段（导入/转写/编辑准备）取消返回 `cancelled`，零后端写入、零版本、零导出；运行中一旦确认已提交/已发布，取消不得谎报 `cancelled`，任务以真实 `commit` 凭据或固定版本产物结束为 `completed`；提交后预览阶段取消仍返回 `completed + result.ok=false + result.error.code="preview_failed" + result.commit`（`committed=true`、`preview_state="failed"` 等），客户端必须读取 `result.ok/result.error.code/result.commit` 判定而非只看 job `state`，并可对同一 UUID `preview retry=true` 恢复、不增版。无法在有限时间内确认提交/发布结果时保持 `running + cancel_requested=true + cancel_confirmation="pending_verification"`，先读取项目状态并用同一 `request_id` 重放，禁止自动换号。终态 `completed`/`failed`/`cancelled` 与 `finished_at` 不可改写，重复取消幂等并保持 `finished_at`；`failed` 无 `result`，`cancelled` 仅在确认未提交/未发布时给出且 `result/error=null`；图片结果仅省略图片并保留小型 `commit/result`、`images_omitted` 与 `retrieval`。
 - **转写隐私与跨服务边界**：转写采用固定本地策略：当前所有实际入口（MCP/Agent/API/CLI）只使用本机离线引擎（`faster-whisper` / `whisper-cli` / `whisper`），不会因 `OPENAI_API_KEY` 自动回退云端或下载模型，也不会把素材音频、画面帧或转写文本外传；本机引擎或本地模型不可用时返回结构化失败（`local_backend_unavailable` / `local_model_unavailable`；MCP 业务码 `action_failed`）。`TranscribePolicy::explicit_cloud()` 仅存在于代码/策略层的显式 opt-in 类型定义，当前所有入口未启用；未来若显式接入云端，必须由调用方明确开启并取得用户授权、单独评估隐私/跨境/费用并同步更新文档。MCP stdio 与独立项目命令不需要运行中的 Cutline 窗口、Pi 会话、内部令牌或 `CUTLINE_URL`/`CUTLINE_INTERNAL_TOKEN`/`CUTLINE_PROJECT_ID`；**不要借用或伪造 Pi 令牌**，仅 Pi Shell 内的低频 `cutline` 辅助子命令沿用其内部回调。
-- **诚实边界**：协议/清单/包装测试不等于真实宿主模型任务或剪辑软件真机验收；FCPXML 输出尚未在 Final Cut Pro 真机验证；WorkBuddy Connector 商店提交尚缺已发布 npm launcher；未在真实客户端账号安装或提交商店。
+- **诚实边界**：协议/清单/包装测试不等于真实宿主模型任务或剪辑软件真机验收；FCPXML 输出尚未在 Final Cut Pro 真机验证；WorkBuddy Connector 商店提交尚缺已发布 npm launcher；未提交公共商店。
 
 各宿主详细安装与隔离测试命令见对应目录 README。

@@ -6,6 +6,12 @@ on:
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
+    inputs:
+      all_platforms:
+        description: Run Core and Tauri Desktop on Linux, macOS, and Windows
+        required: false
+        default: false
+        type: boolean
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -17,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        os: ${{ (github.event_name == 'workflow_dispatch' && inputs.all_platforms) && fromJSON('["ubuntu-latest", "macos-latest", "windows-latest"]') || fromJSON('["ubuntu-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -78,6 +84,7 @@ jobs:
         run: |
           CUTLINE_BIN=target/release/cutline python3 scripts/verify_studio.py
           CUTLINE_BIN=target/release/cutline python3 scripts/verify_pi.py
+          CUTLINE_BIN=target/release/cutline python3 scripts/verify_accounts.py
 
       - name: Upload core binary
         uses: actions/upload-artifact@v4
@@ -93,13 +100,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            bundles: deb,appimage
-          - os: macos-latest
-            bundles: dmg,app
-          - os: windows-latest
-            bundles: nsis,msi
+        include: ${{ (github.event_name == 'workflow_dispatch' && inputs.all_platforms) && fromJSON('[{"os":"ubuntu-latest","bundles":"deb,appimage"},{"os":"macos-latest","bundles":"dmg,app"},{"os":"windows-latest","bundles":"nsis,msi"}]') || fromJSON('[{"os":"ubuntu-latest","bundles":"deb,appimage"}]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -190,4 +191,4 @@ jobs:
             src-tauri/target/release/bundle/dmg/*.dmg
             src-tauri/target/release/bundle/nsis/*.exe
             src-tauri/target/release/bundle/msi/*.msi
-          if-no-files-found: warn
+          if-no-files-found: error

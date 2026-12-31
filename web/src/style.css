@@ -392,6 +392,20 @@ dialog::backdrop { background: light-dark(#17181a38, #0008); }
 .workspace-dialog p { color: var(--muted); line-height: 1.75; font-size: 12px; }
 .workspace-dialog p.form-error { color: var(--error); margin-top: 8px; }
 .model-origin { margin-bottom: 18px; overflow-wrap: anywhere; }
+.workspace-dialog.model-dialog { width: min(470px, calc(100% - 32px)); }
+.model-dialog .dialog-title { margin-bottom: 12px; }
+.model-dialog h3 { margin: 0; font-size: 14px; font-weight: 550; }
+.model-dialog h3 + p { margin-top: 10px; }
+.account-heading, .account-row, .account-add { display: flex; align-items: center; gap: 12px; }
+.account-heading { justify-content: space-between; margin-bottom: 10px; }
+.account-heading button, .account-row .plain { padding-inline: 6px; font-size: 12px; }
+.account-row { border-top: 1px solid var(--line); }
+.account-row > button:first-of-type { flex: 1; text-align: left; justify-content: space-between; padding: 9px 6px; margin: 2px -6px; }
+.account-row small { display: block; color: var(--muted); font-size: 12px; margin-top: 4px; white-space: normal; }
+.account-row span + span { font-size: 12px; color: var(--secondary); }
+.account-add { width: 100%; padding: 11px 0; }
+.account-add .icon-right { margin-left: auto; }
+.model-dialog p.ultra-note { margin: 0 0 12px 31px; line-height: 1.6; }
 .dialog-footer { margin-top: 24px; justify-content: flex-end; }
 .dialog-footer .plain { margin-right: auto; padding-inline: 0; }
 .key-row { padding: 9px 0; font-size: 13px; }

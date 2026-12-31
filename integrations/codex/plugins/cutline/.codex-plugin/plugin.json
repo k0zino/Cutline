@@ -1,7 +1,7 @@
 {
   "name": "cutline",
   "version": "0.1.0",
-  "description": "Cutline local project open/locate, inspection and FCPXML/SRT export over stdio MCP",
+  "description": "Edit local video projects from ChatGPT Desktop or Codex. Inspect frames, build revisions and export MP4, SRT and FCPXML.",
   "author": {
     "name": "Cutline"
   },
@@ -18,7 +18,7 @@
   "mcpServers": "./.mcp.json",
   "interface": {
     "displayName": "Cutline",
-    "shortDescription": "Open, edit, inspect and export Cutline projects locally",
+    "shortDescription": "查看素材、对话剪辑、回看版本并在本机导出",
     "longDescription": "Connects Codex to the local Cutline runtime over stdio MCP. project_open creates/binds an unbound workspace on first open and syncs existing workspace files (which may import or normalize existing workspace media and generate poster/cover files, without creating a timeline revision itself); reopening an already-bound project reuses the binding without rescanning new workspace files or auto-importing exported files, so new media must be imported explicitly via project_task action=\"import\". project_task export defaults to output_exists and overwrite=true only replaces a previously app-exported, ledger-recorded known export with unchanged identity/content digest, never arbitrary same-extension files, original media, unbound new files, symlinks/hardlinks, project data, read-only targets, or user-modified/replaced old exports. project_task provides the restricted no-shell workflow: open, workspace-confined import, storyboard/frame viewing, transcription, apply_edit with preview/proof frames, preview inspection and workspace-confined SRT/FCPXML/MP4 export, plus async job status/cancel. No arbitrary shell or host filesystem tools are exposed. FCPXML output is not verified by importing into Final Cut Pro.",
     "developerName": "Cutline",
     "category": "Productivity",
@@ -27,8 +27,9 @@
       "Write"
     ],
     "defaultPrompt": [
-      "Inspect the Cutline project in the folder I specify and summarize the current timeline.",
-      "Export the current Cutline timeline as FCPXML and SRT text without changing the project."
+      "用 Cutline 查看我指定的素材目录，抽帧后给我三个不同的开场方向，先不要剪。",
+      "根据我选的方向剪一版，保留原素材，回看每个切点并告诉我改了什么。",
+      "把指定版本导出为 MP4、SRT 和 FCPXML，保留已有文件。"
     ]
   }
 }

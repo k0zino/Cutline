@@ -4,6 +4,8 @@
 
 ## 当前交接
 
+**2026-12-31 · 账号与外部插件**　功能扩展阶段仅构建 Linux。Cutline 可通过 Pi 发起 ChatGPT、Google AI Ultra、Anthropic 和 OpenRouter 的浏览器授权，也可连接 15 个 API 密钥入口或复用本机 Codex 的 ChatGPT 登录。独立的 [ChatGPT 桌面插件](../integrations/chatgpt/) 和 [agy 接入](../integrations/agy/) 共用 Cutline 的七个 MCP 工具。已核对本机模型目录、授权页域名和取消流程。下一步由账号持有人完成浏览器授权，分别试用套餐对话和宿主自主剪辑，观察选镜头、回看和多轮修改。真实订阅推理、ChatGPT 网页插件和 agy 登录会话尚未验收。
+
 **2026-12-31 · [Vibe Cut 第一阶段](VIBE_CUT.md)**　Linux 桌面已能在同一窗口看素材、聊多个选区、回看建议和手剪建版。新版[首页](images/new-project.png)显示项目名和最近项目的缩略图，[工作台](images/vibe-cut-dark.png)用橙色播放头和青色选区标记时间线位置。下一步按[桌面复验](VERIFY.md#vibe-cut-桌面复验)试一段真实中文口播与一段录屏，再决定第二阶段的优先级。真实模型遵从性、Mac 图形界面、FCP 和 CuteCube 联调尚待验证。
 
 **跨平台复验**　[Windows 原生测试](https://github.com/k0zino/Cutline/actions/runs/52894127777/job/163753078674)通过 759 项，另有 10 项忽略。[Linux AppImage](https://github.com/k0zino/Cutline/actions/runs/52894127777/job/163753079278) 已通过包内 GStreamer 解码和系统 FFmpeg 导入检查。在 Arch Linux 虚拟桌面用本机模拟模型，从空项目导入三段合成素材，按引用顺序剪出第 1 版，只改片名生成第 2 版，检查历史版保护和撤销重做，重启后导出 MP4、中文字幕和 FCPXML。Windows 和 macOS 的窗口交互仍需实机检查。

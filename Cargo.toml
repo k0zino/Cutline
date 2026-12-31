@@ -25,6 +25,9 @@ uuid = { version = "1", features = ["serde", "v4"] }
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["event", "fs"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix = { version = "1", features = ["pty", "termios"] }
+
 [target.'cfg(unix)'.dev-dependencies]
 rustix = { version = "1", features = ["process"] }
 

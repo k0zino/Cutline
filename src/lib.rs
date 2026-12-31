@@ -239,6 +239,7 @@ pub async fn start_server(
         None => None,
     };
     let app = Arc::new(api::App { store, engines, health, provider: provider.into(), pi });
+    api::accounts::restore(&app).await;
     let owner_server = match session::transport::owner::OwnerServer::start(app.clone()) {
         Ok(server) => server,
         Err(error) => {
@@ -262,10 +263,12 @@ pub async fn start_server(
         workspace_owners,
     };
     let router = api::routes(app.clone(), address.port());
+    let shutdown_pi = app.pi.clone();
     let handle = tokio::spawn(async move {
         let result = axum::serve(listener, router)
             .with_graceful_shutdown(async move {
                 shutdown.await;
+                if let Some(pi) = &shutdown_pi { pi.cancel_login(None); }
                 shutdown_transactions.cancel();
             })
             .await;

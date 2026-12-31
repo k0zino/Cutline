@@ -298,7 +298,7 @@ export interface Project extends ProjectIdentity {
 
 export interface Health {
   max_captions: number;
-  runtime?: "pi" | "responses";
+  runtime?: "pi" | "responses" | "codex";
   model: string;
   pi_provider?: string;
   thinking_level?: string;
@@ -324,6 +324,8 @@ export interface ModelCatalog {
   thinking_level: string | null;
   thinking_levels: string[];
   models: PiModel[];
+  accounts: { codex: boolean; browser: string[]; api_key: string[] };
+  openai_auth: "oauth" | "api_key" | null;
 }
 
 export async function requestResponse(path: string, body?: object, signal?: AbortSignal): Promise<Response> {

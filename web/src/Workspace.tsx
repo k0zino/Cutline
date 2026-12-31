@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { projectPath, request, type DirListing, type Health, type ModelCatalog, type PiModel, type Project, type WorkspaceSyncResponse } from "./api";
+import { useEffect, useRef, useState, type ReactNode } from "react";
+import { projectPath, request, type DirListing, type Health, type Project, type WorkspaceSyncResponse } from "./api";
+import { ModelSettings } from "./ModelSettings";
 import { Icon, modifier as mod } from "./Icon";
 import type { Panel } from "./Navigation";
 
@@ -66,12 +67,6 @@ export function WorkspaceDialog({ panel, health, project, onHealth, onRename, on
   const dialog = useRef<HTMLDialogElement>(null);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState("");
-  const isPi = panel === "settings" && health.runtime === "pi";
-  const [catalog, setCatalog] = useState<ModelCatalog | null>(null);
-  const [selectedKey, setSelectedKey] = useState(() =>
-    health.pi_provider && health.model ? `${health.pi_provider}/${health.model}` : health.model
-  );
-  const [thinking, setThinking] = useState(health.thinking_level ?? "high");
 
   useEffect(() => {
     const element = dialog.current!;
@@ -82,67 +77,11 @@ export function WorkspaceDialog({ panel, health, project, onHealth, onRename, on
     return () => element.close();
   }, []);
 
-  useEffect(() => {
-    if (!isPi) return;
-    let active = true;
-    void request<ModelCatalog>("/api/models").then((next) => {
-      if (!active) return;
-      setCatalog(next);
-      if (next.provider && next.model) setSelectedKey(`${next.provider}/${next.model}`);
-      else if (next.model) setSelectedKey(next.model);
-      if (next.thinking_level) setThinking(next.thinking_level);
-    }).catch(() => {});
-    return () => { active = false; };
-  }, [isPi]);
-
-  const groupedModels = useMemo(() => {
-    const map = new Map<string, PiModel[]>();
-    for (const m of catalog?.models ?? []) {
-      const list = map.get(m.provider) ?? [];
-      list.push(m);
-      map.set(m.provider, list);
-    }
-    return Array.from(map.entries());
-  }, [catalog]);
-
-  const activePiModel = useMemo(() => {
-    const [provider, ...rest] = selectedKey.split("/");
-    const id = rest.join("/");
-    return catalog?.models.find((m) => m.provider === provider && m.id === id);
-  }, [catalog, selectedKey]);
-
-  const thinkingLevels = activePiModel?.thinking_levels ?? catalog?.thinking_levels ?? ["off", "low", "medium", "high"];
-
-  async function save(data: FormData, reset: boolean) {
+  async function save(data: FormData) {
     setPending(true);
     setError("");
     try {
-      if (panel === "settings") {
-        if (reset) {
-          onHealth(await request<Health>("/api/model", { action: "reset" }));
-        } else if (isPi) {
-          const rawModel = String(data.get("model_choice") || data.get("model") || "").trim();
-          const slash = rawModel.indexOf("/");
-          const provider = slash > 0 ? rawModel.slice(0, slash) : undefined;
-          const model = slash > 0 ? rawModel.slice(slash + 1) : rawModel;
-          const imageModel = String(data.get("image_model") || "").trim() || undefined;
-          const key = String(data.get("key") || "");
-          onHealth(await request<Health>("/api/model", {
-            action: "set",
-            provider,
-            model,
-            thinking_level: thinking,
-            image_model: imageModel,
-            key,
-          }));
-        } else {
-          onHealth(await request<Health>("/api/model", {
-            action: "set", model: data.get("model"), image_model: data.get("image_model"), key: data.get("key"),
-          }));
-        }
-      } else if (panel === "rename") {
-        onRename(await request<Project>(`${projectPath(project.id)}/name`, { name: data.get("name") }));
-      }
+      onRename(await request<Project>(`${projectPath(project.id)}/name`, { name: data.get("name") }));
       onClose();
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "保存失败");
@@ -150,7 +89,7 @@ export function WorkspaceDialog({ panel, health, project, onHealth, onRename, on
     }
   }
 
-  return <dialog ref={dialog} className={`workspace-dialog${panel === "workspace" ? " folder-dialog" : ""}`} aria-labelledby="dialog-title"
+  return <dialog ref={dialog} className={`workspace-dialog${panel === "workspace" ? " folder-dialog" : panel === "settings" ? " model-dialog" : ""}`} aria-labelledby="dialog-title"
     onKeyDown={(event) => {
       if (event.key !== "Escape" || event.nativeEvent.isComposing) return;
       event.preventDefault();
@@ -170,57 +109,14 @@ export function WorkspaceDialog({ panel, health, project, onHealth, onRename, on
         onClose();
       }}
       onClose={onClose}
-    /> : <form onSubmit={(event) => {
+    /> : panel === "settings" ? <ModelSettings health={health} onHealth={onHealth} onClose={onClose}
+      pending={pending} setPending={setPending} /> : <form onSubmit={(event) => {
       event.preventDefault();
-      if (!pending) void save(new FormData(event.currentTarget), false);
+      if (!pending) void save(new FormData(event.currentTarget));
     }}>
-      {panel === "settings" ? (isPi ? <>
-        <p className="model-origin">运行引擎 <span className="time">{health.model_origin}</span></p>
-        {groupedModels.length > 0 ? <label>对话模型
-          <select name="model_choice" value={selectedKey} onChange={(e) => {
-            const val = e.target.value;
-            setSelectedKey(val);
-            const [prov, ...rest] = val.split("/");
-            const id = rest.join("/");
-            const found = catalog?.models.find((m) => m.provider === prov && m.id === id);
-            if (found && !found.thinking_levels.includes(thinking)) {
-              setThinking(found.thinking_levels.at(-1) ?? "off");
-            }
-          }}>
-            {groupedModels.map(([provider, list]) => <optgroup key={provider} label={provider}>
-              {list.map((m) => <option key={`${m.provider}/${m.id}`} value={`${m.provider}/${m.id}`}>
-                {m.name || m.id}{m.input.includes("image") ? "" : "（无视觉）"}
-              </option>)}
-            </optgroup>)}
-          </select>
-        </label> : <label>模型 ID（provider/model）<input name="model" autoComplete="off" spellCheck={false}
-          maxLength={128} defaultValue={selectedKey} placeholder="例如 opencode-go/kimi-k3" required /></label>}
-        <label>思考强度
-          <select name="thinking_level" value={thinkingLevels.includes(thinking) ? thinking : thinkingLevels[0]}
-            onChange={(e) => setThinking(e.target.value)}>
-            {thinkingLevels.map((level) => <option key={level} value={level}>{level}</option>)}
-          </select>
-        </label>
-        <details className="optional-settings">
-          <summary>封面 AI 底图设置（可选）</summary>
-          <label>封面生图模型<input name="image_model" autoComplete="off" spellCheck={false} maxLength={128} defaultValue={health.image_model} /></label>
-          <label>Images API 密钥<input type="password" name="key" autoComplete="off" maxLength={4096}
-            placeholder="仅使用「AI 底图」时需要，留空沿用" /></label>
-        </details>
-        <p>使用本机 Pi 的模型和登录配置。读取文件、常规剪辑无需确认。执行命令或写入文件时，会在对话里逐次征求你的同意。</p>
-      </> : <>
-        <p className="model-origin">Responses API <span className="time">{health.model_origin}</span></p>
-        <label>模型 ID<input name="model" autoComplete="off" spellCheck={false} maxLength={128} defaultValue={health.model} required /></label>
-        <label>封面生图模型<input name="image_model" autoComplete="off" spellCheck={false} maxLength={128} defaultValue={health.image_model} required /></label>
-        <label>API 密钥<input type="password" name="key" autoComplete="off" maxLength={4096}
-          required={!health.model_ready} placeholder={health.model_ready ? "已配置，留空沿用当前密钥" : "输入密钥"} /></label>
-        <p>设置对本机工作区的下一轮对话生效。密钥仅保存在服务内存中，重启后恢复启动配置。</p>
-      </>) : <label>项目名称<input name="name" maxLength={64} defaultValue={project.name} required autoComplete="off" /></label>}
-      {panel === "settings" && <p>对话时，模型服务可能收到项目摘要、抽取的画面和台词。请确认素材可以分享。</p>}
+      <label>项目名称<input name="name" maxLength={64} defaultValue={project.name} required autoComplete="off" /></label>
       {error && <p className="form-error" role="alert">{error}</p>}
       <div className="dialog-footer">
-        {panel === "settings" && <button type="button" className="plain" disabled={pending}
-          onClick={() => void save(new FormData(), true)}>恢复启动配置</button>}
         <button type="button" onClick={onClose} disabled={pending}>取消</button>
         <button type="submit" className="primary" disabled={pending}>保存</button>
       </div>

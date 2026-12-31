@@ -30,7 +30,9 @@
 
 在项目名下直接写想法，或拖入视频。也可以按 `Ctrl + O`（Mac 用 `⌘ + O`）选择素材。桌面端导入视频后，右侧自动展开播放器和时间线，左侧保留草稿。点素材缩略图试看，点旁边的 `+` 引用整段。点输入框右下角的模型名或「配置模型」可打开模型设置。
 
-首页：[浅色](docs/images/new-project.png) · [深色](docs/images/new-project-dark.png)　剪辑工作台：[浅色](docs/images/vibe-cut.png) · [深色](docs/images/vibe-cut-dark.png)
+首页：[浅色](docs/images/new-project.png) · [深色](docs/images/new-project-dark.png)　剪辑工作台：[浅色](docs/images/vibe-cut.png) · [深色](docs/images/vibe-cut-dark.png)　[连接提供商](docs/images/model-accounts.png)
+
+**ChatGPT 双向接入**　可以[在 Cutline 内使用 ChatGPT 套餐](#在-cutline-里登录)，也可以[在 ChatGPT 桌面版中调用 Cutline 插件](integrations/chatgpt/)。两个入口可以一起用。
 
 1. **先聊方向。** 试着问「这段有点平，给我几个开场，先别剪」。输入框下方的「指令示例」只会把例句加入草稿，可以随意改写。
 2. **指给 Cutline 看。** 点击回复中带时间码的片段即可回看。也可以拖选时间线、用 `I` / `O` 标记范围，或点「台词」里的句子。切换面板时播放器仍在。
@@ -82,7 +84,7 @@ flowchart LR
 - **零外部剪辑软件依赖**：内置纯 Rust + FFmpeg 原生多轨渲染引擎，**只需本机有 `ffmpeg` / `ffprobe` 即可开箱渲染**（旧版 `filmcraft-cli` 降级为可选后端，设置 `CUTLINE_ENGINE=filmcraft` 可切换）。
 - **零 `libass` / `libfreetype` 依赖**：中文与英文动态字幕、关键词高亮、底部描边胶囊由内置 `ab_glyph` 直接渲染为精确透明 RGBA 图层叠画，macOS / Windows / Linux 三端视觉完全一致。
 - **全平台原生体验**：核心服务与 **Tauri v2** 桌面端原生支持 **macOS / Windows / Linux**，单进程内嵌，支持桌面原生窗口与浏览器（`--open`）双模式。
-- **双运行时**：默认自动探测本机 `pi`（复用 15+ 家模型厂商、思考强度与登录态）；未安装 Pi 或指定 `CUTLINE_RUNTIME=responses` 时平滑回退直连 OpenAI Responses API。
+- **模型连接**：Linux 可在[模型设置](#在-cutline-里登录)中登录 ChatGPT、使用本机 Codex 登录态或连接 Pi 的其他提供商。未安装 Pi 时仍可使用本机 Codex 或直连 Responses API。
 
 ---
 
@@ -120,7 +122,8 @@ flowchart LR
 
 | 宿主 | 目录 | 接入形态 |
 |---|---|---|
-| Codex | [integrations/codex/](integrations/codex/) | 本地 marketplace + 插件 + Skill |
+| ChatGPT 桌面版 / Codex | [ChatGPT 使用说明](integrations/chatgpt/) · [本机插件](integrations/codex/) | 本地 marketplace + MCP + Skill |
+| Google Antigravity / agy | [integrations/agy/](integrations/agy/) | 本机 stdio MCP + 共享 Skill |
 | DeepSeek Harness (DSH) | [integrations/dsh/](integrations/dsh/) | Profile YAML patch + Skill |
 | Claude Code | [integrations/claude-code/](integrations/claude-code/) | 本地 marketplace + 插件 + Skill |
 | Qoder IDE / CLI | [integrations/qoder/](integrations/qoder/) | IDE 插件 ZIP + CLI MCP 配置 + Skill |
@@ -168,7 +171,7 @@ MCP 只暴露 7 个受控工具：`project_open`、`project_locate`、`inspect_p
 | 组件 | 要求 | 说明 |
 |---|---|---|
 | Rust | `1.89+` | 编译后端服务（Edition 2024） |
-| Node.js | `22.12+` | 构建前端与运行内嵌 Pi |
+| Node.js | `22.19+` | 构建前端与运行 Pi 1.12.0 |
 | **FFmpeg / FFprobe** | 任意现代版本 | **唯一必需的媒体引擎**（规范化、多轨渲染、取帧、混音与校验） |
 | [Pi](https://github.com/earendil-works/pi)（推荐） | 已验证 `1.12.0` 的 RPC 接口 | 需要支持扩展工具和操作确认；未安装时可直连 Responses API |
 | `faster-whisper`（可选） | `pip install faster-whisper` | 开启本机全离线高精度语音转写（未安装或缺少本地模型时返回结构化失败，不会自动回退云端或下载模型） |
@@ -189,8 +192,24 @@ cargo run --locked -- --open
 ```
 
 - **离线剪辑 / 多轨操作 / 混音 / 封面 / FCPXML 导出**：无需配置任何模型或 API 密钥即可完整使用。
-- **Pi 对话模式**：用本机已登录的 `pi` 启动后，点输入框右下角的模型名称或侧栏「模型设置」，选择厂商、模型与思考强度。
+- **对话剪辑**：点输入框右下角的「配置模型」或模型名。已有模型时，点「管理连接」可再添加提供商。
 - **前端热开发**：后端运行在 `8793` 时，可另开终端执行 `npm --prefix web run dev`。
+
+### 在 Cutline 里登录
+
+Linux 的浏览器授权与提供商密钥管理依赖本机 Pi。自行安装 AppImage 或 DEB 后，如尚未安装 Pi，可运行 `npm install -g @earendil-works/pi-coding-agent@1.12.0`，确保图形桌面能找到 `pi`，再启动 Cutline。也可设置 `CUTLINE_PI` 指向它。手剪、导出和外部插件均无需 Pi。
+
+| 设置入口 | 账号和用量 |
+|---|---|
+| 使用 ChatGPT 登录 | 由 Pi 打开 OpenAI 授权页，使用账号可用的 ChatGPT 套餐。登录后选择模型和思考强度，点「保存」。 |
+| 使用本机 ChatGPT | 复用 `codex login` 已连的 ChatGPT。Cutline 通过 Codex app-server 请求模型目录，每轮使用独立会话，仅开放查看项目、看帧、转写和剪辑四个工具。需要支持 `isolatedDynamicTools` 的 Codex（测试版本 0.180.0）。 |
+| Google AI Ultra | 由 [Pi 官方运行时](https://ai.dev/connect)授权和执行，确认同意页为 Pi。Google 当前试点至 2027-01-09，限个人 Ultra 订户或付费家庭管理员，使用独立试点额度。Google 可能记录和审阅请求，请勿发送敏感素材。 |
+| Anthropic、OpenRouter | 由 Pi 打开系统浏览器授权。账号资格和计费以服务方为准。 |
+| 用 API 密钥连接其他提供商 | 支持 OpenAI、Gemini、DeepSeek、OpenCode Go、Kimi、MiniMax 等 15 个入口。按相应提供商规则结算。选择 OpenAI API 密钥前需先退出同一 Pi 配置的 ChatGPT 授权。封面生图使用单独的 Images API 设置。 |
+
+Cutline 不导入 Codex 的令牌。Pi 登录和密钥会保存在 Pi 的配置目录（默认 `~/.pi/agent`，可用 `PI_CODING_AGENT_DIR` 隔离）。「退出」会移除对应的 Pi 凭据，共用该目录的 Pi 也受影响；环境变量与 `models.json` 中的配置需在原处管理。「恢复启动配置」清除 Cutline 的模型选择，保留账号。显示模型目录不能保证该账号有调用额度。
+
+重启时 Cutline 会核对已保存的模型与 OpenAI 登录方式。如果原模型不可用，或 ChatGPT 登录变成了 API 密钥，需要重新选择并保存。显式指定 `CUTLINE_MODEL`、`CUTLINE_RESPONSES_URL` 或 `CUTLINE_RUNTIME` 时以启动参数为准。
 
 ### 常用环境变量
 
@@ -198,6 +217,7 @@ cargo run --locked -- --open
 |---|---|---|
 | `CUTLINE_RUNTIME` | 自动探测 | 强制指定运行时：`pi` 或 `responses` |
 | `CUTLINE_PI` | `PATH` / `~/.pi/agent/bin/pi` | 指定 `pi` 可执行文件路径 |
+| `CUTLINE_CODEX` | `PATH` / `~/.local/bin/codex` | 指定本机 Codex 可执行文件路径 |
 | `CUTLINE_ENGINE` | `ffmpeg`（内置多轨） | 设为 `filmcraft` 可切换回外部 FilmCraft 后端（仅基础 V1/A1） |
 | `CUTLINE_WHISPER_MODEL` | `small` | 本地 `faster-whisper` / `whisper-cli` 模型名或 `.bin` 权重路径 |
 | `CUTLINE_PORT` | `8793` | 本机监听端口（桌面模式下自动分配随机端口） |
@@ -226,7 +246,7 @@ npx --yes @tauri-apps/cli@^2 build
 ```
 
 > [!TIP]
-> Linux 构建 Tauri 需先安装 `libwebkit2gtk-4.1-dev`、`libappindicator3-dev`、`librsvg2-dev`、`patchelf`、`libssl-dev`、`libxdo-dev`；也可直接从 [GitHub Actions](https://github.com/k0zino/Cutline/actions/workflows/ci.yml) 下载三端构建产物。
+> Linux 构建 Tauri 需先安装 `libwebkit2gtk-4.1-dev`、`libappindicator3-dev`、`librsvg2-dev`、`patchelf`、`libssl-dev`、`libxdo-dev`；也可直接从 [GitHub Actions](https://github.com/k0zino/Cutline/actions/workflows/ci.yml) 下载 Linux 核心、AppImage 和 DEB。功能扩展阶段自动构建只跑 Linux，发布前可在手动运行时勾选 `all_platforms`。
 
 Linux 桌面播放器通过 WebKitGTK 使用 GStreamer。**AppImage** 随包提供播放插件；**`.deb` 和开发版** 使用系统插件。自行构建 AppImage 时也要先装齐插件，打包程序会从构建机收集它们：
 
@@ -277,7 +297,7 @@ Cutline/
 ├── extensions/            # 共享创作提示（conversation.md）、Pi 扩展（cutline.ts）与剪辑工作流
 ├── integrations/          # Codex / DSH / Claude Code / Qoder / WorkBuddy / OpenCode 宿主插件与共享 Skill
 ├── web/                   # React 19 + TypeScript + Vite 前端（多轨时间线、台词、声音、封面）
-├── .github/workflows/     # GitHub Actions 三端自动测试、多轨 E2E 验收与 Tauri 打包
+├── .github/workflows/     # 默认 Linux 自动测试、多轨验收与 Tauri 打包
 └── scripts/
     ├── verify_studio.py   # 零 FilmCraft 多轨工作室全链路验收（旋转/MKV规范化/故事板/ASR/9:16/V2/字幕/FCPXML）
     ├── verify_pi.py       # 嵌入式 Pi RPC + bash + import_media + 自动核验图 + SSE + abort 验收
@@ -300,6 +320,7 @@ python3 scripts/verify_captions.py
 
 # 2. 模拟 Pi RPC；若有 Pi，再用实际 Pi 和本机模拟模型测试操作确认
 python3 scripts/verify_pi.py
+python3 scripts/verify_accounts.py  # Linux：账号与本机 Codex 模拟服务
 
 # 3. 可选 FilmCraft 后端回归验收（需安装 filmcraft-cli）
 python3 scripts/verify.py

@@ -24,6 +24,8 @@ use crate::{
     store::Workspace,
 };
 
+pub(crate) mod auth;
+
 const EXTENSION_SRC: &str = include_str!("../extensions/cutline.ts");
 const APPROVAL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const PROMPT_SRC: &str = concat!(
@@ -43,6 +45,7 @@ pub struct PiModelInfo {
 
 #[derive(Clone, Debug, Serialize)]
 pub struct PiStatus {
+    pub openai_auth: Option<&'static str>,
     pub model: String,
     pub provider: Option<String>,
     pub thinking_level: Option<String>,
@@ -58,6 +61,8 @@ pub struct PiModelsSnapshot {
     pub thinking_level: Option<String>,
     pub thinking_levels: Vec<String>,
     pub models: Vec<PiModelInfo>,
+    pub accounts: auth::Options,
+    pub openai_auth: Option<&'static str>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -66,6 +71,7 @@ struct PiConfig {
     model: Option<String>,
     thinking_level: Option<String>,
     available_models: Vec<PiModelInfo>,
+    openai_auth: Option<&'static str>,
     startup_provider: Option<String>,
     startup_model: Option<String>,
     startup_thinking: Option<String>,
@@ -80,6 +86,7 @@ impl PiConfig {
             .map(|p| format!("pi · {p}"))
             .unwrap_or_else(|| "pi".into());
         PiStatus {
+            openai_auth: self.openai_auth.filter(|_| self.provider.as_deref() == Some("openai")),
             ready: !model.is_empty(),
             model,
             provider: self.provider.clone(),
@@ -171,6 +178,8 @@ pub struct PiRuntime {
     port: u16,
     config: RwLock<PiConfig>,
     sessions: Mutex<HashMap<Uuid, Arc<PiSession>>>,
+    account_access: RwLock<()>,
+    login: std::sync::Mutex<Option<(Uuid, CancellationToken)>>,
 }
 
 impl PiRuntime {
@@ -195,6 +204,8 @@ impl PiRuntime {
             port,
             config: RwLock::new(config),
             sessions: Mutex::new(HashMap::new()),
+            account_access: RwLock::new(()),
+            login: std::sync::Mutex::new(None),
         }))
     }
 
@@ -203,16 +214,6 @@ impl PiRuntime {
     }
 
     pub async fn list_models(&self) -> PiModelsSnapshot {
-        let needs_refresh = self.config.read().await.available_models.is_empty();
-        if needs_refresh && let Ok(probed) = probe_pi(&self.bin).await {
-            let mut cfg = self.config.write().await;
-            cfg.available_models = probed.available_models;
-            if cfg.model.is_none() {
-                cfg.provider = probed.provider;
-                cfg.model = probed.model;
-                cfg.thinking_level = probed.thinking_level;
-            }
-        }
         let cfg = self.config.read().await;
         PiModelsSnapshot {
             runtime: "pi",
@@ -221,6 +222,8 @@ impl PiRuntime {
             thinking_level: cfg.thinking_level.clone(),
             thinking_levels: cfg.current_thinking_levels(),
             models: cfg.available_models.clone(),
+            accounts: auth::Options::new(true),
+            openai_auth: cfg.openai_auth,
         }
     }
 
@@ -230,8 +233,9 @@ impl PiRuntime {
         model: &str,
         thinking_level: Option<&str>,
     ) -> anyhow::Result<()> {
+        let _access = self.account_access.try_read().context("正在更新登录信息，请稍后重试")?;
         let model = model.trim();
-        anyhow::ensure!((1..=128).contains(&model.len()), "请选择有效的模型");
+        anyhow::ensure!((1..=128).contains(&model.len()) && model != "unknown" && !model.starts_with('-'), "请选择有效的模型");
         let mut cfg = self.config.write().await;
         let resolved_provider = provider
             .map(str::trim)
@@ -244,6 +248,9 @@ impl PiRuntime {
                     .map(|m| m.provider.clone())
             })
             .or_else(|| cfg.provider.clone());
+        if let Some(value) = &resolved_provider {
+            anyhow::ensure!(!value.starts_with('-') && value.len() <= 128, "无效的模型提供商");
+        }
         if let Some(level) = thinking_level.map(str::trim).filter(|s| !s.is_empty()) {
             anyhow::ensure!(
                 matches!(level, "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max"),
@@ -296,9 +303,21 @@ impl PiRuntime {
         turn: Turn,
         cancel: CancellationToken,
     ) {
+        let Ok(_access) = self.account_access.try_read() else {
+            workspace.finish(turn.id, Status::Failed, Some("正在更新登录信息，请稍后再发送。".into())).await;
+            return;
+        };
         let project = workspace.snapshot().await;
         let project_id = project.id;
         let cfg = self.config.read().await.clone();
+        if cfg.provider.as_deref() == Some("openai")
+            && cfg.openai_auth.is_some()
+            && auth::openai_method(&self.bin).await != cfg.openai_auth
+        {
+            self.drop_session(project_id).await;
+            workspace.finish(turn.id, Status::Failed, Some("OpenAI 登录方式已变化，请刷新连接并重新选择模型。".into())).await;
+            return;
+        }
 
         let session = match self.session_for(&workspace, project_id).await {
             Ok(session) => session,
@@ -462,12 +481,22 @@ async fn probe_pi(bin: &Path) -> anyhow::Result<PiConfig> {
                 _ => {}
             }
         }
+        anyhow::ensure!(got_state && got_models, "Pi 没有返回完整的模型目录");
         Ok::<_, anyhow::Error>(())
     })
     .await;
     let _ = child.kill().await;
     let _ = child.wait().await;
     read_result.context("探测 Pi 状态超时")??;
+    // Pi 1.12 returns a placeholder model with no usable credentials.
+    if cfg.model.as_deref() == Some("unknown") {
+        cfg.model = None;
+        cfg.provider = None;
+        cfg.thinking_level = None;
+    }
+    if cfg.available_models.iter().any(|item| item.provider == "openai") {
+        cfg.openai_auth = auth::openai_method(bin).await;
+    }
     Ok(cfg)
 }
 

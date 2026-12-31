@@ -1,6 +1,6 @@
 # Cutline · Codex 本机插件
 
-本目录提供可本地发现的 Codex marketplace 与插件骨架，复用仓库同一个 `cutline` 可执行文件的 `cutline mcp serve`，并通过共享 Skill 指导 Codex 完成剪辑、预览与导出。
+本目录提供可本地发现的 Codex marketplace 和插件，复用仓库同一个 `cutline` 可执行文件的 `cutline mcp serve`，并通过共享 Skill 指导 Codex 完成剪辑、预览与导出。[ChatGPT 桌面版的安装、示例和实测范围](../chatgpt/)。
 
 ## 结构
 

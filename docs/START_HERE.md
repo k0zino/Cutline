@@ -1,6 +1,6 @@
 # Cutline · 新对话从这里开始
 
-**当前主线**　[Vibe Cut · 边看边聊](VIBE_CUT.md) 第一阶段已可在 Linux 本机试用。先读[当前交接](PROGRESS.md#当前交接)和[验证说明](VERIFY.md)，接下来用真实素材、模型和 Mac 验收。历史资料：[上一轮 Alpha 台账](evidence/alpha/STATUS.md) · [路线图 v1.1](ROADMAP.md)。下方 T01-A 是早期任务示例。
+**当前主线**　[Vibe Cut · 边看边聊](VIBE_CUT.md) 进入功能扩展阶段，只构建 Linux。先读[当前交接](PROGRESS.md#当前交接)和[验证说明](VERIFY.md)，接下来用授权的真实素材验证软件内登录、对话剪辑和外部插件。Mac 和 Windows 真机验证留到发布前。历史资料：[上一轮 Alpha 台账](evidence/alpha/STATUS.md) · [路线图 v1.1](ROADMAP.md)。下方 T01-A 是早期任务示例。
 
 ## 可直接复制的指令
 
