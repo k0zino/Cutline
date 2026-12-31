@@ -11,11 +11,13 @@
 use std::{
     collections::BTreeMap,
     fs,
-    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
 };
+
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 
 use cutline::{
     agent::Provider,
@@ -2035,15 +2037,34 @@ async fn trial_record_write_failure_is_recoverable_by_ledger_after_permission_re
     let request = trial_request(&fx, &seam_id, "trial-record-recover-1", None);
     let trials_dir = fx.workspace.dir.join("review").join("trials");
     fs::create_dir_all(&trials_dir).unwrap();
-    fs::set_permissions(&trials_dir, fs::Permissions::from_mode(0o555)).unwrap();
-    let first = run_safe_correction_trial(&fx.workspace, request.clone()).await;
-    fs::set_permissions(&trials_dir, fs::Permissions::from_mode(0o755)).unwrap();
-    let error = first.expect_err("read-only trials dir must fail record write");
-    assert_eq!(error.code, ReviewErrorCode::Storage);
-    assert!(error.retryable);
-    assert_eq!(error.context["committed"], true);
-    assert_eq!(error.context["retryable"], true);
-    let child = Uuid::parse_str(error.context["child_revision_id"].as_str().unwrap()).unwrap();
+    #[cfg(unix)]
+    let child = {
+        let original = fs::metadata(&trials_dir).unwrap().permissions();
+        fs::set_permissions(&trials_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let first = run_safe_correction_trial(&fx.workspace, request.clone()).await;
+        fs::set_permissions(&trials_dir, original).unwrap();
+        let error = first.expect_err("read-only trials dir must fail record write");
+        assert_eq!(error.code, ReviewErrorCode::Storage);
+        assert!(error.retryable);
+        assert_eq!(error.context["committed"], true);
+        assert_eq!(error.context["retryable"], true);
+        Uuid::parse_str(error.context["child_revision_id"].as_str().unwrap()).unwrap()
+    };
+    #[cfg(not(unix))]
+    let child = {
+        // Windows ignores the read-only attribute on directories. Recreate
+        // the same committed revision with a missing trial record.
+        let first = run_safe_correction_trial(&fx.workspace, request.clone()).await.unwrap();
+        assert!(first.committed);
+        let records: Vec<_> = fs::read_dir(&trials_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "json"))
+            .collect();
+        assert_eq!(records.len(), 1);
+        fs::remove_file(&records[0]).unwrap();
+        first.child_revision_id.unwrap()
+    };
     let project = fx.workspace.snapshot().await;
     assert_eq!(project.revisions.len(), 3);
     assert_eq!(project.current, Some(child));
@@ -3280,42 +3301,45 @@ async fn audition_key_permissions_integrity_size_and_symlink_fail_closed() {
         .expect("baseline audition");
     let key_path = fx.workspace.dir.join("review").join("audition-integrity.key");
     let key_metadata = fs::symlink_metadata(&key_path).expect("key metadata");
+    #[cfg(unix)]
     assert_eq!(key_metadata.permissions().mode() & 0o777, 0o600);
     assert_eq!(key_metadata.len(), 64);
     let entry_dir = cache_root(&fx.workspace).join(&baseline.manifest.cache_key);
     let integrity_path = entry_dir.join("integrity.json");
     let baseline_integrity = fs::read(&integrity_path).unwrap();
 
-    // Existing key with overly broad permissions is rejected fail-closed and
-    // does not silently trust or rewrite cache.
-    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).unwrap();
-    let error = ensure_seam_audition(&fx.engines, &fx.workspace, v2, &seam_id, None)
-        .await
-        .expect_err("0644 key must fail closed");
-    assert_eq!(error.code, ReviewErrorCode::Storage);
-    assert_eq!(error.context["reason"], "audition_integrity_key_corrupt");
-    assert_eq!(fs::read(&integrity_path).unwrap(), baseline_integrity);
-    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
-    let recovered = ensure_seam_audition(&fx.engines, &fx.workspace, v2, &seam_id, None)
-        .await
-        .expect("restored key hits");
-    assert!(recovered.cache.hit);
+    #[cfg(unix)]
+    {
+        // Reject broad permissions without rewriting the cache.
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let error = ensure_seam_audition(&fx.engines, &fx.workspace, v2, &seam_id, None)
+            .await
+            .expect_err("0644 key must fail closed");
+        assert_eq!(error.code, ReviewErrorCode::Storage);
+        assert_eq!(error.context["reason"], "audition_integrity_key_corrupt");
+        assert_eq!(fs::read(&integrity_path).unwrap(), baseline_integrity);
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let recovered = ensure_seam_audition(&fx.engines, &fx.workspace, v2, &seam_id, None)
+            .await
+            .expect("restored key hits");
+        assert!(recovered.cache.hit);
 
-    // Symlink key is rejected and victim is untouched.
-    let victim = tempfile::NamedTempFile::new().unwrap();
-    fs::write(victim.path(), b"a".repeat(64)).unwrap();
-    let real_key = fs::read(&key_path).unwrap();
-    fs::remove_file(&key_path).unwrap();
-    std::os::unix::fs::symlink(victim.path(), &key_path).unwrap();
-    let symlink_error = ensure_seam_audition(&fx.engines, &fx.workspace, v2, &seam_id, None)
-        .await
-        .expect_err("symlink key must fail closed");
-    assert_eq!(symlink_error.code, ReviewErrorCode::Storage);
-    assert_eq!(fs::read(victim.path()).unwrap(), b"a".repeat(64));
-    assert!(fs::symlink_metadata(&key_path).unwrap().file_type().is_symlink());
-    fs::remove_file(&key_path).unwrap();
-    fs::write(&key_path, &real_key).unwrap();
-    fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+        // Symlink key is rejected and victim is untouched.
+        let victim = tempfile::NamedTempFile::new().unwrap();
+        fs::write(victim.path(), b"a".repeat(64)).unwrap();
+        let real_key = fs::read(&key_path).unwrap();
+        fs::remove_file(&key_path).unwrap();
+        std::os::unix::fs::symlink(victim.path(), &key_path).unwrap();
+        let symlink_error = ensure_seam_audition(&fx.engines, &fx.workspace, v2, &seam_id, None)
+            .await
+            .expect_err("symlink key must fail closed");
+        assert_eq!(symlink_error.code, ReviewErrorCode::Storage);
+        assert_eq!(fs::read(victim.path()).unwrap(), b"a".repeat(64));
+        assert!(fs::symlink_metadata(&key_path).unwrap().file_type().is_symlink());
+        fs::remove_file(&key_path).unwrap();
+        fs::write(&key_path, &real_key).unwrap();
+        fs::set_permissions(&key_path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
 
     // Oversized integrity.json is rejected by explicit size bound and rebuilt.
     let mut oversized = baseline_integrity.clone();
@@ -3491,6 +3515,7 @@ async fn prior_review_after_manual_caption_edit_invalidates_old_feedback_and_kee
     assert_eq!(v2_report.content_fingerprint, fp_v2);
 }
 
+#[cfg(unix)]
 #[tokio::test]
 async fn trial_sidecar_process_lock_is_private_and_rejects_tampered_permissions() {
     let fx = Fx::new("C05 试验跨进程锁", &[(80, 100)]).await;
@@ -3571,6 +3596,7 @@ async fn trial_lock_wait_reloads_snapshot_and_rejects_stale_revision_change() {
     fs::create_dir_all(&review_dir).unwrap();
     let lock_path = review_dir.join(".trial-operation.lock");
     fs::write(&lock_path, b"").unwrap();
+    #[cfg(unix)]
     fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600)).unwrap();
     let external_lock = fs::OpenOptions::new()
         .read(true)

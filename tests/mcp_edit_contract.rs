@@ -2411,7 +2411,7 @@ fn r03_non_playable_state_with_regular_preview_file_is_rejected_and_recovers_via
         assert!(branch.media.join(&export_rel).is_file());
         assert_clean(client.finish());
         // Restore the original regular preview file for the next state case.
-        remove_path_entry(&preview_path);
+        fs::remove_file(&preview_path).expect("remove recovered preview");
         fs::write(&preview_path, &original_preview_bytes).unwrap();
     }
 
