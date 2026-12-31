@@ -228,10 +228,12 @@ npx --yes @tauri-apps/cli@^2 build
 > [!TIP]
 > Linux 构建 Tauri 需先安装 `libwebkit2gtk-4.1-dev`、`libappindicator3-dev`、`librsvg2-dev`、`patchelf`、`libssl-dev`、`libxdo-dev`；也可直接从 [GitHub Actions](https://github.com/k0zino/Cutline/actions/workflows/ci.yml) 下载三端构建产物。
 
-Linux 桌面播放器通过 WebKitGTK 使用 GStreamer。若能导入 MP4 却无法播放，检查以下插件，安装后重启 Cutline：
+Linux 桌面播放器通过 WebKitGTK 使用 GStreamer。**AppImage** 随包提供播放插件；**`.deb` 和开发版** 使用系统插件。自行构建 AppImage 时也要先装齐插件，打包程序会从构建机收集它们：
 
-- Debian / Ubuntu：`gstreamer1.0-plugins-good`、`gstreamer1.0-plugins-bad`、`gstreamer1.0-libav`
-- Arch Linux：`gst-plugins-good`、`gst-plugins-bad`、`gst-libav`
+- Debian / Ubuntu：`gstreamer1.0-plugins-base`、`gstreamer1.0-plugins-good`、`gstreamer1.0-plugins-bad`、`gstreamer1.0-libav`
+- Arch Linux：`gst-plugins-base`、`gst-plugins-good`、`gst-plugins-bad`、`gst-libav`
+
+若 `.deb` 或开发版能导入 MP4 却无法播放，安装上述插件后重启 Cutline。素材探测、转码和渲染仍需 `ffprobe`、`ffmpeg`。见[桌面复验](docs/VERIFY.md#vibe-cut-桌面复验)。
 
 ---
 

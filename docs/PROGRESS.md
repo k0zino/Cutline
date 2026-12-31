@@ -6,6 +6,8 @@
 
 **2026-12-31 · [Vibe Cut 第一阶段](VIBE_CUT.md)**　Linux 桌面已能在同一窗口看素材、聊多个选区、回看建议和手剪建版。新版[首页](images/new-project.png)和[工作台](images/vibe-cut-dark.png)使用蓝紫和薄荷青两组强调色。下一步按[桌面复验](VERIFY.md#vibe-cut-桌面复验)试一段真实中文口播与一段录屏，再决定第二阶段的优先级。真实模型遵从性、Mac 图形界面、FCP 和 CuteCube 联调尚待验证。
 
+**跨平台复验**　[311a7cf 的构建记录](https://github.com/k0zino/Cutline/actions/runs/52884642200)中，macOS、Linux 各 905 项核心测试通过、11 项忽略。Windows 的测试编译错误被同一步最后的成功构建掩盖，后续 CI 已把检查、测试、发布构建拆开，核对结果时看各平台的 `Test Rust core`。旧 Linux AppImage 缺少可用的播放插件；启用 `bundleMediaFramework` 后，本机用包内 GStreamer 插件在 WebKit 中播放合成样片，核对 MP4、中文字幕和 FCPXML 下载。Windows 和 macOS 的窗口交互仍需实机复验。
+
 ### 历史任务交接
 
 - **本轮收尾状态**　全量 `cargo test --locked` **459 passed / 0 failed / 10 ignored**（使用隔离 `CARGO_TARGET_DIR`，因外置卷 `/Volumes/SANDISK ELE` 已被既有 `target/` 占满）。本波已完成并复核的核心增量：T29 应用层/Store 持久提交 + 本机 HTTP API、T13-B 三策略纯规划、T26-B 进程崩溃/素材/导出恢复测试、T30-B 离线局部变化索引核心、T20-B 交付发布/故障注入、T14-A 风险报告、T12-A 重叠窗口索引、T10-A 预览状态/变更摘要、T11-A 标注契约、T07-B Unix/Windows 静态、T09-B 只读 MCP+插件脚手架。下一步候选：T29 Pi/MCP 接入与真实索引、T30 工具接入（inspect_project/view_frames/cover_speech）与真实录屏 20 条评测、T10-B 接缝台、T14-B/T12-B/T13 真实执行与音频评测、T09-B 写/媒体工具迁移与真实 Codex 任务；真机缺口：T04-B/T16 FCP 13.0.1、T02/T03/T18/T19 原生工程、T07 Windows、T20 三目标重开。T01/T06/T08/T15 已验收；各卡片其余状态见下表。

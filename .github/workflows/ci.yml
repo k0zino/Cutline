@@ -114,7 +114,13 @@ jobs:
             librsvg2-dev \
             patchelf \
             libssl-dev \
-            libxdo-dev
+            libxdo-dev \
+            gstreamer1.0-plugins-base \
+            gstreamer1.0-plugins-good \
+            gstreamer1.0-plugins-bad \
+            gstreamer1.0-libav \
+            gstreamer1.0-tools \
+            ffmpeg
 
       - uses: actions/setup-node@v4
         with:
@@ -139,6 +145,21 @@ jobs:
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
         run: npx --yes @tauri-apps/cli@^2 build --bundles ${{ matrix.bundles }}
+
+      - name: Check MP4 playback with the packaged AppImage plugins
+        if: runner.os == 'Linux'
+        timeout-minutes: 2
+        run: |
+          image=("$PWD"/src-tauri/target/release/bundle/appimage/*.AppImage)
+          cd "$(mktemp -d)"
+          "${image[0]}" --appimage-extract > /dev/null
+          ffmpeg -v error -f lavfi -i color=size=320x180:rate=25 -t 1 -c:v libx264 preview.mp4
+          export APPDIR="$PWD/squashfs-root"
+          source "$APPDIR/apprun-hooks/linuxdeploy-plugin-gstreamer.sh"
+          test -x "$GST_PLUGIN_SCANNER_1_0"
+          export GST_REGISTRY="$PWD/registry.bin"
+          export LD_LIBRARY_PATH="$APPDIR/usr/lib"
+          gst-launch-1.0 -q playbin uri="file://$PWD/preview.mp4" video-sink=fakesink audio-sink=fakesink
 
       - name: Upload desktop installers
         uses: actions/upload-artifact@v4

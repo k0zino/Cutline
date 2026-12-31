@@ -25,6 +25,9 @@
     ],
     "category": "Video",
     "linux": {
+      "appimage": {
+        "bundleMediaFramework": true
+      },
       "deb": {
         "recommends": [
           "ffmpeg",
