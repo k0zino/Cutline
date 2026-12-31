@@ -61,19 +61,17 @@ jobs:
           encoders=$(ffmpeg -hide_banner -encoders)
           grep libx264 <<<"$encoders" >/dev/null
 
-      # Only two runtime POSIX-wrapper tests are #[cfg(unix)] and therefore not
-      # compiled on Windows:
-      # host_integrations::installed_wrapper_defaults_to_shared_user_data_dir_without_cutline_data
-      # and mcp_stdio::codex_wrapper_starts_stdio_mcp_server_with_cutline_bin.
-      # The other host_integrations tests (3 on Windows) and mcp_stdio tests
-      # (21 on Windows) still compile and run; the POSIX shell wrapper itself is
-      # not executable from native Windows.
-      - name: Check and test Rust core
+      # Keep native commands in separate steps: PowerShell otherwise reports
+      # only the last exit code, hiding failed tests behind a successful build.
+      - name: Check Rust core
+        run: cargo check --locked
+
+      - name: Test Rust core
         timeout-minutes: 30
-        run: |
-          cargo check --locked
-          cargo test --locked --no-fail-fast
-          cargo build --release --locked
+        run: cargo test --locked --no-fail-fast
+
+      - name: Build Rust core
+        run: cargo build --release --locked
 
       - name: Run native multi-track & Pi RPC E2E verification
         if: runner.os == 'Linux'

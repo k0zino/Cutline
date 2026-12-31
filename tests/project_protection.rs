@@ -3658,7 +3658,8 @@ async fn backup_corrupt_concurrent_edit_repair_and_readonly_rebuild_fail_closed(
         .expect_err("lock remains active after concurrent repair");
         assert_eq!(error.details["protection_code"], json!("locked_region"));
     }
-    // New probe: backup rebuild/write failure on a read-only project data dir.
+    // Prevent atomic replacement while letting readers inspect both files.
+    #[cfg(any(unix, windows))]
     {
         let fx = locked_fx("备份重建只读目录").await;
         fs::write(fx.protection_backup_path(), b"broken-readonly-backup")
@@ -3666,8 +3667,24 @@ async fn backup_corrupt_concurrent_edit_repair_and_readonly_rebuild_fail_closed(
         let main_before = fs::read(fx.protection_path()).expect("main before");
         let backup_before = fs::read(fx.protection_backup_path()).expect("backup before");
         let project_before = fx.project_bytes().await;
-        fs::set_permissions(&fx.workspace.dir, fs::Permissions::from_mode(0o500))
-            .expect("chmod project dir readonly");
+        #[cfg(unix)]
+        let original_permissions = {
+            let permissions = fs::metadata(&fx.workspace.dir).unwrap().permissions();
+            fs::set_permissions(&fx.workspace.dir, fs::Permissions::from_mode(0o500))
+                .expect("chmod project dir readonly");
+            permissions
+        };
+        #[cfg(windows)]
+        let held_backup = {
+            use std::os::windows::fs::OpenOptionsExt;
+            // A Windows directory's read-only attribute doesn't block writes.
+            // Keep the backup open without FILE_SHARE_DELETE instead.
+            fs::OpenOptions::new()
+                .read(true)
+                .share_mode(1) // FILE_SHARE_READ
+                .open(fx.protection_backup_path())
+                .expect("hold backup against replacement")
+        };
         let lock_result = protection::lock_protection(
             &fx.workspace,
             lock_request(
@@ -3689,11 +3706,14 @@ async fn backup_corrupt_concurrent_edit_repair_and_readonly_rebuild_fail_closed(
             ),
         )
         .await;
-        fs::set_permissions(&fx.workspace.dir, fs::Permissions::from_mode(0o755))
+        #[cfg(unix)]
+        fs::set_permissions(&fx.workspace.dir, original_permissions)
             .expect("restore project dir perms");
-        let lock_error = lock_result.expect_err("readonly dir blocks sidecar lock write");
+        #[cfg(windows)]
+        drop(held_backup);
+        let lock_error = lock_result.expect_err("blocked protection write prevents lock changes");
         assert_eq!(lock_error.code, ProtectionErrorCode::Storage, "{lock_error:?}");
-        let repair_error = repair_result.expect_err("readonly dir blocks backup rebuild");
+        let repair_error = repair_result.expect_err("blocked protection write prevents backup rebuild");
         assert!(
             matches!(
                 repair_error.code,
@@ -3702,7 +3722,7 @@ async fn backup_corrupt_concurrent_edit_repair_and_readonly_rebuild_fail_closed(
             "{repair_error:?}"
         );
         assert!(repair_error.context["repairable"] == json!(false) || repair_error.retryable);
-        assert!(edit_result.is_err(), "readonly dir blocks edit sidecar write");
+        assert!(edit_result.is_err(), "blocked protection write prevents edits");
         assert_eq!(fx.version_count().await, 1);
         assert_eq!(fx.project_bytes().await, project_before);
         assert_eq!(fs::read(fx.protection_path()).expect("main"), main_before);
