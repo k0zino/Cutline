@@ -27,7 +27,7 @@
   min-width: 16px;
   height: 16px;
   padding-inline: 4px;
-  border-radius: 999px;
+  border-radius: 4px;
   background: var(--mint-soft);
   color: var(--mint);
   font-size: 10px;
@@ -46,27 +46,23 @@
 .reply .shot-link {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 4px;
   max-width: 100%;
   min-width: 0;
   min-height: 24px;
   margin: 0 1px;
-  padding: 1px 9px 1px 7px;
-  border: 1px solid transparent;
-  border-radius: 12px;
-  background: var(--mint-soft);
+  padding: 1px 4px;
+  border-radius: 4px;
   color: var(--mint);
   font: inherit;
-  font-size: .88em;
   font-weight: 500;
-  line-height: 1.5;
+  line-height: 1.4;
   text-align: left;
   vertical-align: middle;
   cursor: pointer;
 }
 .reply .shot-link:hover {
-  border-color: var(--mint);
-  background: color-mix(in srgb, var(--mint-soft) 92%, var(--mint));
+  background: var(--mint-soft);
 }
 .reply .shot-link:focus-visible {
   outline: 2px solid var(--focus);
@@ -80,9 +76,7 @@
 }
 .shot-link-time {
   flex: none;
-  font-size: 12px;
-  font-weight: 450;
-  font-variant-numeric: tabular-nums;
+  font: 12px var(--mono);
   white-space: nowrap;
 }
 .reply .reply-link-text { color: inherit; }

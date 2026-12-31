@@ -1,5 +1,10 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32">
-  <path fill="#6549f8" d="M16.8 1h4.45l-5.2 9.05A6 6 0 0 0 16.8 22v6C9 28 1.8 24.28 1.8 16a15 15 0 0 1 15-15Z"/>
-  <path fill="#9783ff" d="M1.8 16c1.15 4.4 5.65 6 11.4 6h12.3a4.5 4.5 0 0 1 0 9h-8.7a15 15 0 0 1-15-15Z"/>
-  <path fill="#13c8a8" d="M23.55 1h1.95a4.5 4.5 0 0 1 0 9h-7.15Z"/>
+  <rect width="32" height="32" rx="8" fill="#f7f6ff"/>
+  <g transform="rotate(-9 4.5 11.75)">
+    <path fill="#ff7534" d="M4.5 11.75V9a2.75 2.75 0 0 1 2.75-2.75h6l-3.25 5.5Z"/>
+    <path fill="#ff5729" d="M12.75 11.75 16 6.25h8.75A2.75 2.75 0 0 1 27.5 9v2.75Z"/>
+  </g>
+  <path fill="#292932" d="M5.1 13.5h21.8q.6 0 .6 .6v8.4A5.5 5.5 0 0 1 22 28H10a5.5 5.5 0 0 1-5.5-5.5v-8.4q0-.6 .6-.6Z"/>
+  <rect x="10.2" y="17" width="3.6" height="7" rx="1.8" fill="#fff"/>
+  <rect x="18.2" y="17" width="3.6" height="7" rx="1.8" fill="#fff"/>
 </svg>

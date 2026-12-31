@@ -40,12 +40,19 @@ function projectInfo(entry: Entry) {
   ].filter(Boolean).join(" · ");
 }
 
+function ProjectCover({ entry }: { entry: Entry }) {
+  const src = entry.cover_id ? coverPath(entry.id, entry.cover_id)
+    : entry.cover_asset ? `${assetPath(entry.id, entry.cover_asset)}/poster` : null;
+  const [failed, setFailed] = useState<string>();
+  return src && src !== failed
+    ? <img src={src} loading="lazy" decoding="async" fetchPriority="low" alt="" onError={() => setFailed(src)} />
+    : <span className="empty-cover"><Icon name="file" size={17} /></span>;
+}
+
 function ProjectSummary({ entry }: { entry: Entry }) {
   const info = projectInfo(entry);
   return <>
-    {entry.cover_id || entry.cover_asset
-      ? <img src={entry.cover_id ? coverPath(entry.id, entry.cover_id) : `${assetPath(entry.id, entry.cover_asset!)}/poster`} loading="lazy" alt="" />
-      : <span className="empty-cover"><Icon name="file" size={18} /></span>}
+    <ProjectCover entry={entry} />
     <span className="project-copy">
       <strong>{entry.name}</strong>
       <small title={info}>{info}</small>
@@ -78,7 +85,7 @@ export function Navigation({ entries, current, drawer, busy, disabled, theme, on
       <div className="nav-head">
         <Menu.Root modal={false}>
           <Menu.Trigger className="brand" aria-label="Cutline">
-            <Mark size={26} /><span>Cutline</span><Icon name="down" size={12} />
+            <Mark size={28} /><span>Cutline</span><Icon name="down" size={12} />
           </Menu.Trigger>
           <Menu.Portal container={container}>
             <Menu.Content className="menu" align="start" sideOffset={6}>
@@ -105,7 +112,7 @@ export function Navigation({ entries, current, drawer, busy, disabled, theme, on
         <ProjectToggle expanded onToggle={onToggle} />
       </div>
       <button className="nav-action new-project" type="button" disabled={disabled} onClick={() => onOpen()}>
-        <Icon name="plus" size={19} weight="bold" />新建剪辑
+        <Icon name="new" size={18} />新建剪辑
       </button>
       <button className="nav-action" type="button" aria-label="搜索项目" aria-keyshortcuts="Control+k Meta+k"
         aria-haspopup="dialog" disabled={disabled} onClick={onSearch}>
@@ -116,6 +123,7 @@ export function Navigation({ entries, current, drawer, busy, disabled, theme, on
         {entries.map((entry) => <li key={entry.id}>
           <button className="project-row" type="button" aria-current={entry.id === current ? "page" : undefined}
             aria-label={entry.name} title={`${entry.name} · ${projectInfo(entry)}`} disabled={disabled} onClick={() => onOpen(entry.id)}>
+            <ProjectCover entry={entry} />
             <span className="project-copy"><strong>{entry.name}</strong></span>
             {entry.id === current && busy ? <span className="status-dot working" />
               : entry.version_count > 0 && <small className="nav-version">{entry.version_count} 版</small>}

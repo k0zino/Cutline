@@ -1,7 +1,7 @@
 .preview {
-  --pad: clamp(14px, 2.4cqw, 24px);
-  --playhead: light-dark(#6342f1, #b7a6ff);
-  --selection: light-dark(#008877, #5af0ce);
+  --pad: clamp(14px, 2cqw, 22px);
+  --playhead: light-dark(#ec4c22, #ff7542);
+  --selection: light-dark(#008877, #57debe);
   container: dock / inline-size;
   background: var(--canvas);
   border-left: 1px solid var(--line);
@@ -13,18 +13,20 @@
   align-items: center;
   justify-content: space-between;
   padding: 0 var(--pad);
-  height: 50px;
+  height: 44px;
   flex: none;
   background: var(--canvas);
   border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
 }
 .dock-tabs, .dock-actions { display: flex; align-items: center; gap: 10px; }
-.dock-tabs { min-width: 0; height: 100%; gap: 6px; overflow-x: auto; scrollbar-width: none; }
+.dock-tabs { min-width: 0; height: 100%; gap: 4px; overflow-x: auto; scrollbar-width: none; }
 .dock-tabs::-webkit-scrollbar { display: none; }
-.dock-tabs button { flex: none; padding: 0 clamp(7px, 1.4cqw, 12px); color: var(--muted); min-height: 32px; font-size: var(--body); border-radius: 20px; }
+.dock-tabs button { flex: none; position: relative; padding: 0 clamp(7px, 1.3cqw, 12px); height: 100%; color: var(--muted); font-size: var(--label); border-radius: 0; }
 .dock-actions { flex: none; }
-.dock-tabs button:hover { color: var(--text); }
-.dock-tabs button[data-state="active"] { color: var(--on-accent-soft); background: var(--accent-soft); font-weight: 550; }
+.dock-tabs button:hover { color: var(--text); background: transparent; }
+.dock-tabs button[data-state="active"] { color: var(--text); font-weight: 550; }
+.dock-tabs button[data-state="active"]::after { content: ""; position: absolute; inset: auto 4px 0; height: 2px; background: currentColor; }
 .dock-tabs button:focus-visible { outline-offset: -2px; }
 .dock-actions .close-preview { display: none; }
 .dock-body { flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding: 0 var(--pad) 18px; }
@@ -45,7 +47,7 @@
 .revision-summary + .compare { margin-left: 0; }
 .monitor-bar .continue { background: var(--pressed); margin-left: auto; font-size: 12px; }
 .compare + .continue { margin-left: 0; }
-.monitor { position: relative; overflow: hidden; background: #090909; border-radius: 14px; }
+.monitor { position: relative; overflow: hidden; background: #090909; }
 .monitor video {
   display: block;
   width: 100%;
@@ -54,7 +56,7 @@
   cursor: pointer;
 }
 .player-shell:fullscreen { display: flex; flex-direction: column; background: #0c0c0c; color-scheme: dark; color: white; --muted: #aaa; --secondary: #ccc; --border: #ffffff30; }
-.player-shell:fullscreen .monitor { display: flex; flex: 1; min-height: 0; border-radius: 0; }
+.player-shell:fullscreen .monitor { display: flex; flex: 1; min-height: 0; }
 .player-shell:fullscreen video { height: 100%; max-height: none; aspect-ratio: auto; }
 .player-shell:fullscreen .transport { margin-inline: 15px; }
 .preview-error { position: absolute; bottom: 0; inset-inline: 0; padding: 9px 14px; background: #181818df; color: #efdbcf; font-size: 12px; }
@@ -74,7 +76,7 @@
 }
 .preview-state-card { display: flex; flex-direction: column; align-items: center; gap: 7px; max-width: 420px; min-width: 0; text-align: center; }
 .preview-state-heading { display: flex; align-items: center; gap: 6px; color: var(--muted); }
-.preview-state-label { padding: 2px 8px; border-radius: 999px; background: var(--subtle); color: var(--secondary); font-size: 11px; font-weight: 600; white-space: nowrap; }
+.preview-state-label { color: var(--secondary); font-size: 12px; font-weight: 500; white-space: nowrap; }
 .preview-state-label.tone-progress { color: var(--warn); }
 .preview-state-label.tone-success { color: var(--ready); }
 .preview-state-label.tone-error { color: var(--error); }
@@ -141,17 +143,17 @@
   grid-template-columns: 1fr auto 1fr;
   align-items: center;
   gap: 8px;
-  min-height: 56px;
+  min-height: 50px;
   padding: 4px 0;
   position: relative;
 }
-.transport-time { color: var(--text); font-size: var(--label); white-space: nowrap; font-weight: 550; }
+.transport-time { color: inherit; font: 13px var(--mono); white-space: nowrap; }
 .transport-total { color: var(--muted); font-weight: 400; }
 .transport-total::before { content: " / "; color: var(--faint); }
 .playback, .view-controls { display: flex; align-items: center; gap: 6px; }
 .view-controls { justify-self: end; gap: 4px; }
-.playback .transport-play { --control: 38px; color: var(--on-action); background: var(--action); }
-.playback .transport-play:hover { opacity: .88; }
+.playback .transport-play { --control: 36px; color: inherit; }
+.player-shell:fullscreen .icon-button { color: white; }
 .transport-play .icon-play { margin-left: 2px; }
 .scrub {
   appearance: none;
@@ -174,7 +176,7 @@
 
 /* Timeline and range editing */
 .dock-body { background: var(--canvas); }
-.timeline-body { padding-top: 10px; }
+.timeline-body { padding-top: 16px; }
 .library-header h2 { font-size: var(--body); font-weight: 600; }
 .timeline-tools { display: flex; align-items: center; flex: none; gap: 6px; }
 .canvas-select {
@@ -352,7 +354,7 @@
   align-items: center;
   gap: 7px;
 }
-.ruler-row .subtrack-label { font-size: 11px; font-family: var(--mono); color: var(--faint); align-self: end; padding-bottom: 5px; }
+.ruler-row .subtrack-label { font-size: 11px; font-family: var(--mono); align-self: end; padding-bottom: 5px; }
 .primary-label { color: var(--secondary); font-weight: 620; }
 .subtrack-label {
   font-size: 11px;
@@ -578,7 +580,6 @@
   .monitor-bar :is(.compare, summary) { padding-inline: 6px; }
 }
 @container dock (max-width: 615px) {
-  .dock-tabs button { font-size: var(--label); }
   .dock-tabs { gap: 3px; }
   .monitor-bar .media-spec { display: none; }
   .dock-actions .top-actions { gap: 4px; }
@@ -652,8 +653,7 @@
 @media (max-height: 870px) {
   .preview-state-panel { min-height: 148px; padding-block: 14px; }
   .monitor video { max-height: max(156px, 100dvh - 358px); }
-  .transport { min-height: 50px; }
-  .dock-switcher { height: 44px; }
+  .timeline-body { padding-top: 10px; }
   .ruler { height: 32px; }
   .thumbs { height: 48px; }
   .waveform { height: 23px; }

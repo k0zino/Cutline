@@ -20,11 +20,11 @@ def main():
     assert 'viewBox="0 0 32 32"' in mark
     paths = mark.split(">", 1)[1].rsplit("</svg>", 1)[0].strip("\n")
     svg = f"""<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
-  <rect x="8" y="9" width="112" height="112" rx="30" fill="#d6cff7"/>
-  <rect x="8.5" y="7.5" width="111" height="111" rx="29.5" fill="#f4f2ff" stroke="#e3defb"/>
-  <g transform="translate(26 23) scale(2.5)">
+  <rect x="8" y="9" width="112" height="112" rx="28" fill="#d8d7e7"/>
+  <g transform="translate(8 7) scale(3.5)">
 {indent(paths, '  ')}
   </g>
+  <rect x="8.5" y="7.5" width="111" height="111" rx="27.5" fill="none" stroke="#e1e0f3"/>
 </svg>
 """
     for path in ["desktop/linux/Cutline.svg", "integrations/workbuddy/connector/icon.svg"]:

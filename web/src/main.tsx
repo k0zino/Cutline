@@ -14,7 +14,7 @@ import { newDesign } from "./CoverEditor";
 import { DownloadNotice, ExportMenu } from "./ExportMenu";
 import { Conversation, selectionLabel, Starters, StartPanel } from "./Conversation";
 import { MAX_REFERENCES, referenceKey, referencePayload, restoreReferences, withSelection } from "./draftReferences";
-import { Icon, IconButton, Mark } from "./Icon";
+import { Icon, IconButton, modifier } from "./Icon";
 import { Navigation, ProjectSearch, ProjectToggle, type Theme, type Panel } from "./Navigation";
 import { folderBasename, sidebarLayout } from "./projectNavigation";
 import { Preview, type Cue, type PreviewTab, type Target } from "./Preview";
@@ -849,6 +849,7 @@ function App() {
   const manualFailure = lastTurn?.model === null && lastTurn.status === "failed" && lastTurn.id !== dismissed ? lastTurn.notice : null;
   const chooseFiles = () => filePicker.current?.click();
   const welcome = !project?.turns.length && (!project || !initialPreview(project));
+  const startPage = welcome && !previewOpen;
   const appClasses = ["app", sidebarOpen && !drawer && "with-navigation", previewOpen && project && "with-preview"].filter(Boolean).join(" ");
   const showProjects = (!sidebarOpen || drawer) && <ProjectToggle expanded={sidebarOpen} onToggle={toggleSidebar} />;
 
@@ -864,6 +865,10 @@ function App() {
     }
     if (searching || (drawerOpen && (key !== "b" || event.shiftKey))) return;
     switch (key) {
+      case "o":
+        if (event.shiftKey) return;
+        if (!event.repeat && canImport) chooseFiles();
+        break;
       case "b":
         if (!event.repeat) {
           if (event.shiftKey) togglePreview();
@@ -911,6 +916,16 @@ function App() {
     <IconButton icon="close" label="关闭扫描结果" onClick={() => setSyncNotice(null)} />
   </div>;
 
+  const projectTitle = <div className="head-title-group">
+    <h1><button type="button" aria-haspopup="dialog" aria-keyshortcuts="Control+k Meta+k"
+      title={project ? `${project.name} · 搜索并切换项目` : undefined}
+      disabled={!project || disabled} onClick={() => setSearching(true)}>
+      <span>{project?.name ?? (opening ? "正在打开…" : "剪辑项目")}</span><Icon name="down" size={14} />
+    </button></h1>
+    <IconButton className="rename-project" icon="edit" size={16} label="重命名项目"
+      disabled={!project || busy || disabled} onClick={() => setPanel("rename")} />
+  </div>;
+
   const editActions = <div className="top-actions">
     {project?.revisions.length ? <div className="version-actions">
       <IconButton label="撤销当前版本" icon="undo" shortcut="Ctrl Z" disabled={disabled || busy || !current}
@@ -949,14 +964,7 @@ function App() {
             {showProjects}
             <IconButton label="新建剪辑" icon="new" size={20} disabled={disabled} onClick={() => void changeProject()} />
           </div>}
-          <div className="head-title-group">
-            <h1><button type="button" aria-haspopup="dialog" aria-keyshortcuts="Control+k Meta+k"
-              title="搜索并切换项目" disabled={!project || disabled} onClick={() => setSearching(true)}>
-              <span>{project?.name ?? "Cutline"}</span><Icon name="down" size={13} />
-            </button></h1>
-            <IconButton className="rename-project" icon="edit" size={16} label="重命名项目"
-              disabled={!project || busy || disabled} onClick={() => setPanel("rename")} />
-          </div>
+          {!startPage && projectTitle}
           {!previewOpen && editActions}
           <IconButton label="切换预览侧栏" icon="panel" size={21} shortcut="Ctrl Shift B" aria-pressed={previewOpen}
             disabled={!project} onClick={togglePreview} />
@@ -976,10 +984,10 @@ function App() {
           {project?.turns.length ? <Conversation key={project.id} project={project}
             onAssets={openLibrary} onPlay={playVersion} onSelection={range => showReference(range, false)}
             onPreviewRange={range => showReference(range, true)} />
-            : welcome ? <h2 className="welcome-title"><Mark size={52} />Cutline</h2>
-            : project && <StartPanel project={project} onAssets={openLibrary}
+            : !welcome && project && <StartPanel project={project} onAssets={openLibrary}
               onPreviewRange={range => showReference(range, true)} onCompose={range => attachReference(range, false)} attached={attached} />}
           <div className="compose-area">
+            {startPage && <div className="welcome-title">{projectTitle}</div>}
             <form className="composer" onSubmit={(event) => void send(event)}>
               {!!references.length && project && <div className="draft-references" role="group" aria-label="本次引用">
                 {references.map((range, index) => {
@@ -1005,8 +1013,8 @@ function App() {
                 : historicalReference && <p className="reference-note" role="status">包含历史版本，可以讨论。要剪辑，请只引用当前版本或原始素材。</p>}
               <textarea ref={composer} aria-label="剪辑要求" value={draft} rows={2} maxLength={4000}
                 placeholder={references.length > 1 ? "比如：用第 1 段的声音，配第 2 段的画面…"
-                  : references.length ? "这段要怎么改？" : project?.turns.length ? "继续描述想做的调整…"
-                    : project?.assets.length ? "这段素材，你想怎么剪？" : "描述你的剪辑想法，或把素材拖到这里…"}
+                  : references.length ? "这段怎么改？" : project?.turns.length ? "继续调整…"
+                    : project?.assets.length ? "写下剪辑要求…" : "写下剪辑要求，或拖入素材…"}
                 onChange={(event) => setDraft(event.target.value)}
                 onKeyDown={(event) => {
                   if (event.key === "Escape" && !event.nativeEvent.isComposing) {
@@ -1020,8 +1028,10 @@ function App() {
                 }} />
               <div className="composer-actions">
                 <button type="button" className="composer-import" disabled={!canImport} onClick={chooseFiles}
-                  aria-label="从本机导入素材（可多选）" title="从本机导入素材（可多选）">
-                  <Icon name="plus" size={18} /><span>导入素材</span>
+                  aria-label="从本机导入素材（可多选）" aria-keyshortcuts="Control+o Meta+o"
+                  title={`从本机导入素材（可多选） · ${modifier} O`}>
+                  <Icon name="plus" size={17} /><span>导入素材</span>
+                  {startPage && <kbd>{modifier} O</kbd>}
                 </button>
                 <div className="composer-inputs">
                   {importing && <span role="status" className="model-name">正在读取素材…</span>}

@@ -240,6 +240,7 @@ function Shortcuts() {
     {row("清除选区", "Esc")}
     {row("撤销版本", `${mod} + Z`)}
     {row("重做版本", `${mod} + Shift + Z`)}
+    {row("导入素材", `${mod} + O`)}
     {row("搜索并切换项目", `${mod} + K`)}
     {row("展开 / 隐藏项目侧栏", `${mod} + B`)}
     {row("预览侧栏", `${mod} + Shift + B`)}
