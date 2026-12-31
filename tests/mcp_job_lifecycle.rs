@@ -48,6 +48,8 @@ const TEST_DEADLINE: Duration = Duration::from_secs(20);
 /// Serializes the appended B05 lifecycle tests (and real child spawns) inside
 /// this test binary to avoid cross-test subprocess-fork fd inheritance of
 /// another test's in-process Store `.lock` file (see `spawn_with_env`).
+/// Acquire this lock before starting a test's deadline: on a busy runner,
+/// waiting for other tests' FFmpeg processes can take longer than one test.
 static R05_SERIAL: StdMutex<()> = StdMutex::new(());
 thread_local! {
     static R05_HOLDS_SERIAL: Cell<bool> = const { Cell::new(false) };
@@ -1020,6 +1022,7 @@ impl Drop for ChildGuard {
 
 #[tokio::test]
 async fn real_stdio_eof_exits_cleanly_and_restart_does_not_expose_old_job_id() {
+    let _serial = r05_serial_guard();
     tokio::time::timeout(TEST_DEADLINE, async {
         let temp = tempfile::tempdir().expect("tempdir");
         let workspace = temp.path().join("工作区 EOF #1 100%");
@@ -1116,6 +1119,13 @@ async fn real_stdio_eof_exits_cleanly_and_restart_does_not_expose_old_job_id() {
 
 const R05_DEADLINE: Duration = Duration::from_secs(30);
 const R05_STAGE_DEADLINE: Duration = Duration::from_secs(10);
+
+async fn r05_serial_timeout(
+    test: impl Future<Output = ()>,
+) -> Result<(), tokio::time::error::Elapsed> {
+    let _serial = r05_serial_guard();
+    tokio::time::timeout(R05_DEADLINE, test).await
+}
 
 fn r05_folder_arg(workspace: &Path) -> String {
     workspace
@@ -1498,8 +1508,7 @@ fn r05_edit_remove_input(pid: &str, request_id: &str, with_trim: bool) -> Value 
 
 #[tokio::test(flavor = "current_thread")]
 async fn r05_queued_cancel_blocks_backend_and_leaves_zero_version_or_export() {
-    tokio::time::timeout(R05_DEADLINE, async {
-        let _serial = r05_serial_guard();
+    r05_serial_timeout(async {
         let temp = tempfile::tempdir().expect("tempdir");
         let workspace = temp.path().join("工作区 排队");
         let data = temp.path().join("data 排队");
@@ -1597,8 +1606,7 @@ async fn r05_queued_cancel_blocks_backend_and_leaves_zero_version_or_export() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r05_preparation_cancel_blocks_commit_kills_child_and_repeats_idempotently() {
-    tokio::time::timeout(R05_DEADLINE, async {
-        let _serial = r05_serial_guard();
+    r05_serial_timeout(async {
         let temp = tempfile::tempdir().expect("tempdir");
         let workspace = temp.path().join("工作区 准备取消");
         let data = temp.path().join("data 准备取消");
@@ -1699,8 +1707,7 @@ async fn r05_preparation_cancel_blocks_commit_kills_child_and_repeats_idempotent
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r05_protocol_cancel_notification_stops_inline_edit_without_commit_or_response() {
-    tokio::time::timeout(R05_DEADLINE, async {
-        let _serial = r05_serial_guard();
+    r05_serial_timeout(async {
         let temp = tempfile::tempdir().expect("tempdir");
         let workspace = temp.path().join("工作区 通知取消");
         let data = temp.path().join("data 通知取消");
@@ -1785,8 +1792,7 @@ async fn r05_protocol_cancel_notification_stops_inline_edit_without_commit_or_re
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r05_eof_during_preparation_leaves_v1_only_and_restart_session_is_isolated() {
-    tokio::time::timeout(R05_DEADLINE, async {
-        let _serial = r05_serial_guard();
+    r05_serial_timeout(async {
         let temp = tempfile::tempdir().expect("tempdir");
         let workspace = temp.path().join("工作区 EOF");
         let data = temp.path().join("data EOF");
@@ -1887,8 +1893,7 @@ async fn r05_eof_during_preparation_leaves_v1_only_and_restart_session_is_isolat
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r05_preview_cancel_after_commit_returns_credential_and_retry_same_uuid() {
-    tokio::time::timeout(R05_DEADLINE, async {
-        let _serial = r05_serial_guard();
+    r05_serial_timeout(async {
         let temp = tempfile::tempdir().expect("tempdir");
         let workspace = temp.path().join("工作区 预览取消");
         let data = temp.path().join("data 预览取消");
@@ -2073,8 +2078,7 @@ impl ToolHandler for ResponseGateHandler {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r05_cancel_while_commit_response_is_delayed_reports_pending_then_authoritative_commit() {
-    tokio::time::timeout(R05_DEADLINE, async {
-        let _serial = r05_serial_guard();
+    r05_serial_timeout(async {
         let temp = tempfile::tempdir().expect("tempdir");
         let workspace = temp.path().join("工作区 提交门");
         let data = temp.path().join("data 提交门");
@@ -2169,8 +2173,7 @@ async fn r05_cancel_while_commit_response_is_delayed_reports_pending_then_author
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r05_cancel_while_export_publish_response_is_delayed_returns_actual_artifact() {
-    tokio::time::timeout(R05_DEADLINE, async {
-        let _serial = r05_serial_guard();
+    r05_serial_timeout(async {
         let temp = tempfile::tempdir().expect("tempdir");
         let workspace = temp.path().join("工作区 发布门");
         let data = temp.path().join("data 发布门");
@@ -2306,8 +2309,7 @@ impl ToolHandler for PinGateHandler {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r05_queued_exports_pin_current_revision_uuid_before_execution() {
-    tokio::time::timeout(R05_DEADLINE, async {
-        let _serial = r05_serial_guard();
+    r05_serial_timeout(async {
         let temp = tempfile::tempdir().expect("tempdir");
         let workspace = temp.path().join("工作区 固定导出");
         let data = temp.path().join("data 固定导出");
@@ -2617,8 +2619,7 @@ impl ToolHandler for JobResultHandler {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r05_job_result_plain_image_oversize_and_commit_error_formats() {
-    tokio::time::timeout(R05_DEADLINE, async {
-        let _serial = r05_serial_guard();
+    r05_serial_timeout(async {
         let config = TransportConfig {
             max_input_line_bytes: 16 * 1024,
             max_output_bytes: 8192,
@@ -2762,8 +2763,7 @@ impl ToolHandler for MarkerSlowHandler {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r05_protocol_errors_do_not_echo_client_method_tool_action_or_duplicate_id_text() {
-    tokio::time::timeout(R05_DEADLINE, async {
-        let _serial = r05_serial_guard();
+    r05_serial_timeout(async {
         let (started_tx, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
         let (cancelled_tx, mut cancelled_rx) = tokio::sync::mpsc::unbounded_channel();
         let handler = Arc::new(MarkerSlowHandler { started: started_tx, cancelled: cancelled_tx });
@@ -2870,8 +2870,7 @@ async fn r05_protocol_errors_do_not_echo_client_method_tool_action_or_duplicate_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r05_cancel_already_requested_for_committed_replay_returns_commit_credential() {
-    tokio::time::timeout(R05_DEADLINE, async {
-        let _serial = r05_serial_guard();
+    r05_serial_timeout(async {
         let temp = tempfile::tempdir().expect("tempdir");
         let workspace = temp.path().join("工作区 已提交取消");
         let data = temp.path().join("data 已提交取消");
@@ -2953,8 +2952,7 @@ async fn r05_cancel_already_requested_for_committed_replay_returns_commit_creden
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r05_import_preparation_cancel_kills_child_and_leaves_no_asset_or_temp() {
-    tokio::time::timeout(R05_DEADLINE, async {
-        let _serial = r05_serial_guard();
+    r05_serial_timeout(async {
         let temp = tempfile::tempdir().expect("tempdir");
         let workspace = temp.path().join("工作区 导入取消");
         let data = temp.path().join("data 导入取消");
@@ -3049,8 +3047,7 @@ async fn r05_import_preparation_cancel_kills_child_and_leaves_no_asset_or_temp()
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r05_transcribe_cancel_kills_extraction_child_and_leaves_no_cache() {
-    tokio::time::timeout(R05_DEADLINE, async {
-        let _serial = r05_serial_guard();
+    r05_serial_timeout(async {
         let temp = tempfile::tempdir().expect("tempdir");
         let workspace = temp.path().join("工作区 转写取消");
         let data = temp.path().join("data 转写取消");
@@ -3312,8 +3309,7 @@ async fn r05_open_empty_project(workspace: &Path, data: &Path) -> String {
 /// or commit v2 (deterministic on a current-thread runtime with preloaded IO).
 #[tokio::test(flavor = "current_thread")]
 async fn r05_eof_before_preloaded_job_request_task_creates_no_job_or_version() {
-    tokio::time::timeout(R05_DEADLINE, async {
-        let _serial = r05_serial_guard();
+    r05_serial_timeout(async {
         let temp = tempfile::tempdir().expect("tempdir");
         let workspace = temp.path().join("工作区 EOF预载");
         let data = temp.path().join("data EOF预载");
@@ -3375,8 +3371,7 @@ async fn r05_eof_before_preloaded_job_request_task_creates_no_job_or_version() {
 /// request before it can create a job; only ping's response may be emitted.
 #[tokio::test(flavor = "current_thread")]
 async fn r05_protocol_notification_preloaded_before_job_request_task_creates_no_job() {
-    tokio::time::timeout(R05_DEADLINE, async {
-        let _serial = r05_serial_guard();
+    r05_serial_timeout(async {
         let temp = tempfile::tempdir().expect("tempdir");
         let workspace = temp.path().join("工作区 通知预载");
         let data = temp.path().join("data 通知预载");
@@ -3455,8 +3450,7 @@ async fn r05_protocol_notification_preloaded_before_job_request_task_creates_no_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r05_eof_during_prepare_job_gate_drops_preparation_without_job_or_write() {
-    tokio::time::timeout(R05_DEADLINE, async {
-        let _serial = r05_serial_guard();
+    r05_serial_timeout(async {
         let temp = tempfile::tempdir().expect("tempdir");
         let workspace = temp.path().join("工作区 EOF准备门");
         let data = temp.path().join("data EOF准备门");
@@ -3522,8 +3516,7 @@ async fn r05_eof_during_prepare_job_gate_drops_preparation_without_job_or_write(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r05_notification_during_prepare_job_gate_drops_preparation_without_job_or_write() {
-    tokio::time::timeout(R05_DEADLINE, async {
-        let _serial = r05_serial_guard();
+    r05_serial_timeout(async {
         let temp = tempfile::tempdir().expect("tempdir");
         let workspace = temp.path().join("工作区 通知准备门");
         let data = temp.path().join("data 通知准备门");
@@ -3599,8 +3592,7 @@ async fn r05_notification_during_prepare_job_gate_drops_preparation_without_job_
 /// the real import asset is already in manifest; both compact=true and false.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r05_compact_import_delayed_cancel_keeps_committed_asset_and_completed_terminal() {
-    tokio::time::timeout(R05_DEADLINE, async {
-        let _serial = r05_serial_guard();
+    r05_serial_timeout(async {
         for compact in [true, false] {
             let temp = tempfile::tempdir().expect("tempdir");
             let workspace = temp.path().join(format!("工作区 紧凑导入 {compact}"));
@@ -3704,8 +3696,7 @@ async fn r05_compact_import_delayed_cancel_keeps_committed_asset_and_completed_t
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r05_compact_false_edit_delayed_cancel_keeps_authoritative_commit() {
-    tokio::time::timeout(R05_DEADLINE, async {
-        let _serial = r05_serial_guard();
+    r05_serial_timeout(async {
         let temp = tempfile::tempdir().expect("tempdir");
         let workspace = temp.path().join("工作区 对象编辑门");
         let data = temp.path().join("data 对象编辑门");
@@ -3781,8 +3772,7 @@ async fn r05_compact_false_edit_delayed_cancel_keeps_authoritative_commit() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r05_queued_transcribe_pins_current_target_before_execution() {
-    tokio::time::timeout(R05_DEADLINE, async {
-        let _serial = r05_serial_guard();
+    r05_serial_timeout(async {
         let temp = tempfile::tempdir().expect("tempdir");
         let workspace = temp.path().join("工作区 转写固定");
         let data = temp.path().join("data 转写固定");
@@ -3861,8 +3851,7 @@ async fn r05_queued_transcribe_pins_current_target_before_execution() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r05_queued_transcribe_without_pinnable_target_is_rejected_at_enqueue() {
-    tokio::time::timeout(R05_DEADLINE, async {
-        let _serial = r05_serial_guard();
+    r05_serial_timeout(async {
         let temp = tempfile::tempdir().expect("tempdir");
         let workspace = temp.path().join("工作区 空转写");
         let data = temp.path().join("data 空转写");
@@ -3916,8 +3905,7 @@ async fn r05_queued_transcribe_without_pinnable_target_is_rejected_at_enqueue() 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r05_instructions_and_tool_descriptions_have_unescaped_cancel_confirmation() {
-    tokio::time::timeout(R05_DEADLINE, async {
-        let _serial = r05_serial_guard();
+    r05_serial_timeout(async {
         let (started_tx, _started_rx) = tokio::sync::mpsc::unbounded_channel();
         let (cancelled_tx, _cancelled_rx) = tokio::sync::mpsc::unbounded_channel();
         let handler = Arc::new(MarkerSlowHandler { started: started_tx, cancelled: cancelled_tx });
@@ -3964,8 +3952,7 @@ async fn r05_instructions_and_tool_descriptions_have_unescaped_cancel_confirmati
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn r05_eof_after_committed_compact_import_keeps_single_asset() {
-    tokio::time::timeout(R05_DEADLINE, async {
-        let _serial = r05_serial_guard();
+    r05_serial_timeout(async {
         let temp = tempfile::tempdir().expect("tempdir");
         let workspace = temp.path().join("工作区 EOF导入");
         let data = temp.path().join("data EOF导入");
