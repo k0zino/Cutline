@@ -57,6 +57,15 @@ use uuid::Uuid;
 // Shared fixtures / helpers
 // ---------------------------------------------------------------------------
 
+// The publisher rejects symlinks in any destination component. macOS TMPDIR
+// commonly starts with /var, which is itself a symlink to /private/var.
+fn delivery_tempdir() -> TempDir {
+    let parent = std::env::temp_dir();
+    #[cfg(unix)]
+    let parent = parent.canonicalize().expect("resolve temporary directory");
+    tempfile::tempdir_in(parent).expect("delivery tempdir")
+}
+
 struct Fixture {
     _temp: TempDir,
     workspace: Arc<Workspace>,
@@ -200,7 +209,7 @@ async fn persist_project(
 /// v1 is the standard 75s timeline, v2 is the current cursor with different
 /// content so fixed-version export must not follow `current`.
 async fn t01_fixture() -> Fixture {
-    let temp = tempfile::tempdir().expect("tempdir");
+    let temp = delivery_tempdir();
     let (workspace, mut project) = init_project(&temp, "T01-C handoff fixture").await;
     let a_id = Uuid::from_u128(0x1001);
     let b_id = Uuid::from_u128(0x1002);
@@ -1060,7 +1069,7 @@ fn copy_tree(source: &Path, destination: &Path) {
 
 #[tokio::test]
 async fn speed_external_source_long_special_paths_and_cross_cut_objects() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = delivery_tempdir();
     let (workspace, mut project) = init_project(&temp, "速度与源链接工程 100% #1").await;
     let a_id = Uuid::from_u128(0x3101);
     let b_id = Uuid::from_u128(0x3102);
@@ -1497,7 +1506,7 @@ async fn missing_or_modified_package_media_blocks_relink_and_preserves_old_resul
 
 #[tokio::test]
 async fn same_name_different_content_special_paths_target_conflict_and_failure_cleanup() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = delivery_tempdir();
     let (workspace, mut project) = init_project(&temp, "同名不同内容 #1 100%").await;
     let a_id = Uuid::from_u128(0x4101);
     let b_id = Uuid::from_u128(0x4102);
@@ -1685,7 +1694,7 @@ async fn same_name_different_content_special_paths_target_conflict_and_failure_c
 
 #[tokio::test]
 async fn missing_and_no_usable_media_fail_consistently_without_touching_old_target() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = delivery_tempdir();
     let (workspace, mut project) = init_project(&temp, "缺源一致性").await;
     let a_id = Uuid::from_u128(0x5101);
     let missing_external = temp.path().join("不存在 的 素材 #1 100%.mov");
@@ -1790,7 +1799,7 @@ fn assert_no_transients(directory: &Path) {
 
 #[tokio::test]
 async fn target_guard_protects_bound_workspace_siblings_ancestors_symlinks_and_owned_exports() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = delivery_tempdir();
     let ancestor = temp.path().join("用户 根 祖先目录");
     let user_ws = ancestor.join("绑定 素材目录 #1 100%");
     fs::create_dir_all(user_ws.join("素材子目录")).unwrap();
@@ -2169,7 +2178,7 @@ async fn relink_recomputes_all_report_hashes_and_validator_recomputes_actual_byt
 #[tokio::test]
 async fn hardlink_symlink_aliases_dedupe_and_independent_same_content_remains_separate() {
     // 1. Hard-link alias: two logical materials share one inode/path data.
-    let temp = tempfile::tempdir().unwrap();
+    let temp = delivery_tempdir();
     let (workspace, mut project) = init_project(&temp, "hardlink alias").await;
     let a_id = Uuid::from_u128(0x7101);
     let b_id = Uuid::from_u128(0x7102);
@@ -2266,7 +2275,7 @@ async fn hardlink_symlink_aliases_dedupe_and_independent_same_content_remains_se
     assert!(validate_delivery_package_references(&target).portable_after_relocation);
 
     // 2. Independent separate files with identical bytes must remain separate.
-    let temp2 = tempfile::tempdir().unwrap();
+    let temp2 = delivery_tempdir();
     let (workspace2, mut project2) = init_project(&temp2, "independent same content").await;
     let c_id = Uuid::from_u128(0x7501);
     let d_id = Uuid::from_u128(0x7502);
@@ -2336,7 +2345,7 @@ async fn hardlink_symlink_aliases_dedupe_and_independent_same_content_remains_se
     #[cfg(unix)]
     {
         use std::os::unix::fs::symlink;
-        let temp3 = tempfile::tempdir().unwrap();
+        let temp3 = delivery_tempdir();
         let (workspace3, mut project3) = init_project(&temp3, "symlink alias").await;
         let real_dir = temp3.path().join("外部 源 #1 100%");
         fs::create_dir_all(&real_dir).unwrap();

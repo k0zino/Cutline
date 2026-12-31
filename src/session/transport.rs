@@ -909,6 +909,7 @@ where
 #[cfg(unix)]
 mod unix_backend {
     use super::*;
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
     use std::{
         ffi::c_void,
         mem::size_of,
@@ -963,61 +964,6 @@ mod unix_backend {
         target_os = "dragonfly",
     )))]
     const EINPROGRESS: i32 = 115;
-    const POLLOUT: i16 = 0x0004;
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-    ))]
-    const SOL_SOCKET: i32 = 0xffff;
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-    )))]
-    const SOL_SOCKET: i32 = 1;
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-    ))]
-    const SO_ERROR: i32 = 0x1007;
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-    )))]
-    const SO_ERROR: i32 = 4;
-    #[cfg(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-    ))]
-    type Nfds = u32;
-    #[cfg(not(any(
-        target_os = "macos",
-        target_os = "ios",
-        target_os = "freebsd",
-        target_os = "openbsd",
-        target_os = "netbsd",
-        target_os = "dragonfly",
-    )))]
-    type Nfds = u64;
 
     /// BSD/macOS `struct sockaddr_un`: `sun_len: u8`, `sun_family: u8`,
     /// `sun_path[104]`. Linux/other Unix: `sun_family: u16`, `sun_path[108]`.
@@ -1050,25 +996,10 @@ mod unix_backend {
         sun_path: [u8; SUN_PATH_LEN],
     }
 
-    #[repr(C)]
-    struct PollFd {
-        fd: i32,
-        events: i16,
-        revents: i16,
-    }
-
     unsafe extern "C" {
         fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
         fn connect(fd: i32, addr: *const c_void, len: u32) -> i32;
         fn fcntl(fd: i32, cmd: i32, ...) -> i32;
-        fn poll(fds: *mut PollFd, nfds: Nfds, timeout: i32) -> i32;
-        fn getsockopt(
-            fd: i32,
-            level: i32,
-            optname: i32,
-            optval: *mut c_void,
-            optlen: *mut u32,
-        ) -> i32;
     }
 
     pub type Stream = UnixStream;
@@ -1326,7 +1257,7 @@ mod unix_backend {
     /// ignores the configured timeout when a peer's backlog is full or the
     /// listener is suspended, so create the socket ourselves, set O_NONBLOCK,
     /// poll for writability until the absolute connect deadline, then check
-    /// SO_ERROR before switching back to blocking mode.
+    /// SO_ERROR. Keep the client nonblocking for deadline-bound requests.
     pub fn connect_stream(
         endpoint: &Path,
         timeout: Duration,
@@ -1458,96 +1389,41 @@ mod unix_backend {
                         timeout_ms: timeout.as_millis() as u64,
                     });
                 }
-                let remaining = timeout - elapsed;
-                let millis = remaining.as_millis().min(i32::MAX as u128);
-                let wait_ms = if millis == 0 { 1 } else { millis as i32 };
-                let mut poll_fd = PollFd {
-                    fd: raw,
-                    events: POLLOUT,
-                    revents: 0,
-                };
-                let ready = unsafe { poll(&mut poll_fd, 1, wait_ms) };
-                if ready == 0 {
-                    return Err(TransportError::Timeout {
-                        operation: "connect",
-                        timeout_ms: timeout.as_millis() as u64,
-                    });
-                }
-                if ready < 0 {
-                    let error = io::Error::last_os_error();
-                    if error.kind() == io::ErrorKind::Interrupted {
-                        continue;
+                match wait_for_io(&stream, true, timeout - elapsed) {
+                    Ok(true) => {}
+                    Ok(false) => continue,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(source) => {
+                        return Err(TransportError::Io {
+                            operation: "等待本地传输连接",
+                            path: Some(endpoint.to_path_buf()),
+                            source,
+                        });
                     }
-                    return Err(TransportError::Io {
-                        operation: "等待本地传输连接",
-                        path: Some(endpoint.to_path_buf()),
-                        source: error,
-                    });
                 }
-                let mut socket_error: i32 = 0;
-                let mut socket_error_len = size_of::<i32>() as u32;
-                let ok = unsafe {
-                    getsockopt(
-                        raw,
-                        SOL_SOCKET,
-                        SO_ERROR,
-                        (&mut socket_error as *mut i32).cast::<c_void>(),
-                        &mut socket_error_len,
-                    )
-                };
-                if ok != 0 {
-                    return Err(TransportError::Io {
-                        operation: "检查本地传输连接结果",
-                        path: Some(endpoint.to_path_buf()),
-                        source: io::Error::last_os_error(),
-                    });
-                }
-                if socket_error != 0 {
-                    return Err(map_connect_error(
-                        endpoint,
-                        io::Error::from_raw_os_error(socket_error),
-                    ));
+                let error = stream.take_error().map_err(|source| TransportError::Io {
+                    operation: "检查本地传输连接结果",
+                    path: Some(endpoint.to_path_buf()),
+                    source,
+                })?;
+                if let Some(error) = error {
+                    return Err(map_connect_error(endpoint, error));
                 }
                 break;
             }
             break;
         }
-        stream
-            .set_nonblocking(false)
-            .map_err(|source| TransportError::Io {
-                operation: "恢复本地传输套接字阻塞模式",
-                path: Some(endpoint.to_path_buf()),
-                source,
-            })?;
-        stream
-            .set_read_timeout(Some(timeout))
-            .map_err(|source| TransportError::Io {
-                operation: "设置读取超时",
-                path: Some(endpoint.to_path_buf()),
-                source,
-            })?;
-        stream
-            .set_write_timeout(Some(timeout))
-            .map_err(|source| TransportError::Io {
-                operation: "设置写入超时",
-                path: Some(endpoint.to_path_buf()),
-                source,
-            })?;
         Ok(stream)
     }
 
-    pub fn set_read_timeout(
-        stream: &mut UnixStream,
-        timeout: Option<Duration>,
-    ) -> io::Result<()> {
-        stream.set_read_timeout(timeout)
-    }
-
-    pub fn set_write_timeout(
-        stream: &mut UnixStream,
-        timeout: Option<Duration>,
-    ) -> io::Result<()> {
-        stream.set_write_timeout(timeout)
+    // Darwin rejects setsockopt on a shut-down socket even when a complete
+    // reply is still buffered. On hangup, let read drain it or report EOF.
+    pub fn wait_for_io(stream: &UnixStream, write: bool, timeout: Duration) -> io::Result<bool> {
+        let events = if write { PollFlags::OUT } else { PollFlags::IN };
+        let mut fds = [PollFd::new(stream, events)];
+        let timeout = timeout.min(Duration::from_millis(i32::MAX as u64));
+        let timeout = Timespec::try_from(timeout).expect("bounded poll timeout");
+        Ok(poll(&mut fds, Some(&timeout))? != 0)
     }
 
     pub fn shutdown_write(stream: &UnixStream) -> Result<(), TransportError> {
@@ -2018,14 +1894,12 @@ mod windows_backend {
         Ok(())
     }
 
-    pub fn set_read_timeout(stream: &mut Stream, timeout: Option<Duration>) -> io::Result<()> {
-        stream.set_read_timeout(timeout);
-        Ok(())
-    }
-
-    pub fn set_write_timeout(_stream: &mut Stream, _timeout: Option<Duration>) -> io::Result<()> {
-        // Static/unverified Windows branch: named-pipe writes remain blocking.
-        Ok(())
+    pub fn wait_for_io(stream: &mut Stream, write: bool, timeout: Duration) -> io::Result<bool> {
+        // PeekNamedPipe observes the read timeout; writes remain blocking.
+        if !write {
+            stream.set_read_timeout(Some(timeout));
+        }
+        Ok(true)
     }
 }
 
@@ -2177,21 +2051,23 @@ mod client_impl {
             }
         }
 
-        fn set_stream_timeout(
+        fn wait_for_io(
             &mut self,
             operation: &'static str,
-            timeout: Option<Duration>,
+            deadline: Instant,
         ) -> Result<(), TransportError> {
-            let result = if operation == "write" {
-                backend::set_write_timeout(&mut self.stream, timeout)
-            } else {
-                backend::set_read_timeout(&mut self.stream, timeout)
-            };
-            result.map_err(|source| TransportError::Io {
-                operation: "设置本地传输超时",
-                path: Some(self.endpoint.clone()),
-                source,
-            })
+            loop {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return Err(self.timeout_error(operation));
+                }
+                match backend::wait_for_io(&mut self.stream, operation == "write", remaining) {
+                    Ok(true) => return Ok(()),
+                    Ok(false) => continue,
+                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(self.map_io_error(error, operation)),
+                }
+            }
         }
 
         fn write_all_until(
@@ -2201,12 +2077,7 @@ mod client_impl {
         ) -> Result<(), TransportError> {
             let mut offset = 0usize;
             while offset < bytes.len() {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(self.timeout_error("write"));
-                }
-                let wait = remaining.max(Duration::from_millis(1));
-                self.set_stream_timeout("write", Some(wait))?;
+                self.wait_for_io("write", deadline)?;
                 match self.stream.write(&bytes[offset..]) {
                     Ok(0) => {
                         return Err(TransportError::Disconnected {
@@ -2228,7 +2099,6 @@ mod client_impl {
             if remaining.is_zero() {
                 return Err(self.timeout_error("write"));
             }
-            self.set_stream_timeout("write", Some(remaining.max(Duration::from_millis(1))))?;
             match self.stream.flush() {
                 Ok(()) => Ok(()),
                 Err(error) if is_timeout_error(&error) => Err(self.timeout_error("write")),
@@ -2259,12 +2129,7 @@ mod client_impl {
                         message: format!("响应行超过 {} 字节上限", self.max_response_bytes),
                     });
                 }
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    return Err(self.timeout_error("read"));
-                }
-                let wait = remaining.max(Duration::from_millis(1));
-                self.set_stream_timeout("read", Some(wait))?;
+                self.wait_for_io("read", deadline)?;
                 let mut chunk = [0u8; MAX_IO_CHUNK];
                 match self.stream.read(&mut chunk) {
                     Ok(0) => {
@@ -2508,7 +2373,12 @@ impl LocalTransport {
                 Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                     thread::sleep(ACCEPT_POLL_INTERVAL);
                 }
-                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                // An unaccepted peer can drop the connection before accept.
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        io::ErrorKind::Interrupted | io::ErrorKind::ConnectionAborted
+                    ) => continue,
                 Err(source) => {
                     accept_error = Some(TransportError::Io {
                         operation: "接受本地传输连接",

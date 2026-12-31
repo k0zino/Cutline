@@ -1132,11 +1132,14 @@ fn server_start_releases_store_lock_and_preserves_occupants_when_owner_endpoint_
     let _serial = serial();
     let temp = tempfile::tempdir().expect("tempdir");
 
+    // Keep these names short so the default macOS temporary directory fits
+    // the local socket path. The long-path fallback has its own tests.
     // Channel directory occupied by a regular file.
     {
-        let data = temp.path().join("data-file-occupant");
+        let data = temp.path().join("file");
         fs::create_dir_all(&data).unwrap();
-        let occupant = data.join("owner");
+        let occupant = owner_channel_dir(&data).unwrap();
+        assert_eq!(occupant, data.canonicalize().unwrap().join("owner"));
         fs::write(&occupant, b"do-not-delete").unwrap();
         let error = match block_on(cutline::start_server(
             data.clone(),
@@ -1155,7 +1158,7 @@ fn server_start_releases_store_lock_and_preserves_occupants_when_owner_endpoint_
 
     // Live foreign transport already serving on the same channel.
     {
-        let data = temp.path().join("data-live-occupant");
+        let data = temp.path().join("live");
         fs::create_dir_all(&data).unwrap();
         let channel_dir = owner_channel_dir(&data).expect("channel dir");
         fs::create_dir_all(&channel_dir).unwrap();
@@ -1191,7 +1194,7 @@ fn server_start_releases_store_lock_and_preserves_occupants_when_owner_endpoint_
     // Invalid transport config after channel directory creation must not leave
     // an empty data/owner directory behind.
     {
-        let data = temp.path().join("data-invalid-config");
+        let data = temp.path().join("invalid");
         let store = Store::open(&data).expect("open store for invalid config test");
         let app = make_app(store);
         let config = OwnerConfig {
@@ -1511,6 +1514,7 @@ fn owner_client_timeout_and_response_limit_are_structured() {
             if read_request_json(&mut stream).is_none() {
                 return;
             }
+            stream.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
             let mut reply = br#"{"id":1,"ok":true,"result":{"protocol_version":1,"service_pid":1,"instance_id":"x","data_dir":"/tmp","read_only":true,"pad":""#.to_vec();
             reply.extend(std::iter::repeat_n(b'x', 1_100_000));
             reply.extend_from_slice(br#""}}"#);
@@ -1522,6 +1526,9 @@ fn owner_client_timeout_and_response_limit_are_structured() {
             .expect("connect large fake owner");
         let error = client.ping().expect_err("oversized response must be rejected");
         assert_eq!(error.code(), "protocol_error", "{error}");
+        // The client stops reading at its cap. On macOS the remaining bytes
+        // don't fit in the socket buffer, so release the writer before join.
+        drop(client);
         fake.join().expect("join large fake owner");
     }
 
@@ -1646,13 +1653,13 @@ fn owner_client_deadline_bounds_slow_drip_and_full_backlog() {
         drop(store);
     }
 
-    // Full listen backlog: blocking UnixStream::connect would block forever.
+    // A full listen backlog blocks on Linux; Darwin refuses the connection.
     {
         let workspace = temp.path().join("ws-backlog");
         let data = temp.path().join("data-backlog");
         fs::create_dir_all(&workspace).unwrap();
         let (project_id, _) = seed_project(&data, &workspace, true, 0);
-        let store = Store::open(&data).expect("hold Store lock for backlog test");
+        let _store = Store::open(&data).expect("hold Store lock for backlog test");
         let manifest_before = manifest_bytes(&data, project_id);
         let channel_dir = owner_channel_dir(&data).expect("channel dir");
         fs::create_dir_all(&channel_dir).unwrap();
@@ -1663,12 +1670,21 @@ fn owner_client_deadline_bounds_slow_drip_and_full_backlog() {
         let listen_result = unsafe { listen(listener.as_raw_fd(), 1) };
         assert_eq!(listen_result, 0, "set backlog 1");
         let _first = UnixStream::connect(&socket).expect("fill backlog slot 1");
+        // Linux queues backlog + 1 connections. Darwin enforces backlog.
+        #[cfg(not(target_vendor = "apple"))]
         let _second = UnixStream::connect(&socket).expect("fill backlog slot 2");
 
         let direct_started = Instant::now();
         let direct_error = OwnerClient::connect_with_timeout(&data, Duration::from_millis(200))
-            .expect_err("full backlog connect must respect timeout");
-        assert_eq!(direct_error.code(), "timeout", "{direct_error}");
+            .expect_err("full backlog must reject or time out");
+        let (connect_error, cli_error) = if cfg!(target_vendor = "apple") {
+            // ECONNREFUSED maps to a missing owner. Discovery retries while
+            // the store is held and eventually reports the lock.
+            ("server_unavailable", "store_locked")
+        } else {
+            ("timeout", "timeout")
+        };
+        assert_eq!(direct_error.code(), connect_error, "{direct_error}");
         assert!(direct_started.elapsed() < Duration::from_secs(1), "bounded connect took {:?}", direct_started.elapsed());
 
         let mut command = clean_command();
@@ -1684,12 +1700,8 @@ fn owner_client_deadline_bounds_slow_drip_and_full_backlog() {
         assert_eq!(run.code, Some(1), "stderr={:?}", run.stderr);
         assert!(run.stdout.is_empty());
         let error: Value = serde_json::from_str(run.stderr.trim_end()).expect("structured CLI error");
-        assert_eq!(error["error"]["code"], "timeout");
+        assert_eq!(error["error"]["code"], cli_error);
         assert_eq!(manifest_bytes(&data, project_id), manifest_before);
-        drop(_first);
-        drop(_second);
-        drop(listener);
-        drop(store);
     }
 }
 
@@ -3505,7 +3517,10 @@ fn api_failure_rollback_cleans_only_new_cutline_and_sync_keeps_old_status_shapes
         assert!(body_missing.get("code").is_none());
         assert_eq!(
             body_missing["error"],
-            json!(format!("找不到目录：{}", root.join("missing-bind-dir").display()))
+            json!(format!(
+                "找不到目录：{}",
+                root.canonicalize().unwrap().join("missing-bind-dir").display()
+            ))
         );
         assert!(!missing.exists());
 

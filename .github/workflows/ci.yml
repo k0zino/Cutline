@@ -69,6 +69,7 @@ jobs:
       # (21 on Windows) still compile and run; the POSIX shell wrapper itself is
       # not executable from native Windows.
       - name: Check and test Rust core
+        timeout-minutes: 30
         run: |
           cargo check --locked
           cargo test --locked --no-fail-fast

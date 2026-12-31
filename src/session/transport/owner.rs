@@ -1617,10 +1617,25 @@ impl WorkspaceOwners {
         leases: &'a BTreeMap<PathBuf, HeldWorkspace>,
         workspace_dir: &Path,
     ) -> Option<&'a PathBuf> {
-        if let Ok(canonical) = fs::canonicalize(workspace_dir)
-            && let Some((key, _)) = leases.get_key_value(&canonical)
-        {
-            return Some(key);
+        match fs::canonicalize(workspace_dir) {
+            Ok(canonical) => {
+                if let Some((key, _)) = leases.get_key_value(&canonical) {
+                    return Some(key);
+                }
+            }
+            // The leaf can disappear while its parent is still reachable via
+            // an alias (e.g. /var -> /private/var on macOS). Recover the same
+            // key used at acquisition; the held handle still governs cleanup.
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(parent) = workspace_dir.parent()
+                    && let Some(name) = workspace_dir.file_name()
+                    && let Ok(parent) = fs::canonicalize(parent)
+                    && let Some((key, _)) = leases.get_key_value(&parent.join(name))
+                {
+                    return Some(key);
+                }
+            }
+            Err(_) => {}
         }
         let lexical = Self::absolute_lexical(workspace_dir);
         leases.get_key_value(&lexical).map(|(key, _)| key)
@@ -5214,6 +5229,28 @@ mod tests {
         media::{EngineStatus, Engines},
         store::Store,
     };
+
+    #[cfg(unix)]
+    #[test]
+    fn moved_workspace_releases_its_lease_through_a_parent_alias() {
+        let temp = tempfile::tempdir().unwrap();
+        let parent = temp.path().join("parent");
+        let alias = temp.path().join("alias");
+        let original = alias.join("workspace");
+        let moved = parent.join("moved");
+        fs::create_dir(&parent).unwrap();
+        std::os::unix::fs::symlink(&parent, &alias).unwrap();
+        fs::create_dir(&original).unwrap();
+        let owners = WorkspaceOwners::new();
+        owners.acquire(&original).unwrap();
+        owners.commit(&original).unwrap();
+        fs::rename(&original, &moved).unwrap();
+        assert!(owners.release(&original));
+        assert_eq!(owners.held_count(), 0);
+        assert!(fs::read(moved.join(LEASE_DIR).join(OWNER_FILE)).unwrap().is_empty());
+        owners.acquire(&moved).expect("moved workspace is unlocked");
+        owners.release_failed_acquisition(&moved);
+    }
 
     #[cfg(unix)]
     #[test]

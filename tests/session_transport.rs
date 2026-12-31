@@ -200,9 +200,9 @@ fn helper_serve(args: &Value) {
     );
     let watcher_shutdown = shutdown.clone();
     let watcher = thread::spawn(move || {
-        if wait_for_file(&release, Duration::from_secs(60)) {
-            watcher_shutdown.shutdown();
-        }
+        // Also stop if the parent fails before writing the release marker.
+        wait_for_file(&release, Duration::from_secs(60));
+        watcher_shutdown.shutdown();
     });
     server
         .serve_until(helper_handler, shutdown)
@@ -448,6 +448,7 @@ fn unix_transport_serves_concurrent_processes_and_survives_client_faults() {
         client.request_with_id(RequestId::String(" padded".into()), "ping", Value::Null),
         Err(TransportError::InvalidRequest(_))
     ));
+    drop(client);
 
     // Fragmented request followed by two complete lines in one write.
     {
@@ -580,6 +581,10 @@ fn unix_transport_serves_concurrent_processes_and_survives_client_faults() {
         );
     }
 
+    // Keep a client open across the faults, without counting the preceding
+    // raw protocol tests against the server's 350 ms idle deadline.
+    let mut client = TransportClient::connect(&run_dir).expect("connect before faults");
+    assert_eq!(client.ping().unwrap(), json!({"pong": true}));
     // Abrupt disconnects: partial request, connect/drop, request sent then
     // immediate full close. None may crash or poison the server.
     {
@@ -599,13 +604,14 @@ fn unix_transport_serves_concurrent_processes_and_survives_client_faults() {
         let _ = stream.shutdown(Shutdown::Both);
         drop(stream);
     }
-    thread::sleep(Duration::from_millis(80));
+    // A successful round trip on a later connection confirms the server
+    // accepted the queued connections before we check the existing client.
+    let mut idle_client = TransportClient::connect(&run_dir).expect("idle client");
+    assert_eq!(idle_client.ping().expect("idle ping"), json!({"pong": true}));
     assert_eq!(client.ping().expect("still alive after faults"), json!({"pong": true}));
 
     // Graceful shutdown while an existing client is connected and a second
     // client is already connected but idle.
-    let mut idle_client = TransportClient::connect(&run_dir).expect("idle client");
-    assert_eq!(idle_client.ping().expect("idle ping"), json!({"pong": true}));
     write_marker(&release, b"shutdown");
     let status = finish_child(server_child, "server graceful shutdown");
     assert!(status.success());
@@ -804,6 +810,38 @@ fn shutting_down_an_old_listener_preserves_a_rebound_socket() {
     let _client = UnixStream::connect(&endpoint).expect("replacement still reachable");
     replacement.set_nonblocking(true).unwrap();
     replacement.accept().expect("replacement accepted connection");
+}
+
+#[test]
+fn client_drains_the_final_reply_and_reports_disconnect_on_the_next_request() {
+    let temp = tempfile::tempdir().unwrap();
+    let listener = UnixListener::bind(temp.path().join(SOCKET_FILE)).unwrap();
+    let mut client = TransportClient::connect(temp.path()).unwrap();
+    let (mut peer, _) = listener.accept().unwrap();
+    let server = thread::spawn(move || {
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        peer.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+        let request = read_raw_line(&mut peer);
+        let reply = json!({"id": request["id"], "ok": true, "result": "x".repeat(32768)});
+        writeln!(peer, "{reply}").unwrap();
+    });
+    assert_eq!(client.call("echo", Value::Null).unwrap(), "x".repeat(32768));
+    server.join().unwrap();
+    assert!(matches!(client.ping(), Err(TransportError::Disconnected { .. })));
+}
+
+#[test]
+fn client_write_deadline_bounds_a_peer_that_does_not_read() {
+    let temp = tempfile::tempdir().unwrap();
+    let listener = UnixListener::bind(temp.path().join(SOCKET_FILE)).unwrap();
+    let mut client = TransportClient::connect(temp.path()).unwrap();
+    let _peer = listener.accept().unwrap();
+    client.set_timeout(Duration::from_millis(150)).unwrap();
+    let data = Value::String("x".repeat(4 * 1024 * 1024));
+    let started = Instant::now();
+    let error = client.request("echo", data).expect_err("peer is not reading");
+    assert!(matches!(error, TransportError::Timeout { operation: "write", .. }), "{error}");
+    assert!(started.elapsed() < Duration::from_secs(3));
 }
 
 #[test]

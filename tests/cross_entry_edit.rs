@@ -55,6 +55,14 @@ fn serial() -> std::sync::MutexGuard<'static, ()> {
     SERIAL.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
+// The accept loop polls a nonblocking listener. On macOS the accepted
+// stream inherits that flag, but the line readers need to wait for input.
+fn accept_blocking_stream(listener: &UnixListener) -> std::io::Result<UnixStream> {
+    let (stream, _) = listener.accept()?;
+    stream.set_nonblocking(false)?;
+    Ok(stream)
+}
+
 fn cutline_binary() -> PathBuf {
     match std::env::var_os("CUTLINE_BIN") {
         Some(value) if !value.is_empty() => PathBuf::from(value),
@@ -2230,9 +2238,8 @@ fn owner_protocol_security_identity_auth_boundaries_reject_without_writes() {
     let spoof_other = other_data_text.clone();
     let spoof_thread = thread::spawn(move || {
         while !stop_for_thread.load(Ordering::SeqCst) {
-            match spoof_listener.accept() {
-                Ok((mut stream, _)) => {
-                    let _ = stream.set_nonblocking(false);
+            match accept_blocking_stream(&spoof_listener) {
+                Ok(mut stream) => {
                     let mut reader = BufReader::new(stream.try_clone().unwrap());
                     let mut line = String::new();
                     if reader.read_line(&mut line).is_ok() {
@@ -3399,7 +3406,6 @@ fn owner_cancel_tombstone_and_retrying_monitor_prevent_lost_cancel_race() {
     let fake_thread_state = state.clone();
     let fake_thread = thread::spawn(move || {
         let handle_conn = Arc::new(move |stream: UnixStream, state: Arc<(StdMutex<FakeState>, std::sync::Condvar)>| {
-            let _ = stream.set_nonblocking(false);
             let mut reader = BufReader::new(stream.try_clone().expect("clone fake stream"));
             let mut writer = stream;
             let mut line = String::new();
@@ -3464,8 +3470,8 @@ fn owner_cancel_tombstone_and_retrying_monitor_prevent_lost_cancel_race() {
         });
         let mut conns = Vec::new();
         while !fake_thread_state.0.lock().unwrap().stop {
-            match listener.accept() {
-                Ok((stream, _)) => {
+            match accept_blocking_stream(&listener) {
+                Ok(stream) => {
                     let state = fake_thread_state.clone();
                     let handler = handle_conn.clone();
                     conns.push(thread::spawn(move || handler(stream, state)));
@@ -3636,8 +3642,8 @@ fn owner_cancel_kill_uncommitted_edit_confirms_cancelled_and_retry_succeeds() {
         });
         let mut conns = Vec::new();
         while !handler_state.0.lock().unwrap().stop {
-            match listener.accept() {
-                Ok((stream, _)) => {
+            match accept_blocking_stream(&listener) {
+                Ok(stream) => {
                     let state = handler_state.clone();
                     let handler = handler.clone();
                     conns.push(thread::spawn(move || handler(stream, state)));
@@ -3841,8 +3847,8 @@ fn owner_cancel_kill_after_published_export_recovers_published_result() {
         }
         let mut conns = Vec::new();
         while !proxy_state.0.lock().unwrap().stop {
-            match listener.accept() {
-                Ok((stream, _)) => {
+            match accept_blocking_stream(&listener) {
+                Ok(stream) => {
                     let state = proxy_state.clone();
                     let real_path = real_for_proxy.clone();
                     conns.push(thread::spawn(move || proxy_conn(stream, real_path, state)));
@@ -4036,8 +4042,8 @@ fn owner_recovery_corrupt_ledger_is_authoritative_not_cancelled() {
             });
             let mut conns = Vec::new();
             while !handler_state.0.lock().unwrap().stop {
-                match listener.accept() {
-                    Ok((stream, _)) => {
+                match accept_blocking_stream(&listener) {
+                    Ok(stream) => {
                         let state = handler_state.clone();
                         let handler = handler.clone();
                         conns.push(thread::spawn(move || handler(stream, state)));
@@ -4225,8 +4231,8 @@ fn owner_recovery_locked_replay_keeps_commit_and_error() {
         });
         let mut conns = Vec::new();
         while !handler_state.0.lock().unwrap().stop {
-            match listener.accept() {
-                Ok((stream, _)) => {
+            match accept_blocking_stream(&listener) {
+                Ok(stream) => {
                     let state = handler_state.clone();
                     let handler = handler.clone();
                     conns.push(thread::spawn(move || handler(stream, state)));
@@ -4461,8 +4467,8 @@ fn owner_export_recovery_rejects_preexisting_output_and_prefailure() {
         });
         let mut conns = Vec::new();
         while !handler_state.0.lock().unwrap().stop {
-            match listener.accept() {
-                Ok((stream, _)) => {
+            match accept_blocking_stream(&listener) {
+                Ok(stream) => {
                     let state = handler_state.clone();
                     let handler = handler.clone();
                     conns.push(thread::spawn(move || handler(stream, state)));
@@ -4678,8 +4684,8 @@ fn owner_export_recovery_overwrite_true_uses_exact_new_attempt() {
         }
         let mut conns = Vec::new();
         while !proxy_state.0.lock().unwrap().stop {
-            match listener.accept() {
-                Ok((stream, _)) => {
+            match accept_blocking_stream(&listener) {
+                Ok(stream) => {
                     let state = proxy_state.clone();
                     let real_path = real_for_proxy.clone();
                     conns.push(thread::spawn(move || proxy_conn(stream, real_path, state)));
@@ -5261,8 +5267,8 @@ fn owner_no_cancel_kill_uncommitted_edit_is_authoritative_and_retryable() {
         });
         let mut conns = Vec::new();
         while !handler_state.0.lock().unwrap().stop {
-            match listener.accept() {
-                Ok((stream, _)) => {
+            match accept_blocking_stream(&listener) {
+                Ok(stream) => {
                     let state = handler_state.clone();
                     let handler = handler.clone();
                     conns.push(thread::spawn(move || handler(stream, state)));
@@ -5459,8 +5465,8 @@ fn owner_cancel_race_with_explicit_business_error_is_fast_and_authoritative() {
         });
         let mut conns = Vec::new();
         while !handler_state.0.lock().unwrap().stop {
-            match listener.accept() {
-                Ok((stream, _)) => {
+            match accept_blocking_stream(&listener) {
+                Ok(stream) => {
                     let state = handler_state.clone();
                     let handler = handler.clone();
                     conns.push(thread::spawn(move || handler(stream, state)));
@@ -5609,8 +5615,8 @@ fn run_owner_sync_export_selector_recovery_case(
         let accept_state = proxy_state.clone();
         let mut conns = Vec::new();
         while !accept_state.0.lock().unwrap().stop {
-            match listener.accept() {
-                Ok((client, _)) => {
+            match accept_blocking_stream(&listener) {
+                Ok(client) => {
                     let state = accept_state.clone();
                     let real_path = real_for_proxy.clone();
                     conns.push(thread::spawn(move || {
@@ -6573,8 +6579,8 @@ fn owner_unconfirmed_job_envelope_preserves_structured_retry_fields() {
         });
         let mut conns = Vec::new();
         while !handler_state.0.lock().unwrap().stop {
-            match listener.accept() {
-                Ok((stream, _)) => {
+            match accept_blocking_stream(&listener) {
+                Ok(stream) => {
                     let state = handler_state.clone();
                     let handler = handler.clone();
                     conns.push(thread::spawn(move || handler(stream, state)));

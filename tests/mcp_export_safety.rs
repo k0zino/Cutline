@@ -1502,8 +1502,9 @@ fn readonly_and_busy_failures_preserve_old_targets_and_retry_cleanly() {
         assert_eq!(read_manifest(&data, &project_id).0, manifest_v1);
 
         // A failure while creating missing nested parents removes only the
-        // directories created by this call (second component is too long).
-        let too_long_dir = "建".repeat(140); // 420 UTF-8 bytes > NAME_MAX
+        // directories created by this call. Exceed both APFS's character
+        // limit and ext4's byte limit for a single directory name.
+        let too_long_dir = "x".repeat(256);
         let failure_path = format!("失败 新目录 #1/一级 子目录/{too_long_dir}/字幕.srt");
         let before_failure = snapshot_tree(&workspace);
         expect_export_error(

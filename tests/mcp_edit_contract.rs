@@ -2384,7 +2384,7 @@ fn r03_non_playable_state_with_regular_preview_file_is_rejected_and_recovers_via
         assert_eq!(query["result"]["version"]["id"], json!(v2_id.to_string()));
         assert_eq!(
             query["result"]["video_path"],
-            json!(preview_path.to_string_lossy())
+            json!(preview_path.canonicalize().expect("resolve recovered preview"))
         );
         let (frames, frames_content) = tool_ok(
             client.project_task(
