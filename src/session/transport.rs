@@ -6,16 +6,14 @@
 //! socket itself is set to mode `0600`. On Windows the endpoint is a named pipe
 //! `\\.\pipe\cutline-<sha256>` derived from the canonical directory path and
 //! created with an owner-only security descriptor (`D:P(A;;GA;;;OW)`; this
-//! SDDL relies on the pipe owner being the current user). The Windows adapter
-//! is written for cross-platform completeness but is not compiled or exercised
-//! on macOS: reads poll via `PeekNamedPipe` with a timeout so shutdown can wake
+//! SDDL relies on the pipe owner being the current user). Windows reads
+//! poll via `PeekNamedPipe` with a timeout so shutdown can wake
 //! idle connections, `ConnectNamedPipe` treats `ERROR_NO_DATA` (client closed
 //! before connecting) as retryable, and client connect retries transient
 //! `ERROR_PIPE_BUSY` / `ERROR_FILE_NOT_FOUND` / `ERROR_PATH_NOT_FOUND` until
 //! the caller timeout while treating `ERROR_ACCESS_DENIED` as unavailable.
-//! Writes remain synchronous/blocking and write half-close is a no-op. All
-//! Windows named-pipe behavior and concurrent-client tests remain Unix-gated
-//! and unverified on Windows. Other platforms return
+//! Writes remain synchronous/blocking and write half-close is a no-op.
+//! Other platforms return
 //! [`TransportError::Unsupported`].
 //!
 //! Known limits on Unix: each accepted connection uses one OS thread without a
@@ -1474,7 +1472,7 @@ mod unix_backend {
 }
 
 // ---------------------------------------------------------------------------
-// Windows backend (named pipes; written but not compiled/verified on macOS)
+// Windows backend (named pipes)
 // ---------------------------------------------------------------------------
 
 #[cfg(windows)]
@@ -1484,6 +1482,10 @@ mod windows_backend {
         ffi::c_void,
         os::windows::io::IntoRawHandle,
         time::Instant,
+    };
+    use windows_sys::Win32::{
+        Foundation::ERROR_SEM_TIMEOUT,
+        System::Pipes::{NMPWAIT_NOWAIT, PIPE_REJECT_REMOTE_CLIENTS, WaitNamedPipeW},
     };
 
     type Handle = *mut c_void;
@@ -1528,7 +1530,6 @@ mod windows_backend {
             security_attributes: *mut SecurityAttributes,
         ) -> Handle;
         fn ConnectNamedPipe(handle: Handle, overlapped: *mut c_void) -> Bool;
-        fn DisconnectNamedPipe(handle: Handle) -> Bool;
         fn CloseHandle(handle: Handle) -> Bool;
         fn GetLastError() -> Dword;
         fn LocalFree(memory: *mut c_void) -> *mut c_void;
@@ -1738,7 +1739,7 @@ mod windows_backend {
             CreateNamedPipeW(
                 name.as_ptr(),
                 open_mode,
-                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
                 PIPE_UNLIMITED_INSTANCES,
                 64 * 1024,
                 64 * 1024,
@@ -1766,28 +1767,21 @@ mod windows_backend {
     }
 
     impl Listener {
-        pub fn accept(&mut self) -> io::Result<Stream> {
-            loop {
-                let stream = match self.pending.take() {
-                    Some(stream) => stream,
-                    None => create_pipe_instance(&self.name, false)?,
-                };
-                let ok = unsafe { ConnectNamedPipe(stream.raw(), std::ptr::null_mut()) };
-                if ok != 0 {
-                    return Ok(stream);
-                }
-                let code = unsafe { GetLastError() };
-                if code == ERROR_PIPE_CONNECTED {
-                    return Ok(stream);
-                }
-                if code == ERROR_NO_DATA {
-                    // Client connected and then disconnected before the
-                    // handshake completed. Drop this instance and keep
-                    // accepting instead of treating it as a fatal error.
-                    drop(stream);
-                    continue;
-                }
-                return Err(io::Error::from_raw_os_error(code as i32));
+        pub fn accept(&mut self) -> io::Result<Option<Stream>> {
+            let stream = match self.pending.take() {
+                Some(stream) => stream,
+                None => create_pipe_instance(&self.name, false)?,
+            };
+            let ok = unsafe { ConnectNamedPipe(stream.raw(), std::ptr::null_mut()) };
+            if ok != 0 {
+                return Ok(Some(stream));
+            }
+            match unsafe { GetLastError() } {
+                ERROR_PIPE_CONNECTED => Ok(Some(stream)),
+                // The short-lived wake client may close before ConnectNamedPipe.
+                // Recheck shutdown before blocking on the next instance.
+                ERROR_NO_DATA => Ok(None),
+                code => Err(io::Error::from_raw_os_error(code as i32)),
             }
         }
     }
@@ -1810,6 +1804,14 @@ mod windows_backend {
         }
         let endpoint = endpoint_in(directory);
         let name = to_wide(&endpoint.to_string_lossy());
+        // Wine can accept a duplicate FILE_FLAG_FIRST_PIPE_INSTANCE. Detect
+        // both waiting and busy instances without consuming a client slot.
+        // Keep the atomic first-instance flag for races on native Windows.
+        let available = unsafe { WaitNamedPipeW(name.as_ptr(), NMPWAIT_NOWAIT) };
+        if available != 0 || matches!(unsafe { GetLastError() }, ERROR_SEM_TIMEOUT | ERROR_PIPE_BUSY)
+        {
+            return Err(TransportError::EndpointBusy { path: endpoint });
+        }
         let first = create_pipe_instance(&name, true).map_err(|error| match error.raw_os_error() {
             Some(code) if code == ERROR_ACCESS_DENIED as i32 || code == ERROR_PIPE_BUSY as i32 => {
                 TransportError::EndpointBusy {
@@ -2473,7 +2475,8 @@ impl LocalTransport {
                 continue;
             }
             match listener.accept() {
-                Ok(mut stream) => {
+                Ok(None) => continue,
+                Ok(Some(mut stream)) => {
                     if shutdown.is_shutdown() {
                         break;
                     }
@@ -2518,8 +2521,7 @@ impl LocalTransport {
         drop(listener);
         // Join every registered connection thread. Idle readers wake within
         // CONNECTION_READ_POLL_INTERVAL via PeekNamedPipe polling; a handler
-        // blocked in a synchronous pipe write can still delay shutdown (known
-        // Windows limitation, not exercised on macOS).
+        // blocked in a synchronous pipe write can still delay shutdown.
         for (handle, _) in connections {
             let _ = handle.join();
         }
@@ -2562,6 +2564,39 @@ impl Drop for LocalTransport {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn named_pipe_serves_multiple_clients_and_shuts_down_with_idle_readers() {
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path();
+        let transport = LocalTransport::bind(directory).unwrap();
+        let second_bind = LocalTransport::bind(directory).err();
+        let shutdown = TransportShutdown::new();
+        let stop = shutdown.clone();
+        let (done, finished) = std::sync::mpsc::channel();
+        let server = thread::spawn(move || {
+            let result = transport.serve_until(|request| Ok(request.params.clone()), stop);
+            done.send(result).unwrap();
+        });
+        let mut first = TransportClient::connect(directory).unwrap();
+        assert_eq!(first.call("echo", json!("第一段")).unwrap(), json!("第一段"));
+        let mut second = TransportClient::connect(&directory.canonicalize().unwrap()).unwrap();
+        assert_eq!(second.call("echo", json!([2, 3])).unwrap(), json!([2, 3]));
+        assert_eq!(first.call("echo", json!(4)).unwrap(), json!(4));
+        shutdown.shutdown();
+        finished
+            .recv_timeout(Duration::from_secs(5))
+            .expect("idle clients blocked shutdown")
+            .unwrap();
+        server.join().unwrap();
+        drop((first, second));
+        LocalTransport::bind(directory).expect("rebind after shutdown");
+        assert!(
+            matches!(second_bind, Some(TransportError::EndpointBusy { .. })),
+            "second bind: {second_bind:?}"
+        );
+    }
 
     #[test]
     fn request_parsing_validates_envelope_and_keeps_id_for_errors() {

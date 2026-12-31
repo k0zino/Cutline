@@ -1,8 +1,7 @@
 //! B07: single-owner Store, trusted local channel and owner request entrypoint.
 //!
-//! Unix-gated: macOS/Linux use the private Unix socket channel. The Windows
-//! named-pipe branch in `src/session/transport/owner.rs` and
-//! `src/session/transport.rs` is static-only and unverified in this round.
+//! These cases depend on Unix socket and directory semantics. Windows
+//! named-pipe tests live in `src/session/transport.rs`.
 #![cfg(unix)]
 
 use std::{

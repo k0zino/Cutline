@@ -706,8 +706,16 @@ fn staging_file_is_private_while_streaming_and_final_mode_is_applied() {
     sender.send(first_chunk.clone()).expect("send first chunk");
     let (stage_path, stage_len) =
         wait_for_staging_file(&output, "stream", first_chunk.len() as u64, Duration::from_secs(10));
-    assert!(stage_len >= first_chunk.len() as u64);
+    assert_eq!(stage_len, first_chunk.len() as u64);
+    #[cfg(not(windows))]
     assert_eq!(fs::read(&stage_path).expect("stage bytes"), first_chunk);
+    #[cfg(windows)]
+    {
+        // Windows locks block reads through a second handle. Verify exclusion
+        // now and the full contents below after the replacement.
+        let observer = fs::File::open(&stage_path).unwrap();
+        assert!(matches!(observer.try_lock(), Err(fs::TryLockError::WouldBlock)));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -745,6 +753,18 @@ fn staging_file_is_private_while_streaming_and_final_mode_is_applied() {
     assert_eq!(staging_entries(&output), Vec::<PathBuf>::new());
 }
 
+#[cfg(windows)]
+#[test]
+fn directory_lock_cannot_be_replaced_by_a_published_artifact() {
+    let temp = tempfile::tempdir().unwrap();
+    ArtifactPublisher::publish_bytes(&temp.path().join("out.bin"), b"output", None).unwrap();
+    for name in [DIRECTORY_LOCK_FILE.to_string(), DIRECTORY_LOCK_FILE.to_uppercase()] {
+        let result = ArtifactPublisher::publish_bytes(&temp.path().join(name), b"conflict", None);
+        assert!(matches!(result, Err(PublishError::InvalidTarget(_))));
+    }
+    assert!(fs::read(temp.path().join(DIRECTORY_LOCK_FILE)).unwrap().is_empty());
+}
+
 #[test]
 fn recovery_only_removes_unlocked_owned_staging_files() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -775,8 +795,7 @@ fn recovery_only_removes_unlocked_owned_staging_files() {
     let owned_dir = output.join(".staging-artifact-3333333333333333-0123456789abcdef0123456789abcde3.tmp");
     fs::create_dir(&owned_dir).expect("owned-name directory");
     fs::write(owned_dir.join("child.txt"), b"child").expect("dir child");
-    #[cfg(unix)]
-    let hardlink_alias = {
+    let (hardlink_source, hardlink_alias) = {
         let hardlink_source = output.join("hardlink-source.txt");
         fs::write(&hardlink_source, b"hardlinked").expect("hardlink source");
         let hardlink_alias =
@@ -784,8 +803,6 @@ fn recovery_only_removes_unlocked_owned_staging_files() {
         fs::hard_link(&hardlink_source, &hardlink_alias).expect("owned-name hard link");
         (hardlink_source, hardlink_alias)
     };
-    #[cfg(unix)]
-    let (hardlink_source, hardlink_alias) = hardlink_alias;
     let unrelated = output.join("keep.txt");
     fs::write(&unrelated, b"keep me").expect("unrelated file");
     let dotfile = output.join(".DS_Store");
@@ -797,7 +814,12 @@ fn recovery_only_removes_unlocked_owned_staging_files() {
     assert_eq!(report.active, vec![active_path.clone()]);
     assert!(!stale.exists());
     assert!(active_path.is_file());
-    assert_eq!(fs::read(&active_path).expect("active content"), b"active-staging");
+    // Windows enforces byte-range locks against other handles, even in the
+    // same process. Read via the handle that holds the lock.
+    std::io::Seek::rewind(&mut active_file).unwrap();
+    let mut active_content = Vec::new();
+    active_file.read_to_end(&mut active_content).unwrap();
+    assert_eq!(active_content, b"active-staging");
     let skipped: Vec<(PathBuf, &str)> = report
         .skipped
         .iter()
@@ -805,20 +827,17 @@ fn recovery_only_removes_unlocked_owned_staging_files() {
         .collect();
     assert!(skipped.contains(&(unknown.clone(), "name_not_owned")));
     assert!(skipped.contains(&(owned_dir.clone(), "not_regular_file")));
-    #[cfg(unix)]
     assert!(skipped.contains(&(hardlink_alias.clone(), "multiple_links")));
     #[cfg(unix)]
     assert!(skipped.contains(&(owned_link.clone(), "not_regular_file")));
-    assert_eq!(report.skipped.len(), if cfg!(unix) { 4 } else { 2 });
+    let expected_skipped = if cfg!(unix) { 4 } else { 3 };
+    assert_eq!(report.skipped.len(), expected_skipped);
     assert!(unknown.is_file());
     assert!(owned_dir.is_dir());
     assert_eq!(fs::read(owned_dir.join("child.txt")).expect("dir child"), b"child");
     assert_eq!(fs::read(&victim).expect("victim intact"), b"victim");
-    #[cfg(unix)]
-    {
-        assert_eq!(fs::read(&hardlink_source).expect("hardlink source"), b"hardlinked");
-        assert_eq!(fs::read(&hardlink_alias).expect("hardlink alias"), b"hardlinked");
-    }
+    assert_eq!(fs::read(&hardlink_source).expect("hardlink source"), b"hardlinked");
+    assert_eq!(fs::read(&hardlink_alias).expect("hardlink alias"), b"hardlinked");
     assert_eq!(fs::read(&unrelated).expect("unrelated intact"), b"keep me");
     assert_eq!(fs::read(&dotfile).expect("dotfile intact"), b"finder metadata");
     assert!(!report.is_clean());
@@ -831,7 +850,7 @@ fn recovery_only_removes_unlocked_owned_staging_files() {
     assert_eq!(report.removed, vec![active_path.clone()]);
     assert!(report.active.is_empty());
     assert!(!active_path.exists());
-    assert_eq!(report.skipped.len(), if cfg!(unix) { 4 } else { 2 });
+    assert_eq!(report.skipped.len(), expected_skipped);
 
     // A regular publish performs best-effort recovery of stale owned staging
     // files while leaving unknown/skipped entries untouched.
@@ -844,7 +863,6 @@ fn recovery_only_removes_unlocked_owned_staging_files() {
     assert_eq!(fs::read(&target).expect("target"), payload);
     assert!(unknown.is_file());
     assert!(owned_dir.is_dir());
-    #[cfg(unix)]
     assert!(hardlink_alias.is_file());
     #[cfg(unix)]
     {
@@ -853,7 +871,7 @@ fn recovery_only_removes_unlocked_owned_staging_files() {
     }
     let final_report = ArtifactPublisher::recover(&output).expect("final recover");
     assert!(final_report.removed.is_empty());
-    assert_eq!(final_report.skipped.len(), if cfg!(unix) { 4 } else { 2 });
+    assert_eq!(final_report.skipped.len(), expected_skipped);
 }
 
 #[test]

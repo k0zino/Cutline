@@ -385,7 +385,12 @@ fn lease_is_exclusive_across_processes_and_releases_cleanly() {
     // Contender in parent process is rejected with holder metadata and the
     // holder's lease/owner records are not modified or truncated.
     let bytes_before = std::fs::read(&owner_path).expect("read held owner record");
+    #[cfg(unix)]
     let lease_bytes_before = std::fs::read(&lease_path).expect("read held lease file");
+    // On Windows LockFileEx blocks reads even on an empty file. The owner
+    // record lives only in the sidecar, so the lock file must stay empty.
+    #[cfg(windows)]
+    assert_eq!(std::fs::metadata(&lease_path).unwrap().len(), 0);
     let busy = WorkspaceLease::try_acquire(&workspace).expect_err("holder must block parent");
     assert!(busy.is_busy(), "unexpected error: {busy}");
     assert_eq!(busy.code(), "busy");
@@ -397,11 +402,14 @@ fn lease_is_exclusive_across_processes_and_releases_cleanly() {
         bytes_before,
         "failed acquisition must preserve holder content"
     );
+    #[cfg(unix)]
     assert_eq!(
         std::fs::read(&lease_path).expect("re-read held lease file"),
         lease_bytes_before,
         "failed acquisition must preserve lease file bytes"
     );
+    #[cfg(windows)]
+    assert_eq!(std::fs::metadata(&lease_path).unwrap().len(), 0);
     assert!(matches!(
         WorkspaceLease::acquire_timeout(&workspace, Duration::from_millis(40)),
         Err(cutline::session::lease::LeaseError::Busy { .. })
@@ -487,11 +495,10 @@ fn lease_is_exclusive_across_processes_and_releases_cleanly() {
         0,
         "drop clears owner metadata"
     );
-    #[cfg(unix)]
     assert_eq!(
         std::fs::read(&lease_path).expect("read cleared lease file").len(),
         0,
-        "drop clears Unix lease-file mirror"
+        "released lock file must be empty"
     );
     let again = WorkspaceLease::try_acquire(&workspace).expect("reacquire after parent drop");
     drop(again);
@@ -576,7 +583,10 @@ fn killed_holder_does_not_leave_a_deadlock() {
     let lease_path = WorkspaceLease::lease_path(&workspace);
     let owner_path = WorkspaceLease::owner_record_path(&workspace);
     let stale_bytes = std::fs::read(&owner_path).expect("read held owner record");
+    #[cfg(unix)]
     let stale_lease_bytes = std::fs::read(&lease_path).expect("read held lease file");
+    #[cfg(windows)]
+    assert_eq!(std::fs::metadata(&lease_path).unwrap().len(), 0);
     assert_eq!(info["pid"].as_u64(), Some(u64::from(child_pid)));
     let busy = WorkspaceLease::try_acquire(&workspace).expect_err("must be busy before kill");
     assert_eq!(busy.holder().map(|owner| owner.pid()), Some(child_pid));
@@ -589,11 +599,14 @@ fn killed_holder_does_not_leave_a_deadlock() {
         stale_bytes,
         "kill leaves stale owner metadata behind"
     );
+    #[cfg(unix)]
     assert_eq!(
         std::fs::read(&lease_path).expect("stale lease bytes"),
         stale_lease_bytes,
         "kill leaves lease file bytes unchanged"
     );
+    #[cfg(windows)]
+    assert!(std::fs::read(&lease_path).unwrap().is_empty());
 
     // The OS released the advisory lock even though the stale PID text and
     // JSON record remain on disk; the next process acquires immediately and
@@ -705,6 +718,23 @@ fn unsafe_lease_paths_are_rejected_without_touching_existing_files() {
         b"occupied"
     );
     std::fs::remove_file(workspace.join(LEASE_DIR)).expect("remove blocking file");
+
+    #[cfg(windows)]
+    {
+        std::fs::create_dir(workspace.join(LEASE_DIR)).unwrap();
+        for entry in [
+            WorkspaceLease::lease_path(&workspace),
+            WorkspaceLease::owner_record_path(&workspace),
+        ] {
+            std::fs::hard_link(&victim_file, &entry).unwrap();
+            let error = WorkspaceLease::try_acquire(&workspace).expect_err("hardlink lease entry");
+            assert!(!error.is_busy());
+            assert_eq!(std::fs::read(&victim_file).unwrap(), b"do-not-touch");
+            assert_eq!(std::fs::read(&entry).unwrap(), b"do-not-touch");
+            std::fs::remove_file(entry).unwrap();
+        }
+        WorkspaceLease::try_acquire(&workspace).expect("reacquire after rejected hard links");
+    }
 
     #[cfg(unix)]
     {

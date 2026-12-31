@@ -77,7 +77,17 @@ impl<'a> LeaseEntry<'a> {
         })
     }
 
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    pub fn metadata(self) -> io::Result<EntryInfo> {
+        let mut info = EntryInfo::from(&fs::symlink_metadata(self.label)?);
+        if info.is_file {
+            info.multiple_links =
+                crate::platform::windows_file_info(self.label)?.nNumberOfLinks != 1;
+        }
+        Ok(info)
+    }
+
+    #[cfg(not(any(unix, windows)))]
     pub fn metadata(self) -> io::Result<EntryInfo> {
         Ok(EntryInfo::from(&fs::symlink_metadata(self.label)?))
     }

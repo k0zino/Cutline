@@ -224,6 +224,7 @@ impl WorkspaceLease {
         }
         let owner = new_owner();
         if let Err(error) = write_owner_record(&owner_path, &owner) {
+            #[cfg(unix)]
             let _ = file.set_len(0);
             // Release the advisory lock explicitly before dropping the handle:
             // a concurrently spawned child may still hold an inherited copy of
@@ -499,6 +500,17 @@ fn open_lease_file(path: &Path) -> Result<File, LeaseError> {
             io::ErrorKind::InvalidInput,
         ));
     }
+    #[cfg(windows)]
+    if crate::platform::windows_handle_info(&file)
+        .map_err(|source| LeaseError::Io {
+            operation: "检查租约文件硬链接数",
+            path: path.to_path_buf(),
+            source,
+        })?
+        .nNumberOfLinks != 1
+    {
+        return Err(unsafe_lease(path, "租约文件不能是硬链接", io::ErrorKind::InvalidInput));
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -615,15 +627,22 @@ fn validate_owner_record_path(path: &Path) -> Result<(), LeaseError> {
                 ));
             }
             #[cfg(unix)]
-            {
-                use std::os::unix::fs::MetadataExt;
-                if metadata.nlink() > 1 {
-                    return Err(unsafe_lease(
-                        path,
-                        "租约持有者记录不能是硬链接",
-                        io::ErrorKind::InvalidInput,
-                    ));
-                }
+            let links = std::os::unix::fs::MetadataExt::nlink(&metadata);
+            #[cfg(windows)]
+            let links = crate::platform::windows_file_info(path)
+                .map_err(|source| LeaseError::Io {
+                    operation: "检查租约持有者记录硬链接数",
+                    path: path.to_path_buf(),
+                    source,
+                })?
+                .nNumberOfLinks;
+            #[cfg(any(unix, windows))]
+            if links != 1 {
+                return Err(unsafe_lease(
+                    path,
+                    "租约持有者记录不能是硬链接",
+                    io::ErrorKind::InvalidInput,
+                ));
             }
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -735,8 +754,7 @@ fn clear_owner_record(path: &Path) -> io::Result<()> {
 
 #[cfg(not(unix))]
 fn clear_owner_record(path: &Path) -> io::Result<()> {
-    // Non-Unix (Windows) cannot cheaply verify hard-link count or truncate a
-    // potentially swapped path safely. Replace the sidecar *directory entry*
+    // Never truncate a potentially swapped path. Replace the sidecar entry
     // with an empty atomically published temp file instead: renaming over a
     // hard link or symlink replaces only that link entry and never truncates
     // the victim, and the sidecar itself is not unlinked.
@@ -791,6 +809,10 @@ fn read_owner(path: &Path) -> Option<LeaseOwner> {
         }
     }
     let file = File::open(path).ok()?;
+    #[cfg(windows)]
+    if crate::platform::windows_handle_info(&file).ok()?.nNumberOfLinks != 1 {
+        return None;
+    }
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() > MAX_LEASE_RECORD_BYTES as u64 {
         return None;
@@ -859,14 +881,20 @@ mod tests {
         let owner_path = WorkspaceLease::owner_record_path(temp.path());
         assert_eq!(lease.owner_record(), owner_path.as_path());
         let before = fs::read(&owner_path).expect("read holder record");
+        #[cfg(unix)]
         let lease_before = fs::read(&path).expect("read lease lock file");
+        #[cfg(windows)]
+        assert_eq!(lease.file.metadata().unwrap().len(), 0);
         let error = WorkspaceLease::try_acquire(temp.path()).expect_err("second acquire must be busy");
         assert!(error.is_busy());
         let holder = error.holder().expect("holder metadata");
         assert_eq!(holder.pid(), std::process::id());
         assert_eq!(holder.lease_id(), lease.lease_id());
         assert_eq!(fs::read(&owner_path).expect("re-read holder record"), before);
+        #[cfg(unix)]
         assert_eq!(fs::read(&path).expect("re-read lease file"), lease_before);
+        #[cfg(windows)]
+        assert_eq!(lease.file.metadata().unwrap().len(), 0);
         let blocked = WorkspaceLease::acquire_timeout(temp.path(), Duration::from_millis(30))
             .expect_err("timeout must stay busy");
         assert!(matches!(blocked, LeaseError::Busy { .. }));
@@ -877,7 +905,6 @@ mod tests {
             fs::read(&owner_path).expect("cleared owner sidecar").len(),
             0
         );
-        #[cfg(unix)]
         assert_eq!(fs::read(&path).expect("cleared lease file").len(), 0);
         let reacquired = WorkspaceLease::try_acquire(temp.path()).expect("reacquire after drop");
         assert_eq!(reacquired.owner().pid, std::process::id());

@@ -11,11 +11,10 @@
 //!   symlink) owned by the current effective uid with mode `0700`; the socket is
 //!   owned by the same uid with mode `0600`. Clients validate these attributes
 //!   before connecting and never remove/steal an unsafe or occupied endpoint.
-//! - Windows: static-only adapter to the existing restricted named pipe in
+//! - Windows: adapter to the local, restricted named pipe in
 //!   `transport.rs` using `<data_dir>/owner` as the channel directory (its
 //!   canonical path is hashed into `\\.\pipe\cutline-<sha256>`, created with the
 //!   owner-only SDDL `D:P(A;;GA;;;OW)` and `FILE_FLAG_FIRST_PIPE_INSTANCE`).
-//!   Windows behavior is not compiled or exercised here and remains unverified.
 //!
 //! ## Wire protocol (version 1, frozen by B07)
 //!
@@ -199,7 +198,7 @@ impl Default for OwnerConfig {
 /// its handle-pinned lease guard releases only the original lease/owner inodes
 /// (never resolving the replaced path), so a stale owner cannot operate on a
 /// new directory, truncate a victim symlink target, clear another owner's
-/// record, or leak map entries/OS locks. On Windows (static-only, unverified)
+/// record, or leak map entries/OS locks. On Windows
 /// identity checks fall back to canonical path revalidation plus the on-disk
 /// lease contract.
 pub struct WorkspaceOwners {
@@ -2932,7 +2931,6 @@ fn resolve_channel_dir(canonical: &Path) -> Result<(PathBuf, Option<PathBuf>), O
 fn resolve_channel_dir(canonical: &Path) -> Result<(PathBuf, Option<PathBuf>), OwnerError> {
     // The transport hashes the canonical channel directory into
     // `\\.\pipe\cutline-<sha256>` and creates it with an owner-only DACL.
-    // Static/unverified on Windows in this round.
     Ok((canonical.join(OWNER_DIR_NAME), None))
 }
 
@@ -3094,9 +3092,8 @@ fn validate_client_endpoint(channel_dir: &Path, fallback_base: Option<&Path>) ->
 
 #[cfg(windows)]
 fn ensure_channel_dir_windows(path: &Path) -> Result<(), OwnerError> {
-    // Static/unverified Windows branch: create the directory that the transport
-    // hashes into an owner-only named pipe. Directory ACL tightening relies on
-    // the enclosing data-directory ACL and named-pipe SDDL.
+    // The canonical path determines the local pipe name. Access relies on
+    // the enclosing data-directory ACL and the pipe's owner-only DACL.
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
             if metadata.file_type().is_symlink() || !metadata.file_type().is_dir() {

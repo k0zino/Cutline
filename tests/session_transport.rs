@@ -3,8 +3,7 @@
 //! The server and concurrent client helpers run as independent child
 //! processes. Raw `UnixStream` connections from the parent process exercise
 //! framing limits, half-closes and abrupt disconnects across process
-//! boundaries. Windows named-pipe coverage is Unix-gated here and not run on
-//! Windows; see `src/session/transport.rs` for the unverified Windows adapter.
+//! boundaries. Windows named-pipe tests live in `src/session/transport.rs`.
 
 #![cfg(unix)]
 

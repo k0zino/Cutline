@@ -27,8 +27,8 @@
 //! a read-only directory can still prevent removal).
 //!
 //! [`ArtifactPublisher::recover`] scans a directory non-recursively. For each
-//! strictly named regular file (on Unix: owned by the current user with a
-//! single link), it tries to acquire the staging lock without blocking:
+//! strictly named regular file with a single link (on Unix: also owned by the
+//! current user), it tries to acquire the staging lock without blocking:
 //! - lock acquired: the owner is gone (or finished); the file is removed;
 //! - lock busy: the file is reported under `active` and left alone;
 //! - symlinks, directories, foreign owners, unrecognized `.staging-*` names or
@@ -47,11 +47,9 @@
 //! rename can be replaced. This documented TOCTOU only affects the
 //! non-overwrite policy; the replacement itself remains atomic.
 //!
-//! On Windows, staged-lock recovery cannot verify file owner or hard-link
-//! count through stable standard-library metadata (`number_of_links` is still
-//! unstable); it relies on strict naming, the staging lock and directory ACLs,
-//! and this limitation is not claimed as verified. Windows also cannot delete
-//! an open file handle the way Unix unlinks an open inode: recovery drops the
+//! On Windows, staged-lock recovery checks the link count with
+//! `GetFileInformationByHandle` and relies on directory ACLs for ownership.
+//! To allow removal on Windows, recovery drops the
 //! staging file handle (and its lock) before `remove_file(path)`, leaving a
 //! small window where an external non-protocol actor could replace `path`
 //! before removal. The exclusive `.cutline-publish.lock` keeps cooperating
@@ -645,11 +643,6 @@ fn recover_impl(
                 });
                 continue;
             }
-            // Unix additionally verifies owner uid and link count == 1.
-            // Stable std has no Windows owner/link-count metadata API
-            // (`MetadataExt::number_of_links` is unstable on rustc 1.100), so
-            // Windows recovery relies on the strict staging name, the staging
-            // file lock and directory ACLs; this is a documented limitation.
             #[cfg(unix)]
             {
                 use std::os::unix::fs::MetadataExt;
@@ -693,6 +686,20 @@ fn recover_impl(
                     });
                 }
             };
+            #[cfg(windows)]
+            {
+                // Inspect the same handle we are about to lock. An unknown
+                // link count is insufficient evidence to remove the entry.
+                let reason = match crate::platform::windows_handle_info(&file) {
+                    Ok(info) if info.nNumberOfLinks == 1 => None,
+                    Ok(_) => Some("multiple_links"),
+                    Err(_) => Some("unknown_links"),
+                };
+                if let Some(reason) = reason {
+                    report.skipped.push(SkippedStaging { path, reason: reason.into() });
+                    continue;
+                }
+            }
             match file.try_lock() {
                 Ok(()) => {
                     #[cfg(unix)]
@@ -838,6 +845,10 @@ fn validate_target_path(target: &Path) -> Result<PathBuf, PublishError> {
         return Err(PublishError::InvalidTarget(
             "目标路径最后一部分必须是普通文件名".into(),
         ));
+    }
+    #[cfg(windows)]
+    if target.file_name().is_some_and(|name| name.eq_ignore_ascii_case(DIRECTORY_LOCK_FILE)) {
+        return Err(PublishError::InvalidTarget("不能替换发布目录的锁文件".into()));
     }
     let parent = match target.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
